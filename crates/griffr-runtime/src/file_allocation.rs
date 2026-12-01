@@ -9,19 +9,22 @@ use crate::error::Result;
 /// Windows uses FILE_ALLOCATION_INFO so large sequential writes do not grow the
 /// allocation one cluster at a time. Other platforms keep their existing write
 /// behavior until an equivalent allocation contract is selected explicitly.
+/// Returns true when the filesystem reports the requested allocation; false
+/// when allocation is unavailable or could not be confirmed.
 #[cfg(windows)]
-pub(crate) fn preallocate_file<T>(file: &T, path: &Path, bytes: u64) -> Result<()>
+pub(crate) fn preallocate_file<T>(file: &T, path: &Path, bytes: u64) -> Result<bool>
 where
     T: std::os::windows::io::AsRawHandle + ?Sized,
 {
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileAllocationInfo, SetFileInformationByHandle, FILE_ALLOCATION_INFO,
+        FileAllocationInfo, FileStandardInfo, GetFileInformationByHandleEx,
+        SetFileInformationByHandle, FILE_ALLOCATION_INFO, FILE_STANDARD_INFO,
     };
 
     if bytes == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let allocation_size = i64::try_from(bytes).map_err(|_| Error::IoAt {
         action: "write to file",
@@ -49,16 +52,28 @@ where
             source: std::io::Error::last_os_error(),
         });
     }
-    Ok(())
+    let mut standard = std::mem::MaybeUninit::<FILE_STANDARD_INFO>::uninit();
+    // The borrowed handle remains open; only a successful query initializes
+    // the output. Fall back to conservative growth accounting on failure.
+    let confirmed = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileStandardInfo,
+            standard.as_mut_ptr().cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        ) != 0
+            && standard.assume_init().AllocationSize >= allocation_size
+    };
+    Ok(confirmed)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn preallocate_file<T>(file: &T, path: &Path, bytes: u64) -> Result<()>
+pub(crate) fn preallocate_file<T>(file: &T, path: &Path, bytes: u64) -> Result<bool>
 where
     T: std::os::fd::AsRawFd + ?Sized,
 {
     if bytes == 0 {
-        return Ok(());
+        return Ok(true);
     }
 
     let length = libc::off_t::try_from(bytes).map_err(|_| crate::error::Error::IoAt {
@@ -76,7 +91,7 @@ where
         let result =
             unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, length) };
         if result == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         let source = std::io::Error::last_os_error();
@@ -85,7 +100,7 @@ where
             // Some filesystems do not implement KEEP_SIZE. Preserve the former
             // no-op behavior there instead of making downloads unusable.
             Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 return Err(crate::error::Error::IoAt {
@@ -99,8 +114,8 @@ where
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-pub(crate) fn preallocate_file<T: ?Sized>(_file: &T, _path: &Path, _bytes: u64) -> Result<()> {
-    Ok(())
+pub(crate) fn preallocate_file<T: ?Sized>(_file: &T, _path: &Path, _bytes: u64) -> Result<bool> {
+    Ok(false)
 }
 
 #[cfg(test)]

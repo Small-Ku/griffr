@@ -280,22 +280,6 @@ pub async fn fetch(
     Ok(())
 }
 
-pub async fn apply(
-    path: PathBuf,
-    overrides: crate::InstallTargetOverrideArgs,
-    output_dir: Option<PathBuf>,
-    patch_options: griffr_runtime::PatchApplyOptions,
-    opts: GlobalOptions,
-) -> Result<()> {
-    if let Some(output_dir) = output_dir.as_ref() {
-        ui::print_info(format!(
-            "Using explicit stage directory: {}",
-            output_dir.display()
-        ));
-    }
-    super::update::apply_staged_predownload(path, overrides, output_dir, patch_options, opts).await
-}
-
 pub async fn resume(path: PathBuf, opts: GlobalOptions) -> Result<()> {
     let local = detect_local_install(&path).await?;
     let game_id = local.require_known_game()?;

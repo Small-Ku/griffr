@@ -31,7 +31,7 @@ Before mutating the installation:
 5.  Saves the selected sources to `.griffr/patch/plan.json` before any archive entry changes the installation.
 6.  Fails early if free space on the destination volume is insufficient.
 
-Apply and resume phases consume `plan.json` directly to avoid re-calculating sources after mutation has begun. The command-level `.griffr/state.json` marker wraps this patch plan and keeps the target version visible if the process stops before final integrity and metadata sync.
+Archive updates and recovery use the persisted plan. An extracted manifest uses the same source selector against on-disk payloads and persists its plan before mutation. The command-level `.griffr/state.json` marker wraps this patch plan and keeps the target version visible if the process stops before final integrity and metadata sync.
 
 ---
 
@@ -40,14 +40,14 @@ Apply and resume phases consume `plan.json` directly to avoid re-calculating sou
 Rollbacks are not supported. The patch runs forward:
 
 1.  Write `.griffr/patch/plan.json`.
-2.  Extract only selected patch payloads to private staging. Unused alternate diffs and payloads for already-valid outputs are skipped entirely.
+2.  Extract only selected patch payloads to private staging. Validate selected HDiff headers and their old/new sizes before direct archive commits. Unused alternate diffs and payloads for already-valid outputs are skipped entirely.
 3.  Extract ordinary top-level files to private temporary paths, verify them, and commit each file immediately. Deferred markers such as `config.ini` remain private.
 4.  Prepare VFS folder/links and move deferred markers to `.griffr/patch/deferred`.
 5.  Remove files marked for deletion unless they remain active patch bases.
 6.  Apply each patch entry as a DAG node. Local payloads are verified before destination replacement; HDiff outputs are generated to temporary paths, verified, and atomically renamed. Each entry returns an `ArtifactProof`; an already-correct output returns an `Existing` proof without reporting a mutation.
 7.  Delete a base file after all of its consumer nodes finish.
-8.  Commit deferred markers.
-9.  Clean up staging directories and plan files.
+8.  Apply remaining deletes and clean the payload staging tree.
+9.  Atomically commit deferred markers and remove the private patch plan and deferred data.
 
 ---
 
@@ -66,21 +66,25 @@ PreparePatchApply
                               `-> CleanPatchApply
 ```
 
-*   A writer depends only on the consumers of the path it replaces; unrelated entries do not share a wave-wide join.
+*   A writer depends on consumers of its physical or logical aliases; unrelated entries do not share a wave-wide join.
 *   Each entry declares its base and payload reads, output/work writes, and destination mutation path to the scheduler.
 *   Path mutation locks reject equal, ancestor, and descendant conflicts while allowing unrelated files to run together.
 *   If a dependency cycle is detected, the patch fails before step work begins.
 *   A command-local `VerifiedArtifactCache` prevents redundant base checks across entry nodes.
-*   Dependency waves remain as a derived view for peak-space simulation and the serial recovery fallback; they no longer control normal archive commit runs.
+*   Dependency waves remain a derived view for peak-space simulation. All three entry points use exact DAG dependencies.
 
 ---
 
 ## 6. Staging, Work Directory, and Asset Links
 
 *   **Source-Directed Staging:** Patch archives do not extract the full `vfs_files/` tree. The selected plan determines the exact local and HDiff payload paths needed by the run; all alternatives remain compressed and unfetched when range delivery is used.
-*   **Work Directory:** When using `--work-dir`, selected payload staging and HDiff temporary files are created outside the install root. Outputs are verified in the work directory, copied local to the install volume, verified again, and committed.
+*   **Work Directory:** When using `--work-dir`, selected payload staging and HDiff temporary files are created outside the install root. A copy into a destination-local candidate computes its integrity digest before atomic replacement.
 *   **External Asset Root:** `--external-asset-root` moves the patch-managed asset tree to an external target and links it into the install. Details are stored in `.griffr-storage.json`. Verification and repair resolve the same physical target.
-*   **Codecs:** Patches use `HDIFFSF20` format, applied via `hdiffpatch-rs`.
+*   **Codecs:** The supported input is HDIFFSF20 with an empty compression identifier or zstd. Unsupported headers are rejected before ordinary archive commits or recovery preparation mutates installed files. Already-verified outputs need no old payload. All three entry points use the same native decoder; the complete output is verified before commit. No legacy decoder fallback is retained.
+*   **Extracted manifests:** The manifest task loads or builds the plan on the CPU lane. HDiff decode slices run on the compio I/O lane with CPU admission. Local payloads stay available to every consumer until staging cleanup.
+*   **Decoder ownership:** Each queued decode checkpoint can be consumed once. On reopen the decoder checks the opened base and payload identity, size and modification time, and checks that the private output is the same file at the expected length. An interrupted or failed WorkUnit consumes its in-memory checkpoint. The next recovery run regenerates any entry that has yet to commit from the selected plan. The final decode WorkUnit synchronizes and closes its output before the commit WorkUnit can verify and publish it.
+*   **Output space:** The first decode asks the scheduler for the full planned output allocation. On Windows the decoder retains an unregistered handle to keep the allocation across slice closes. When the first eligible writer cannot allocate, it returns the filesystem error and drops the private candidate. A successful allocation query permits later slices to reuse those bytes without a second storage reservation; volume write pressure is still acquired. If allocation cannot be confirmed, later growth remains conservatively reserved. The decode CPU lease covers the blocking allocation call, with shared pool capacity sized for CPU and non-CPU blocking tasks plus fallback headroom. Fresh archive plans also check the expected allocation peaks for each dependency wave.
+*   **Interrupted output cleanup:** Each HDiff output directory carries a synchronized owner marker for its canonical install root. The worker holds an exclusive lock on the marker through decode and commit. Recovery and discard with a saved plan inspect the known destination parents and configured work directory, skip active locks and foreign markers, and remove only the abandoned candidate and its own marker.
 
 ---
 

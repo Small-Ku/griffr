@@ -13,9 +13,11 @@ pub(crate) use delete_manifest::{apply_delete_files_manifest_async, parse_delete
 pub(crate) use extract::{
     commit_deferred_paths, commit_file_job, create_extract_staging_dir, CommitFileJob,
 };
+#[cfg(feature = "hdiff-patch")]
+pub(crate) use patch_manifest::reclaim_hdiff_outputs;
 pub(crate) use patch_manifest::{
-    apply_extracted_vfs_patch_manifest, apply_patch_deletes, apply_patch_entry, clean_patch_apply,
-    commit_deferred_patch_files, prepare_patch_apply, release_patch_base, resume_patch_apply,
+    apply_patch_deletes, clean_patch_apply, commit_deferred_patch_files, commit_hdiff_patch_entry,
+    prepare_patch_apply, prepare_patch_entry, release_patch_base, PatchEntryPreparation,
 };
 pub(crate) use reuse::{
     classify_reuse_mode, commit_partial_download, copy_verified_file_async, create_hardlink,

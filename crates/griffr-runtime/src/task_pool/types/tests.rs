@@ -1,13 +1,27 @@
 use super::{
     destination_or_repair_tasks, should_report_item_progress, ArchiveDirectCommitState,
-    ArchiveRepairSession, ArchiveRetention, ArchiveWork, FileEnsureTask, PreparedArchive, Task,
-    TaskOutcome, TaskPoolConfig, TransferClass, WorkerEvent,
+    ArchiveRepairSession, ArchiveRetention, ArchiveWork, FileEnsureTask, PreparedArchive,
+    PreparedHdiffPatchOutput, Task, TaskOutcome, TaskPoolConfig, TransferClass, WorkerEvent,
 };
 use crate::download::extractor::MultiVolumeLayout;
 use crate::ContentHash;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[test]
+fn prepared_hdiff_output_cleans_up_when_last_continuation_owner_drops() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("prepared-hdiff.tmp");
+    std::fs::write(&path, b"prepared").unwrap();
+
+    let prepared = PreparedHdiffPatchOutput::new(path.clone(), true);
+    let clone = prepared.clone();
+    drop(prepared);
+    assert!(path.exists());
+    drop(clone);
+    assert!(!path.exists());
+}
 
 #[test]
 fn transient_worker_progress_is_not_a_durable_outcome() {
@@ -397,4 +411,16 @@ fn extract_slot_override_keeps_two_ready_shards_per_slot() {
     let two_slots = TaskPoolConfig::with_extract_slots(2);
     assert_eq!(two_slots.extract_slots, 2);
     assert_eq!(two_slots.extract_shards, 4);
+}
+
+#[test]
+fn patch_output_owner_rejects_collision_without_removing_foreign_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("occupied");
+    std::fs::create_dir(&directory).unwrap();
+    let foreign = directory.join("output");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    let error = PreparedHdiffPatchOutput::create(directory, false).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(foreign).unwrap(), b"foreign");
 }

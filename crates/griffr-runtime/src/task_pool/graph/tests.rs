@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{GraphExpansion, NodeId, NodeState, TaskDependencyToken, TaskGraphBuilder, TaskRun};
+use super::{
+    DagHint, GraphExpansion, NodeId, NodeState, TaskDependencyToken, TaskGraphBuilder, TaskOrigin,
+    TaskRun,
+};
 use crate::task_pool::Task;
 
 static TEST_DEPENDENCY_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -30,6 +33,65 @@ fn task(name: &str) -> Task {
     Task::ApplyDeleteManifest {
         install_root: PathBuf::from(name),
     }
+}
+
+#[test]
+fn static_nodes_receive_typed_origin_and_depth() {
+    let mut builder = TaskGraphBuilder::new();
+    let root = builder.add_root(task("root"));
+    let child = builder.add_task(task("child"), [root]).unwrap();
+    let grandchild = builder.add_task(task("grandchild"), [child]).unwrap();
+    let mut graph = builder.build_checked().unwrap();
+
+    let ready = graph.start();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].id, root);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::Root);
+    assert_eq!(ready[0].dag_hint.depth, 0);
+    assert_eq!(ready[0].dag_hint.local_rank, None);
+
+    graph.mark_running(root).unwrap();
+    let ready = graph.finish(root, TaskRun::succeeded()).unwrap();
+    assert_eq!(ready[0].id, child);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::StaticDependency);
+    assert_eq!(ready[0].dag_hint.depth, 1);
+
+    graph.mark_running(child).unwrap();
+    let ready = graph.finish(child, TaskRun::succeeded()).unwrap();
+    assert_eq!(ready[0].id, grandchild);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::StaticDependency);
+    assert_eq!(ready[0].dag_hint.depth, 2);
+}
+
+#[test]
+fn dynamic_expansion_receives_typed_origin_and_local_depth() {
+    let mut builder = TaskGraphBuilder::new();
+    let parent = builder.add_root(task("parent"));
+    let mut graph = builder.build_checked().unwrap();
+    let _ = graph.start();
+    graph.mark_running(parent).unwrap();
+
+    let mut expansion = GraphExpansion::new();
+    let first = expansion.add_root(task("first"));
+    expansion.add_task(task("second"), [first]).unwrap();
+    let ready = graph.finish(parent, TaskRun::expand(expansion)).unwrap();
+
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::DynamicExpansion);
+    assert_eq!(ready[0].dag_hint.depth, 1);
+    assert_eq!(ready[0].dag_hint.local_rank, None);
+    let first_id = ready[0].id;
+    graph.mark_running(first_id).unwrap();
+    let ready = graph.finish(first_id, TaskRun::succeeded()).unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::DynamicExpansion);
+    assert_eq!(ready[0].dag_hint.depth, 2);
+}
+
+#[test]
+fn dag_hint_is_inline_and_small() {
+    assert!(std::mem::size_of::<DagHint>() <= 16);
+    assert!(!std::mem::needs_drop::<DagHint>());
 }
 
 #[test]
@@ -65,7 +127,7 @@ fn sequential_continuation_reuses_the_running_node() {
 
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].id, root);
-    assert!(ready[0].continuation);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::Continuation);
     assert_eq!(graph.node_count(), 1);
     assert_eq!(graph.node_state(root), Some(NodeState::Ready));
     assert_eq!(graph.summary().dynamic_expansions, 0);
@@ -124,7 +186,7 @@ fn fan_out_then_continuation_reuses_the_parent_node() {
     let ready = graph.finish(right, TaskRun::succeeded()).unwrap();
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].id, parent);
-    assert!(ready[0].continuation);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::Continuation);
     assert_eq!(graph.node_state(parent), Some(NodeState::Ready));
     assert_eq!(graph.node_state(dependent), Some(NodeState::Pending));
 
@@ -366,4 +428,68 @@ fn token_dependency_cannot_wait_on_a_dynamic_ancestor() {
         .finish(inner_parent, TaskRun::expand(recursive))
         .unwrap_err();
     assert!(error.to_string().contains("creates a cycle"));
+}
+
+#[test]
+fn hdiff_commit_continuation_keeps_node_incomplete_and_cleans_prepared_state() {
+    use crate::task_pool::types::{PatchApplyWork, PreparedHdiffPatchOutput};
+    use crate::{PatchPlan, PlannedPatchEntry, PlannedPatchSource};
+
+    let temp = tempfile::tempdir().unwrap();
+    let prepared_path = temp.path().join("prepared-hdiff.tmp");
+    std::fs::write(&prepared_path, b"prepared").unwrap();
+
+    let destination = temp.path().join("game/file.bin");
+    let plan = PatchPlan {
+        schema_version: PatchPlan::SCHEMA_VERSION,
+        install_root: temp.path().join("game"),
+        stage_root: temp.path().join("stage"),
+        vfs_base_path: temp.path().join("base"),
+        vfs_destination: temp.path().join("vfs"),
+        work_dir: Some(temp.path().join("work")),
+        entries: vec![PlannedPatchEntry {
+            name: "file.bin".to_string(),
+            destination,
+            expected_md5: "00".repeat(16),
+            expected_size: 8,
+            source: PlannedPatchSource::Hdiff {
+                base: temp.path().join("base.bin"),
+                payload: temp.path().join("patch.hdiff"),
+                base_md5: "11".repeat(16),
+                base_size: 8,
+            },
+        }],
+        delete_paths: Vec::new(),
+        deferred_paths: Vec::new(),
+    };
+    let patch = PatchApplyWork::new(plan);
+
+    let mut builder = TaskGraphBuilder::new();
+    let root = builder.add_root(task("root"));
+    let dependent = builder.add_task(task("dependent"), [root]).unwrap();
+    let mut graph = builder.build_checked().unwrap();
+    let _ = graph.start();
+
+    graph.mark_running(root).unwrap();
+    let ready = graph
+        .finish(
+            root,
+            TaskRun::then(Task::CommitHdiffPatchEntry {
+                patch,
+                entry_index: 0,
+                prepared: PreparedHdiffPatchOutput::new(prepared_path.clone(), true),
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].id, root);
+    assert_eq!(ready[0].dag_hint.origin, TaskOrigin::Continuation);
+    assert_eq!(graph.node_count(), 2);
+    assert_eq!(graph.node_state(root), Some(NodeState::Ready));
+    assert_eq!(graph.node_state(dependent), Some(NodeState::Pending));
+    assert!(prepared_path.exists());
+
+    drop(ready);
+    assert!(!prepared_path.exists());
 }

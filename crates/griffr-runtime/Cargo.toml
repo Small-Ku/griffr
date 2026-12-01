@@ -9,7 +9,7 @@ description = "Filesystem, install, update, verification, and launch runtime for
 
 [features]
 default = ["hdiff-patch"]
-hdiff-patch = ["dep:hdiffpatch-rs"]
+hdiff-patch = ["dep:zstd"]
 
 [dependencies]
 griffr-core = { workspace = true }
@@ -28,7 +28,7 @@ futures-util = { workspace = true }
 
 zip = { workspace = true }
 md5 = { workspace = true }
-hdiffpatch-rs = { git = "https://github.com/TwintailTeam/hdiffpatch-rs", branch = "master", optional = true }
+zstd = { version = "0.13", optional = true }
 base64 = "0.22"
 
 dirs = { workspace = true }

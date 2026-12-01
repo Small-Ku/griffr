@@ -295,6 +295,12 @@ fn build_archive_extraction_expansion(
     ));
 
     let commit_tokens = work.all_tokens();
+    // Stage and validate selected patch inputs before publishing ordinary files.
+    let patch_archive = archive_index.patch_manifest.is_some();
+    let mut planned_shards = planned_shards;
+    if patch_archive {
+        planned_shards.sort_by_key(|(_, direct)| *direct);
+    }
     let plan_ranges = planned_shards
         .iter()
         .map(|(plan, _)| {
@@ -307,11 +313,12 @@ fn build_archive_extraction_expansion(
     let mut expansion = GraphExpansion::new();
     let mut shard_nodes = Vec::with_capacity(planned_shards.len());
     let mut volume_shards = vec![Vec::new(); work.layout.volume_count()];
+    let mut staged_nodes = Vec::new();
 
     for (shard_index, ((plan, commits_directly), ranges)) in
         planned_shards.into_iter().zip(plan_ranges).enumerate()
     {
-        let local_dependencies = if work.layout.is_remote() {
+        let mut local_dependencies = if work.layout.is_remote() {
             work.layout
                 .missing_range_requests(ranges.clone())?
                 .into_iter()
@@ -327,6 +334,9 @@ fn build_archive_extraction_expansion(
         } else {
             Vec::new()
         };
+        if patch_archive && commits_directly {
+            local_dependencies.extend(staged_nodes.iter().copied());
+        }
         let external_dependencies = work.tokens_for_indices(&plan.volume_indices);
         let shard_volume_indices = plan.volume_indices.clone();
         let node = expansion.add_task_with_tokens(
@@ -357,6 +367,9 @@ fn build_archive_extraction_expansion(
             if let Some(readers) = volume_shards.get_mut(volume_index) {
                 readers.push(node);
             }
+        }
+        if patch_archive && !commits_directly {
+            staged_nodes.push(node);
         }
         shard_nodes.push(node);
     }
@@ -578,7 +591,7 @@ pub(crate) fn run_extract_archive_shard(
                 Ok(())
             },
         )
-    } else {
+    } else if archive_index.patch_manifest.is_none() {
         extractor.extract_entries_with_progress(
             &staging_dir,
             work.password.as_deref(),
@@ -587,6 +600,49 @@ pub(crate) fn run_extract_archive_shard(
             &work.expected_files,
             extraction_progress_buffer_bytes,
             &mut on_extract_progress,
+        )
+    } else {
+        let hdiff_inputs = {
+            let prepared = work.prepared.lock().unwrap();
+            let mut inputs = std::collections::BTreeMap::<String, Vec<(u64, u64)>>::new();
+            if let Some((plan, _)) = prepared
+                .as_ref()
+                .and_then(|state| state.patch_plan.as_ref())
+            {
+                for entry in &plan.entries {
+                    if let PlannedPatchSource::Hdiff {
+                        payload, base_size, ..
+                    } = &entry.source
+                    {
+                        let key = payload
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .to_ascii_lowercase();
+                        inputs
+                            .entry(key)
+                            .or_default()
+                            .push((*base_size, entry.expected_size));
+                    }
+                }
+            }
+            inputs
+        };
+        extractor.extract_entries_with_progress_and_file(
+            &staging_dir,
+            work.password.as_deref(),
+            &archive_index,
+            &entries,
+            &work.expected_files,
+            extraction_progress_buffer_bytes,
+            &mut on_extract_progress,
+            |source, normalized, _| {
+                if let Some(sizes) = hdiff_inputs.get(&normalized.to_ascii_lowercase()) {
+                    for &(old_size, new_size) in sizes {
+                        crate::patch_apply::validate_hdiff_input(source, old_size, new_size)?;
+                    }
+                }
+                Ok(())
+            },
         )
     };
 
@@ -629,7 +685,7 @@ pub(crate) fn run_finish_archive(work: std::sync::Arc<ArchiveWork>) -> TaskRun {
         }
     };
     if let Some((plan, _report)) = prepared.patch_plan {
-        return super::patch::schedule_patch_apply(work, PatchApplyWork::new(plan));
+        return super::patch::schedule_patch_apply(Some(work), PatchApplyWork::new(plan));
     }
     super::commit::finish_archive(work, prepared.staging_dir, prepared.deferred_commit_paths)
 }

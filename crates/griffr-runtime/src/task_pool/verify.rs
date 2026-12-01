@@ -53,12 +53,19 @@ pub(crate) fn run_verify(
     expected_size: Option<u64>,
     on_fail: Option<Box<super::types::Task>>,
     event_tx: &flume::Sender<super::types::WorkerEvent>,
-) -> super::graph::TaskRun {
-    finish_verify(
+) -> (super::graph::TaskRun, u64) {
+    let mut read_bytes = 0;
+    let issue = build_issue_impl(
+        None,
+        path,
         logical_path,
-        build_issue(path, logical_path, expected_hash, expected_size),
-        on_fail,
-        event_tx,
+        expected_hash,
+        expected_size,
+        &mut read_bytes,
+    );
+    (
+        finish_verify(logical_path, issue, on_fail, event_tx),
+        read_bytes,
     )
 }
 
@@ -97,6 +104,7 @@ fn finish_verify(
 
 struct Md5VerifyEntry {
     file: Option<File>,
+    read_bytes: u64,
     logical_path: String,
     expected_hash: ContentHash,
     expected_size: Option<u64>,
@@ -121,6 +129,7 @@ impl Md5VerifyEntry {
 
         let mut entry = Self {
             file: None,
+            read_bytes: 0,
             logical_path: logical_path.clone(),
             expected_hash: expected_hash.clone(),
             expected_size: *expected_size,
@@ -174,10 +183,15 @@ impl Md5VerifyEntry {
     }
 }
 
+pub(crate) struct Md5VerifyBatchResult {
+    pub(crate) run: super::graph::TaskRun,
+    pub(crate) storage_read_bytes: u64,
+}
+
 pub(crate) fn run_md5_verify_batch(
     tasks: &mut [&mut Task],
     event_tx: &flume::Sender<super::types::WorkerEvent>,
-) -> Vec<super::graph::TaskRun> {
+) -> Vec<Md5VerifyBatchResult> {
     debug_assert!(tasks.len() >= 2);
     debug_assert!(tasks.iter().all(|task| is_md5_verify_task(task)));
 
@@ -215,6 +229,8 @@ pub(crate) fn run_md5_verify_batch(
                 Ok(0) => entries[index].file = None,
                 Ok(read) => {
                     lengths[index] = read;
+                    entries[index].read_bytes =
+                        entries[index].read_bytes.saturating_add(read as u64);
                     any_read = true;
                 }
                 Err(_) => {
@@ -246,7 +262,11 @@ pub(crate) fn run_md5_verify_batch(
                     entry.issue = Some(entry.hash_failure(Some(actual_hash)));
                 }
             }
-            finish_verify(&entry.logical_path, entry.issue, entry.on_fail, event_tx)
+            let run = finish_verify(&entry.logical_path, entry.issue, entry.on_fail, event_tx);
+            Md5VerifyBatchResult {
+                run,
+                storage_read_bytes: entry.read_bytes,
+            }
         })
         .collect()
 }
@@ -376,6 +396,7 @@ impl VerifiedArtifactCache {
             logical_path,
             &expected_hash,
             expected_size,
+            &mut 0,
         )
     }
 }
@@ -387,7 +408,14 @@ pub(crate) fn build_issue(
     expected_size: Option<u64>,
 ) -> Option<FileIssue> {
     let expected_hash = expected_hash.into();
-    build_issue_impl(None, path, logical_path, &expected_hash, expected_size)
+    build_issue_impl(
+        None,
+        path,
+        logical_path,
+        &expected_hash,
+        expected_size,
+        &mut 0,
+    )
 }
 
 fn build_issue_impl(
@@ -396,6 +424,7 @@ fn build_issue_impl(
     logical_path: &str,
     expected_hash: &ContentHash,
     expected_size: Option<u64>,
+    read_bytes: &mut u64,
 ) -> Option<FileIssue> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -447,7 +476,7 @@ fn build_issue_impl(
             kind: FileIssueKind::SizeMismatch,
         })
     } else {
-        match file_hash(path, expected_hash) {
+        match file_hash_counted(path, expected_hash, read_bytes) {
             Ok(actual_hash) if actual_hash == *expected_hash => None,
             Ok(actual_hash) => Some(FileIssue {
                 path: logical_path.to_string(),
@@ -530,6 +559,14 @@ pub(crate) fn verify_candidate_cancellable(
 }
 
 pub(crate) fn file_hash(path: &Path, expected_hash: &ContentHash) -> Result<ContentHash> {
+    file_hash_counted(path, expected_hash, &mut 0)
+}
+
+fn file_hash_counted(
+    path: &Path,
+    expected_hash: &ContentHash,
+    read_bytes: &mut u64,
+) -> Result<ContentHash> {
     let mut file = open_sequential_read(path).map_err(|e| Error::IoAt {
         action: "open file",
         path: path.to_path_buf(),
@@ -542,6 +579,7 @@ pub(crate) fn file_hash(path: &Path, expected_hash: &ContentHash) -> Result<Cont
             if n == 0 {
                 break;
             }
+            *read_bytes = read_bytes.saturating_add(n as u64);
             hasher.update(&buffer[..n]);
         }
         Ok(())
@@ -615,8 +653,13 @@ mod tests {
         let runs = super::run_md5_verify_batch(&mut task_refs, &event_tx);
 
         assert_eq!(runs.len(), payloads.len());
-        assert!(runs[..3].iter().all(|run| run.failure_details().is_none()));
-        assert!(runs[3].failure_details().is_some());
+        assert!(runs[..3]
+            .iter()
+            .all(|result| result.run.failure_details().is_none()));
+        assert!(runs[3].run.failure_details().is_some());
+        for (result, payload) in runs.iter().zip(&payloads) {
+            assert_eq!(result.storage_read_bytes, payload.len() as u64);
+        }
         let outcomes = event_rx
             .try_iter()
             .filter_map(|event| match event {
@@ -633,6 +676,43 @@ mod tests {
                 ..
             } if issue.kind == FileIssueKind::HashMismatch && issue.actual_hash.is_some()
         ));
+    }
+
+    #[test]
+    fn md5_batch_records_zero_bytes_for_metadata_size_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 4096];
+        let good_path = temp.path().join("good.bin");
+        let mismatch_path = temp.path().join("mismatch.bin");
+        fs::write(&good_path, &payload).unwrap();
+        fs::write(&mismatch_path, &payload).unwrap();
+        let expected = griffr_core::to_hex(&md5::md5(&payload));
+        let mut tasks = [
+            Task::Verify {
+                path: mismatch_path,
+                logical_path: "mismatch.bin".to_owned(),
+                expected_hash: ContentHash::Md5(expected.clone()),
+                expected_size: Some(payload.len() as u64 + 1),
+                on_fail: None,
+            },
+            Task::Verify {
+                path: good_path,
+                logical_path: "good.bin".to_owned(),
+                expected_hash: ContentHash::Md5(expected),
+                expected_size: Some(payload.len() as u64),
+                on_fail: None,
+            },
+        ];
+        let mut task_refs = tasks.iter_mut().collect::<Vec<_>>();
+        let (event_tx, _event_rx) = flume::unbounded();
+
+        let results = super::run_md5_verify_batch(&mut task_refs, &event_tx);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].storage_read_bytes, 0);
+        assert!(results[0].run.failure_details().is_some());
+        assert_eq!(results[1].storage_read_bytes, payload.len() as u64);
+        assert!(results[1].run.failure_details().is_none());
     }
 
     #[test]
@@ -671,5 +751,81 @@ mod tests {
         fs::write(&path, b"123456789").unwrap();
         let expected = ContentHash::crc64_xz_decimal("11051210869376104954").unwrap();
         assert!(super::build_issue(&path, "artifact.bin", &expected, Some(9)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use crate::task_pool::{Task, TaskPoolConfig};
+
+    #[test]
+    fn scalar_verify_reports_actual_bytes_including_early_failure() {
+        use crate::task_pool::run_tasks;
+        use crate::task_pool::workload::{CompactWorkload, QuantitySource, WorkloadCaptureConfig};
+        use md5::Digest;
+        let temp = tempfile::tempdir().unwrap();
+        let data = b"scalar verify bytes";
+        let hash = crate::ContentHash::md5(griffr_core::to_hex(&md5::Md5::digest(data))).unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, data).unwrap();
+        for (name, expected_size, expected_bytes, should_fail, present) in [
+            ("match", data.len() as u64, data.len() as u64, false, true),
+            ("size-mismatch", 1, 0, true, true),
+            ("missing", data.len() as u64, 0, true, false),
+        ] {
+            let trace = temp.path().join(format!("{name}.ndjson"));
+            let config = TaskPoolConfig {
+                workload_capture: Some(WorkloadCaptureConfig::streaming_strict(
+                    &trace,
+                    "scalar-verify",
+                )),
+                ..TaskPoolConfig::default()
+            };
+            let result = run_tasks(
+                vec![Task::Verify {
+                    path: if present {
+                        path.clone()
+                    } else {
+                        temp.path().join("missing")
+                    },
+                    logical_path: name.to_string(),
+                    expected_hash: hash.clone(),
+                    expected_size: Some(expected_size),
+                    on_fail: None,
+                }],
+                config,
+            )
+            .unwrap();
+            assert_eq!(result.metrics.graph.failed_nodes, usize::from(should_fail));
+            // A failed workload may be ineligible for counterfactual replay;
+            // inspect its actual Finished sample directly.
+            let trace = crate::task_pool::workload::WorkloadTrace::from_path(trace).unwrap();
+            use crate::task_pool::workload::{WorkloadEventKind, WorkloadRecordPayload};
+            let samples = trace
+                .records
+                .iter()
+                .filter_map(|r| match &r.payload {
+                    WorkloadRecordPayload::Event(e) => match &e.kind {
+                        WorkloadEventKind::Finished {
+                            observed_service, ..
+                        } => Some(observed_service.storage_read_bytes),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].source, QuantitySource::Observed);
+            assert_eq!(samples[0].value, expected_bytes);
+            if !should_fail {
+                assert_eq!(
+                    CompactWorkload::from_trace(&trace)
+                        .unwrap()
+                        .work_units
+                        .len(),
+                    1
+                );
+            }
+        }
     }
 }

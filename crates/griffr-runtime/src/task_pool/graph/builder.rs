@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU64;
 
 use super::super::types::Task;
 use crate::error::{Error, Result};
@@ -13,7 +14,7 @@ pub(crate) struct TaskDependencyToken(pub(super) u64);
 pub struct NodeId(u32);
 
 impl NodeId {
-    pub(super) fn new(index: usize) -> Result<Self> {
+    pub(crate) fn new(index: usize) -> Result<Self> {
         let raw = u32::try_from(index).map_err(|_| Error::Message {
             context: "Task pool error: ",
             detail: "task graph contains more than u32::MAX nodes".into(),
@@ -28,6 +29,38 @@ impl NodeId {
     #[cfg(test)]
     pub(crate) const fn from_index(index: u32) -> Self {
         Self(index)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskOrigin {
+    Root,
+    StaticDependency,
+    DynamicExpansion,
+    Continuation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DagHint {
+    pub(crate) origin: TaskOrigin,
+    pub(crate) depth: u32,
+    pub(crate) local_rank: Option<NonZeroU64>,
+}
+
+impl DagHint {
+    pub(crate) const fn new(origin: TaskOrigin, depth: u32) -> Self {
+        Self {
+            origin,
+            depth,
+            local_rank: None,
+        }
+    }
+
+    pub(crate) const fn uses_continuation_lane(self) -> bool {
+        matches!(
+            self.origin,
+            TaskOrigin::DynamicExpansion | TaskOrigin::Continuation
+        )
     }
 }
 
@@ -65,6 +98,7 @@ pub struct TaskGraphSummary {
 struct BuilderNode {
     task: Task,
     dependencies: Vec<NodeId>,
+    dag_hint: DagHint,
 }
 
 /// Builds a command-scoped DAG. A newly added node may depend only on nodes
@@ -108,7 +142,22 @@ impl TaskGraphBuilder {
                 });
             }
         }
-        self.nodes.push(BuilderNode { task, dependencies });
+        let dag_hint = if dependencies.is_empty() {
+            DagHint::new(TaskOrigin::Root, 0)
+        } else {
+            let depth = dependencies
+                .iter()
+                .map(|dependency| self.nodes[dependency.index()].dag_hint.depth)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            DagHint::new(TaskOrigin::StaticDependency, depth)
+        };
+        self.nodes.push(BuilderNode {
+            task,
+            dependencies,
+            dag_hint,
+        });
         Ok(id)
     }
 
@@ -128,7 +177,7 @@ impl TaskGraphBuilder {
                 dependents: Vec::new(),
                 waiters: Vec::new(),
                 waiting_remaining: 0,
-                continuation: false,
+                dag_hint: node.dag_hint,
             })
             .collect::<Vec<_>>();
 

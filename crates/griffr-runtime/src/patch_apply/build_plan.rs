@@ -352,110 +352,14 @@ pub(crate) fn build_patch_plan_with_probe_cache(
             Some(size.saturating_sub(existing))
         })
         .sum::<u64>();
-    let mut entries = Vec::with_capacity(manifest.files.len());
-    let mut missing = Vec::new();
-    let mut final_delta: i128 = 0;
-
-    for entry in &manifest.files {
-        let relative = parse_safe_relative_path("patch.json file name", &entry.name)?;
-        let destination = vfs_destination.join(&relative);
-        let logical_destination = logical_vfs_destination.join(&relative);
-        let logical = relative.to_string_lossy().replace('\\', "/");
-        let existing_path = if options.external_asset_root.is_some() {
-            &logical_destination
-        } else {
-            &destination
-        };
-        let existing_size = metadata_len(existing_path);
-        final_delta += i128::from(entry.size) - i128::from(existing_size);
-
-        let source = if verification_cache
-            .build_issue(existing_path, &logical, &entry.md5, Some(entry.size))
-            .is_none()
-        {
-            PlannedPatchSource::AlreadyPresent
-        } else if let Some(local_path) = entry.effective_local_path() {
-            let archive_path = archive_payload_path(PATCH_FILES_STAGE_DIR, local_path)?;
-            if !archive_entries.contains_key(&normalized_archive_path(&archive_path)) {
-                missing.push(format!(
-                    "{} (missing local payload {})",
-                    entry.name,
-                    archive_path.display()
-                ));
-                continue;
-            }
-            PlannedPatchSource::Local {
-                payload: archive_path,
-            }
-        } else {
-            let mut selected = None;
-            let mut failures = Vec::new();
-            for diff in &entry.patch {
-                let base_relative =
-                    parse_safe_relative_path("patch.json base_file", diff.effective_base_file())?;
-                let verified_base = logical_vfs_destination.join(&base_relative);
-                let planned_base = vfs_destination.join(&base_relative);
-                let base_logical = base_relative.to_string_lossy().replace('\\', "/");
-                let payload =
-                    archive_payload_path(PATCH_DIFF_STAGE_DIR, diff.effective_patch_path())?;
-                if verification_cache
-                    .build_issue(
-                        &verified_base,
-                        &base_logical,
-                        &diff.base_md5,
-                        Some(diff.base_size),
-                    )
-                    .is_some()
-                {
-                    failures.push(format!("{} (base mismatch)", base_relative.display()));
-                    continue;
-                }
-                if !archive_entries.contains_key(&normalized_archive_path(&payload)) {
-                    failures.push(format!("{} (payload missing)", payload.display()));
-                    continue;
-                }
-                selected = Some(PlannedPatchSource::Hdiff {
-                    base: planned_base,
-                    payload,
-                    base_md5: diff.base_md5.clone(),
-                    base_size: diff.base_size,
-                });
-                break;
-            }
-            match selected {
-                Some(source) => source,
-                None => {
-                    missing.push(format!(
-                        "{} ({})",
-                        entry.name,
-                        if failures.is_empty() {
-                            "no patch candidates".to_string()
-                        } else {
-                            failures.join("; ")
-                        }
-                    ));
-                    continue;
-                }
-            }
-        };
-        entries.push(PlannedPatchEntry {
-            name: entry.name.clone(),
-            destination,
-            expected_md5: entry.md5.clone(),
-            expected_size: entry.size,
-            source,
-        });
-    }
-
-    if !missing.is_empty() {
-        return Err(Error::Message {
-            context: "VFS error: ",
-            detail: format!(
-                "The patch check found entries that cannot be repaired: {}",
-                missing.join(", ")
-            ),
-        });
-    }
+    let (entries, final_delta) = select_patch_entries(
+        manifest,
+        &logical_vfs_destination,
+        &vfs_destination,
+        verification_cache,
+        |path| archive_entries.contains_key(&normalized_archive_path(path)),
+        |path| path,
+    )?;
 
     let logical_outputs = entries
         .iter()
@@ -569,6 +473,176 @@ pub(crate) fn build_patch_plan_with_probe_cache(
         delete_entries: plan.delete_paths.len(),
     };
     Ok((plan, report))
+}
+
+fn select_patch_entries(
+    manifest: &griffr_hypergryph_api::ResourcePatch,
+    logical_vfs_destination: &Path,
+    vfs_destination: &Path,
+    verification_cache: &VerifiedArtifactCache,
+    payload_exists: impl Fn(&Path) -> bool,
+    payload_relative: impl Fn(PathBuf) -> PathBuf,
+) -> Result<(Vec<PlannedPatchEntry>, i128)> {
+    let mut entries = Vec::with_capacity(manifest.files.len());
+    let mut missing = Vec::new();
+    let mut final_delta: i128 = 0;
+
+    for entry in &manifest.files {
+        let relative = parse_safe_relative_path("patch.json file name", &entry.name)?;
+        let destination = vfs_destination.join(&relative);
+        let logical_destination = logical_vfs_destination.join(&relative);
+        let logical = relative.to_string_lossy().replace('\\', "/");
+        let existing_path = &logical_destination;
+        let existing_size = metadata_len(existing_path);
+        final_delta += i128::from(entry.size) - i128::from(existing_size);
+
+        let source = if verification_cache
+            .build_issue(existing_path, &logical, &entry.md5, Some(entry.size))
+            .is_none()
+        {
+            PlannedPatchSource::AlreadyPresent
+        } else if let Some(local_path) = entry.effective_local_path() {
+            let archive_path = archive_payload_path(PATCH_FILES_STAGE_DIR, local_path)?;
+            if !payload_exists(&archive_path) {
+                missing.push(format!(
+                    "{} (missing local payload {})",
+                    entry.name,
+                    archive_path.display()
+                ));
+                continue;
+            }
+            PlannedPatchSource::Local {
+                payload: payload_relative(archive_path),
+            }
+        } else {
+            let mut selected = None;
+            let mut failures = Vec::new();
+            for diff in &entry.patch {
+                let base_relative =
+                    parse_safe_relative_path("patch.json base_file", diff.effective_base_file())?;
+                let verified_base = logical_vfs_destination.join(&base_relative);
+                let planned_base = vfs_destination.join(&base_relative);
+                let base_logical = base_relative.to_string_lossy().replace('\\', "/");
+                let payload =
+                    archive_payload_path(PATCH_DIFF_STAGE_DIR, diff.effective_patch_path())?;
+                if verification_cache
+                    .build_issue(
+                        &verified_base,
+                        &base_logical,
+                        &diff.base_md5,
+                        Some(diff.base_size),
+                    )
+                    .is_some()
+                {
+                    failures.push(format!("{} (base mismatch)", base_relative.display()));
+                    continue;
+                }
+                if !payload_exists(&payload) {
+                    failures.push(format!("{} (payload missing)", payload.display()));
+                    continue;
+                }
+                selected = Some(PlannedPatchSource::Hdiff {
+                    base: planned_base,
+                    payload: payload_relative(payload),
+                    base_md5: diff.base_md5.clone(),
+                    base_size: diff.base_size,
+                });
+                break;
+            }
+            match selected {
+                Some(source) => source,
+                None => {
+                    missing.push(format!(
+                        "{} ({})",
+                        entry.name,
+                        if failures.is_empty() {
+                            "no patch candidates".to_string()
+                        } else {
+                            failures.join("; ")
+                        }
+                    ));
+                    continue;
+                }
+            }
+        };
+        entries.push(PlannedPatchEntry {
+            name: logical,
+            destination,
+            expected_md5: entry.md5.clone(),
+            expected_size: entry.size,
+            source,
+        });
+    }
+
+    if !missing.is_empty() {
+        return Err(Error::Message {
+            context: "VFS error: ",
+            detail: format!(
+                "The patch check found entries that cannot be repaired: {}",
+                missing.join(", ")
+            ),
+        });
+    }
+
+    Ok((entries, final_delta))
+}
+
+pub(crate) fn plan_extracted_patch(install_root: &Path) -> Result<Option<PatchPlan>> {
+    let manifest_path = install_root.join(PATCH_MANIFEST_NAME);
+    let stage_root = install_root.join(PATCH_STAGE_DIR);
+    let manifest: griffr_hypergryph_api::ResourcePatch = match std::fs::read(&manifest_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !stage_root.exists() => {
+            return Ok(None);
+        }
+        Err(source) => {
+            return Err(Error::IoAt {
+                action: "open file",
+                path: manifest_path,
+                source,
+            })
+        }
+    };
+    let vfs_base_path =
+        parse_safe_relative_path("patch.json vfs_base_path", manifest.vfs_base_path.trim())?;
+    let vfs_destination = install_root.join(&vfs_base_path);
+    let (entries, _) = select_patch_entries(
+        &manifest,
+        &vfs_destination,
+        &vfs_destination,
+        &VerifiedArtifactCache::default(),
+        |path| install_root.join(path).is_file(),
+        |path| {
+            path.strip_prefix(PATCH_STAGE_DIR)
+                .expect("patch payload prefix")
+                .to_path_buf()
+        },
+    )?;
+    let delete_manifest = install_root.join(DELETE_FILES_MANIFEST_NAME);
+    let delete_paths = match std::fs::read_to_string(&delete_manifest) {
+        Ok(contents) => parse_delete_files_manifest(&contents)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(source) => {
+            return Err(Error::IoAt {
+                action: "open file",
+                path: delete_manifest,
+                source,
+            })
+        }
+    };
+    let plan = PatchPlan {
+        schema_version: PatchPlan::SCHEMA_VERSION,
+        install_root: install_root.to_path_buf(),
+        stage_root,
+        vfs_base_path,
+        vfs_destination,
+        work_dir: None,
+        entries,
+        delete_paths,
+        deferred_paths: Vec::new(),
+    };
+    plan.validate()?;
+    Ok(Some(plan))
 }
 
 #[cfg(test)]

@@ -772,14 +772,11 @@ fn every_command_surface_has_a_working_help_contract() {
         &["stage", "--help"],
         &["stage", "inspect", "--help"],
         &["stage", "fetch", "--help"],
-        &["stage", "apply", "--help"],
-        &["stage", "resume", "--help"],
         &["recover", "--help"],
         &["launch", "--help"],
         &["verify", "--help"],
         &["resources", "--help"],
         &["resources", "sync", "--help"],
-        &["setup-persistent-resources", "--help"],
         &["info", "--help"],
         &["news", "--help"],
         &["debug", "--help"],
@@ -1006,18 +1003,18 @@ fn local_launcher_service_drives_install_repair_stage_update_and_uninstall() {
     }
     assert!(stage.join(v2.archive_name).is_file());
 
-    let mut stage_apply_args = args(&[
+    let mut staged_update_args = args(&[
         "--quiet",
-        "stage",
-        "apply",
+        "update",
+        "--require-staged",
         "--resources",
         "package-only",
         "--gateway",
         &server.base,
     ]);
-    push_path(&mut stage_apply_args, "--path", &install);
-    push_path(&mut stage_apply_args, "--stage-dir", &stage);
-    command(stage_apply_args);
+    push_path(&mut staged_update_args, "--path", &install);
+    push_path(&mut staged_update_args, "--stage-dir", &stage);
+    command(staged_update_args);
     assert_eq!(
         fs::read(install.join("core.bin")).unwrap(),
         v2.files["core.bin"]
@@ -1086,18 +1083,6 @@ fn local_launcher_service_drives_install_repair_stage_update_and_uninstall() {
     let resource_path = persistent.join(resources.file_name);
     assert_eq!(fs::read(&resource_path).unwrap(), resources.file);
 
-    let mut legacy_resource_args = args(&[
-        "--quiet",
-        "setup-persistent-resources",
-        "--allow-download",
-        "--file-set",
-        "initial",
-        "--gateway",
-        &server.base,
-    ]);
-    push_path(&mut legacy_resource_args, "--path", &install);
-    command(legacy_resource_args);
-
     let mut decrypt_index_args = args(&["debug", "decrypt-res-index"]);
     push_path(&mut decrypt_index_args, "--path", &persistent);
     command(decrypt_index_args);
@@ -1143,10 +1128,6 @@ fn local_launcher_service_drives_install_repair_stage_update_and_uninstall() {
     let mut recover_args = args(&["--quiet", "recover"]);
     push_path(&mut recover_args, "--path", &install);
     command_fails(recover_args, "No install change marker found");
-
-    let mut legacy_resume_args = args(&["--quiet", "stage", "resume"]);
-    push_path(&mut legacy_resume_args, "--path", &install);
-    command_fails(legacy_resume_args, "No install change marker found");
 
     let mut detach_args = args(&["--quiet", "uninstall", "--detach", "--yes"]);
     push_path(&mut detach_args, "--path", &install);

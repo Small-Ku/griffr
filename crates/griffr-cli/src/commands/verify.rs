@@ -838,7 +838,7 @@ pub async fn verify(
                 force_copy,
                 relink_reuse,
                 scope,
-                opts,
+                opts.clone(),
             )
             .await
             {
@@ -866,6 +866,7 @@ pub async fn verify(
             parallel_jobs,
             |item| &item.volume_keys,
             |item| {
+                let opts = opts.clone();
                 let api_client = api_client.clone();
                 let runner_group = runner_group.clone();
                 let runner_config = runner_config.clone();

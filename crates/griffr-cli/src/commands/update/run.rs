@@ -90,7 +90,8 @@ pub(super) async fn update_internal(
                     ));
                     return Ok(());
                 }
-                crate::commands::predownload::resume(local.install_path.clone(), opts).await?;
+                crate::commands::predownload::resume(local.install_path.clone(), opts.clone())
+                    .await?;
                 local = detect_local_install(&path).await?;
                 resumed_pending_patch = true;
             }
@@ -427,18 +428,7 @@ pub(super) async fn update_internal(
     let package_kind = archive_kind.unwrap_or(ArchivePackageKind::Full);
     let predownload_stage_dir =
         if !use_manifest_update && use_predownload && package_kind == ArchivePackageKind::Patch {
-            Some(
-                recovery_stage_dir
-                    .or(predownload_dir_override)
-                    .unwrap_or_else(|| {
-                        crate::commands::predownload::stage_dir_for_request(
-                            &local.install_path,
-                            &version_info,
-                            &package_request_version,
-                            &version_info.version,
-                        )
-                    }),
-            )
+            recovery_stage_dir.or(predownload_dir_override)
         } else {
             None
         };
@@ -779,7 +769,6 @@ pub async fn update(
     force_copy: bool,
     stage_dir: Option<PathBuf>,
     require_staged: bool,
-    use_default_stage: bool,
     batch: crate::BatchArgs,
     patch_options: griffr_runtime::PatchApplyOptions,
     opts: GlobalOptions,
@@ -886,11 +875,11 @@ pub async fn update(
                 item.explicit_reuse,
                 item.peer_reuse,
                 force_copy,
-                use_default_stage || stage_dir.is_some(),
+                stage_dir.is_some(),
                 patch_options.clone(),
                 stage_dir.clone(),
                 require_staged,
-                opts,
+                opts.clone(),
             )
             .await;
             if let Err(error) = result {
@@ -915,6 +904,7 @@ pub async fn update(
             parallel_jobs,
             |item| &item.volume_keys,
             |item| {
+                let opts = opts.clone();
                 let api_client = api_client.clone();
                 let runner_group = runner_group.clone();
                 let runner_config = runner_config.clone();
@@ -933,7 +923,7 @@ pub async fn update(
                             item.explicit_reuse,
                             item.peer_reuse,
                             force_copy,
-                            use_default_stage || stage_dir.is_some(),
+                            stage_dir.is_some(),
                             patch_options,
                             stage_dir,
                             require_staged,
@@ -964,29 +954,4 @@ pub async fn update(
     } else {
         Err(crate::commands::batch::batch_error("Update", &failures))
     }
-}
-
-pub(crate) async fn apply_staged_predownload(
-    path: PathBuf,
-    overrides: crate::InstallTargetOverrideArgs,
-    predownload_dir_override: Option<PathBuf>,
-    patch_options: griffr_runtime::PatchApplyOptions,
-    opts: GlobalOptions,
-) -> Result<()> {
-    let mut task_pool_runner = TaskPoolRunner::new(opts.task_pool_config())?;
-    update_internal(
-        None,
-        &mut task_pool_runner,
-        path,
-        overrides,
-        Vec::new(),
-        Vec::new(),
-        false,
-        true,
-        patch_options,
-        predownload_dir_override,
-        true,
-        opts,
-    )
-    .await
 }

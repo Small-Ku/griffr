@@ -33,7 +33,7 @@ Hardlink assertions are physical identity checks rather than content checks:
   keeps the E2E suite compatible with the repository's Rust 1.97.1 stable CI.
 
 `CI` compiles this suite once per platform with the `ci` Cargo profile, archives the
-result with cargo-nextest, and fans the archive out across four deterministic hash shards on
+result with cargo-nextest, and runs the complete archive once per platform on
 Ubuntu 24.04 and Windows Server 2025. The test runners do not rebuild the workspace. The
 equivalent local Windows entry point is:
 
@@ -54,8 +54,9 @@ compiled test payload:
 2. Linux and Windows each compile the workspace test graph once with `[profile.ci]` and
    `cargo nextest archive`. The archive contains test executables, required dynamic libraries,
    Cargo metadata, and non-test binaries needed by integration tests.
-3. Four `hash:m/4` nextest jobs per platform download that archive and run independent
-   deterministic shards. The real-process CLI E2E is part of this archive.
+3. One nextest job per platform downloads the archive and runs every non-ignored test with
+   nextest's native parallel execution. The real-process CLI E2E is part of this archive.
+   This avoids redundant runner startup, archive transfers and extraction for short test suites.
 4. Platform `cargo check`, release-profile check, all-features check, and `clippy -D warnings`
    fan out in parallel with the archive builds after the cheap repository-policy/rustfmt gates.
    They still reuse sccache entries from prior jobs/runs when compiler flags match, without putting
@@ -74,9 +75,8 @@ check, clippy, and the non-ignored workspace tests with current Rust nightly. St
 
 For branch protection, require the single **`CI / Required`** check rather than every matrix
 expansion. That aggregate job runs with `always()` and fails unless repository policy, rustfmt,
-feature boundaries, both platform build archives, both quality jobs, and both platform test matrices
-all finished successfully. This keeps the protected check name stable if shard counts or internal job
-names change.
+feature boundaries, both platform build archives, both quality jobs, and both platform test jobs
+all finished successfully. This keeps the protected check name stable if internal job names or test execution topology change.
 
 `.github/workflows/extended-platform.yml` is a separate weekly/manual host-integration lane.
 Its Ubuntu job installs Wine, clang, and lld, builds a tiny generated Windows PE fixture, launches

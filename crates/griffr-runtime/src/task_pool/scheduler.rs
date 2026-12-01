@@ -23,12 +23,22 @@ const MAX_IDLE_BLOCKING_DISPATCH_RETRIES: usize = 100;
 const MAX_WORKER_EVENTS_PER_TICK: usize = 256;
 const MAX_TASK_FINISHES_PER_TICK: usize = 256;
 
+mod global_capacity;
+
+#[cfg(feature = "hdiff-patch")]
+pub(crate) use global_capacity::HdiffMemoryLease;
+pub(crate) use global_capacity::{GlobalCapacityAuthority, GlobalCapacityRunner};
 mod metrics;
+mod observatory;
 mod progress;
 mod queue;
+#[cfg(all(test, feature = "hdiff-patch"))]
+#[path = "scheduler/tests/retention.rs"]
+mod retention_tests;
 mod routing;
 
 use metrics::SchedulerMetrics;
+use observatory::SchedulerTraceRecorder;
 use progress::TaskProgressReducer;
 use queue::{ScheduledTask, SchedulerQueue};
 use routing::{
@@ -42,11 +52,13 @@ pub(crate) enum TaskPriority {
 }
 
 struct TaskFinish {
+    global_lease: Option<global_capacity::GlobalCapacityLease>,
     node_id: super::graph::NodeId,
     path: String,
     resources: ResourceRequest,
     queue_wait: Duration,
     run_time: Duration,
+    observed_storage_read_bytes: Option<u64>,
     run: TaskRun,
 }
 
@@ -82,7 +94,7 @@ impl ReadyBacklog {
     fn extend(&mut self, ready: Vec<ReadyTask>) {
         for ready in ready {
             let class = run_class_index(run_class(&ready.task));
-            if ready.continuation {
+            if ready.dag_hint.uses_continuation_lane() {
                 self.continuation[class].push_back(ready);
             } else {
                 self.bulk[class].push_back(ready);
@@ -148,16 +160,48 @@ fn complete_task(
     graph: &mut TaskGraph,
     event_tx: &flume::Sender<WorkerEvent>,
     ready_backlog: &mut ReadyBacklog,
+    config: &TaskPoolConfig,
+    scheduler_trace: &mut SchedulerTraceRecorder,
 ) -> Result<()> {
+    let TaskFinish {
+        global_lease,
+        node_id,
+        path,
+        resources,
+        queue_wait,
+        run_time,
+        observed_storage_read_bytes,
+        run,
+    } = finish;
     *in_flight = (*in_flight).saturating_sub(1);
-    queue.release(&finish.resources);
-    metrics.record(finish.queue_wait, finish.run_time, &finish.resources);
-    if let Some((reason, report)) = finish.run.failure_details() {
+    queue.release_observed(node_id, &resources, config, scheduler_trace);
+    drop(global_lease);
+    metrics.record(queue_wait, run_time, &resources);
+    scheduler_trace.finished(
+        node_id,
+        &run,
+        queue_wait,
+        run_time,
+        observed_storage_read_bytes,
+    );
+    if let Some((reason, report)) = run.failure_details() {
         if report {
-            let _ = event_tx.send(WorkerEvent::failed(finish.path.clone(), reason.to_string()));
+            let _ = event_tx.send(WorkerEvent::failed(path.clone(), reason.to_string()));
         }
     }
-    let ready = graph.finish(finish.node_id, finish.run)?;
+    let expansion_parent =
+        matches!(&run, TaskRun::Expand(_) | TaskRun::ExpandThen { .. }).then_some(node_id);
+    let previous_node_count = graph.node_count();
+    let ready = graph.finish(node_id, run)?;
+    scheduler_trace.capture_graph_range(
+        graph,
+        previous_node_count,
+        graph.node_count(),
+        &ready,
+        expansion_parent,
+    );
+    scheduler_trace.created_range(previous_node_count, graph.node_count());
+    scheduler_trace.ready_tasks(&ready);
     ready_backlog.extend(ready);
     Ok(())
 }
@@ -171,6 +215,8 @@ fn complete_task_batch(
     graph: &mut TaskGraph,
     event_tx: &flume::Sender<WorkerEvent>,
     ready_backlog: &mut ReadyBacklog,
+    config: &TaskPoolConfig,
+    scheduler_trace: &mut SchedulerTraceRecorder,
 ) -> Result<()> {
     complete_task(
         first,
@@ -180,6 +226,8 @@ fn complete_task_batch(
         graph,
         event_tx,
         ready_backlog,
+        config,
+        scheduler_trace,
     )?;
     for _ in 1..MAX_TASK_FINISHES_PER_TICK {
         let Ok(finish) = finish_rx.try_recv() else {
@@ -193,6 +241,8 @@ fn complete_task_batch(
             graph,
             event_tx,
             ready_backlog,
+            config,
+            scheduler_trace,
         )?;
     }
     Ok(())
@@ -221,14 +271,13 @@ fn build_dispatcher(config: &TaskPoolConfig) -> Result<Arc<Dispatcher>> {
 fn runner_with_dispatcher(
     config: TaskPoolConfig,
     dispatcher: Arc<Dispatcher>,
+    global_capacity: GlobalCapacityRunner,
 ) -> Result<TaskPoolRunner> {
     validate_config(&config)?;
-    let (event_tx, event_rx) = flume::unbounded::<WorkerEvent>();
     Ok(TaskPoolRunner {
         config,
         dispatcher,
-        event_tx,
-        event_rx,
+        global_capacity,
     })
 }
 
@@ -239,13 +288,15 @@ impl TaskPoolRunnerGroup {
             dispatcher: build_dispatcher(&config)?,
             dispatcher_threads: config.dispatcher_threads,
             blocking_pool_limit: config.blocking_pool_limit,
+            global_capacity: GlobalCapacityAuthority::new(&config),
         })
     }
 
     pub fn runner(&self, mut config: TaskPoolConfig) -> Result<TaskPoolRunner> {
         config.dispatcher_threads = self.dispatcher_threads;
         config.blocking_pool_limit = self.blocking_pool_limit;
-        runner_with_dispatcher(config, self.dispatcher.clone())
+        let global_capacity = self.global_capacity.register();
+        runner_with_dispatcher(config, self.dispatcher.clone(), global_capacity)
     }
 }
 
@@ -253,7 +304,8 @@ impl TaskPoolRunner {
     pub fn new(config: TaskPoolConfig) -> Result<Self> {
         validate_config(&config)?;
         let dispatcher = build_dispatcher(&config)?;
-        runner_with_dispatcher(config, dispatcher)
+        let global_capacity = GlobalCapacityAuthority::new(&config).register();
+        runner_with_dispatcher(config, dispatcher, global_capacity)
     }
 
     pub fn run_batch(
@@ -269,14 +321,30 @@ impl TaskPoolRunner {
         mut graph: TaskGraph,
         progress: TaskProgress,
     ) -> Result<TaskPoolResult> {
-        while self.event_rx.try_recv().is_ok() {}
+        let _waiters = self.global_capacity.clear_waiters_on_run_exit();
+        // Keep late events from a failed coordinator isolated to its batch.
+        let (event_tx, event_rx) = flume::unbounded::<WorkerEvent>();
         let run_started_at = Instant::now();
         let metrics = SchedulerMetrics::default();
+        let mut scheduler_trace = SchedulerTraceRecorder::new_for_runner(
+            self.config.scheduler_trace,
+            run_started_at,
+            self.global_capacity.id(),
+        );
+        scheduler_trace.enable_workload_capture(
+            self.config.workload_capture.as_ref(),
+            &self.config,
+            self.global_capacity.hdiff_decoder_limit(),
+        )?;
+        scheduler_trace.capture_graph_range(&graph, 0, graph.node_count(), &[], None);
+        scheduler_trace.created_range(0, graph.node_count());
         let mut queue = SchedulerQueue::default();
         let mut volume_keys = VolumeKeyCache::default();
         let mut ready_backlog = ReadyBacklog::default();
         let graph_start_started_at = Instant::now();
-        ready_backlog.extend(graph.start());
+        let initial_ready = graph.start();
+        scheduler_trace.ready_tasks(&initial_ready);
+        ready_backlog.extend(initial_ready);
         let initial_graph_time = graph_start_started_at.elapsed();
         let ready_frontier_limit = self.config.ready_frontier_limit();
         let initial_routing_started_at = Instant::now();
@@ -285,6 +353,7 @@ impl TaskPoolRunner {
             &mut ready_backlog,
             &mut volume_keys,
             ready_frontier_limit,
+            &mut scheduler_trace,
         );
         let initial_routing_time = initial_routing_started_at.elapsed();
         let (initial_volume_cache_hits, initial_volume_cache_misses) = volume_keys.stats();
@@ -314,10 +383,11 @@ impl TaskPoolRunner {
                 &mut volume_keys,
                 ready_frontier_limit,
                 in_flight,
+                &mut scheduler_trace,
             );
             let mut worker_events_handled = 0usize;
             for _ in 0..MAX_WORKER_EVENTS_PER_TICK {
-                let Ok(event) = self.event_rx.try_recv() else {
+                let Ok(event) = event_rx.try_recv() else {
                     break;
                 };
                 record_worker_event(&mut progress, &mut outcomes, event);
@@ -329,9 +399,20 @@ impl TaskPoolRunner {
 
             let mut blocking_pool_busy = false;
             let mut blocking_dispatch_available = true;
-            while let Some(scheduled) = queue.pop_next(&self.config, blocking_dispatch_available) {
+            while let Some(scheduled) = queue.pop_next_observed_global(
+                &self.config,
+                blocking_dispatch_available,
+                &self.global_capacity,
+                &mut scheduler_trace,
+                ready_backlog.len,
+            ) {
                 if !graph.is_ready(scheduled.node_id) {
-                    queue.release(&scheduled.resources);
+                    queue.release_observed(
+                        scheduled.node_id,
+                        &scheduled.resources,
+                        &self.config,
+                        &mut scheduler_trace,
+                    );
                     continue;
                 }
 
@@ -339,13 +420,23 @@ impl TaskPoolRunner {
                 if super::verify::is_md5_verify_task(&scheduled[0].task) {
                     let capacity = super::verify::md5_verify_batch_capacity();
                     while scheduled.len() < capacity {
-                        let Some(next) = queue.pop_md5_verify_batch_member(&self.config) else {
+                        let Some(next) = queue.pop_md5_verify_batch_member_observed_global(
+                            &self.config,
+                            &self.global_capacity,
+                            &mut scheduler_trace,
+                            ready_backlog.len,
+                        ) else {
                             break;
                         };
                         if graph.is_ready(next.node_id) {
                             scheduled.push(next);
                         } else {
-                            queue.release(&next.resources);
+                            queue.release_observed(
+                                next.node_id,
+                                &next.resources,
+                                &self.config,
+                                &mut scheduler_trace,
+                            );
                         }
                     }
                 }
@@ -356,17 +447,19 @@ impl TaskPoolRunner {
                     .collect::<Vec<_>>();
                 let task_count = scheduled.len();
                 let attempt = if task_count > 1 {
-                    self.dispatch_md5_verify_batch(scheduled, finish_tx.clone())?
+                    self.dispatch_md5_verify_batch(scheduled, finish_tx.clone(), &event_tx)?
                 } else {
                     self.dispatch_scheduled(
                         scheduled.pop().expect("single scheduled task missing"),
                         finish_tx.clone(),
+                        &event_tx,
                     )?
                 };
                 match attempt {
                     DispatchAttempt::Submitted => {
                         for node_id in node_ids {
                             graph.mark_running(node_id)?;
+                            scheduler_trace.started(node_id);
                         }
                         in_flight = in_flight.saturating_add(task_count);
                         first_task_start.get_or_insert_with(|| run_started_at.elapsed());
@@ -374,7 +467,11 @@ impl TaskPoolRunner {
                     }
                     DispatchAttempt::BlockingPoolBusy(scheduled) => {
                         for scheduled in scheduled.into_iter().rev() {
-                            queue.restore_front(scheduled);
+                            queue.restore_front_observed(
+                                scheduled,
+                                &self.config,
+                                &mut scheduler_trace,
+                            );
                         }
                         blocking_pool_busy = true;
                         blocking_dispatch_available = false;
@@ -393,8 +490,14 @@ impl TaskPoolRunner {
                         &mut ready_backlog,
                         &mut volume_keys,
                         ready_frontier_limit,
+                        &mut scheduler_trace,
                     ) > 0
                 {
+                    continue;
+                }
+                if let Some(generation) = self.global_capacity.waiting_generation() {
+                    self.global_capacity
+                        .wait_for_change(generation, COORDINATOR_POLL_INTERVAL);
                     continue;
                 }
                 if blocking_pool_busy {
@@ -431,8 +534,10 @@ impl TaskPoolRunner {
                     &mut queue,
                     &metrics,
                     &mut graph,
-                    &self.event_tx,
+                    &event_tx,
                     &mut ready_backlog,
+                    &self.config,
+                    &mut scheduler_trace,
                 )?;
                 continue;
             }
@@ -449,8 +554,10 @@ impl TaskPoolRunner {
                         &mut queue,
                         &metrics,
                         &mut graph,
-                        &self.event_tx,
+                        &event_tx,
                         &mut ready_backlog,
+                        &self.config,
+                        &mut scheduler_trace,
                     )?;
                 }
                 Err(flume::RecvTimeoutError::Timeout)
@@ -474,7 +581,7 @@ impl TaskPoolRunner {
             }
         }
 
-        while let Ok(event) = self.event_rx.try_recv() {
+        while let Ok(event) = event_rx.try_recv() {
             record_worker_event(&mut progress, &mut outcomes, event);
         }
         progress.finish();
@@ -487,6 +594,7 @@ impl TaskPoolRunner {
         metrics.ready_frontier_limit = ready_frontier_limit;
         metrics.ready_backlog_peak = ready_backlog.peak_len;
         (metrics.volume_cache_hits, metrics.volume_cache_misses) = volume_keys.stats();
+        metrics.global_capacity = self.global_capacity.metrics();
         debug!(
             finished_tasks = metrics.finished_tasks,
             graph_nodes = graph_summary.total_nodes,
@@ -512,13 +620,18 @@ impl TaskPoolRunner {
             volume_count = metrics.volumes.len(),
             "task graph batch metrics"
         );
-        Ok(TaskPoolResult { outcomes, metrics })
+        Ok(TaskPoolResult {
+            outcomes,
+            metrics,
+            scheduler_trace: scheduler_trace.finish()?,
+        })
     }
 
     fn dispatch_md5_verify_batch(
         &self,
         scheduled: Vec<ScheduledTask>,
         finish_tx: flume::Sender<TaskFinish>,
+        event_tx: &flume::Sender<WorkerEvent>,
     ) -> Result<DispatchAttempt> {
         debug_assert!(scheduled.len() >= 2);
         debug_assert!(scheduled
@@ -528,7 +641,7 @@ impl TaskPoolRunner {
         let rejected_path = task_path(&scheduled[0].task);
         let job = Arc::new(Mutex::new(Some(scheduled)));
         let job_for_task = Arc::clone(&job);
-        let event_tx = self.event_tx.clone();
+        let event_tx = event_tx.clone();
         match self.dispatcher.dispatch_blocking(move || {
             let mut scheduled = job_for_task
                 .lock()
@@ -545,22 +658,27 @@ impl TaskPoolRunner {
             })) {
                 Ok(runs) => runs,
                 Err(_) => (0..scheduled.len())
-                    .map(|_| TaskRun::failed("MD5 verify batch panicked"))
+                    .map(|_| super::verify::Md5VerifyBatchResult {
+                        run: TaskRun::failed("MD5 verify batch panicked"),
+                        storage_read_bytes: 0,
+                    })
                     .collect(),
             };
             let run_time = started_at.elapsed();
-            for (scheduled, run) in scheduled.into_iter().zip(runs) {
+            for (scheduled, result) in scheduled.into_iter().zip(runs) {
                 let path = task_path(&scheduled.task);
                 let queue_wait = scheduled
                     .started_at
                     .saturating_duration_since(scheduled.enqueued_at);
                 let _ = finish_tx.send(TaskFinish {
+                    global_lease: scheduled.global_lease,
                     node_id: scheduled.node_id,
                     path,
                     resources: scheduled.resources,
                     queue_wait,
                     run_time,
-                    run,
+                    observed_storage_read_bytes: Some(result.storage_read_bytes),
+                    run: result.run,
                 });
             }
         }) {
@@ -589,20 +707,35 @@ impl TaskPoolRunner {
         &self,
         scheduled: ScheduledTask,
         finish_tx: flume::Sender<TaskFinish>,
+        event_tx: &flume::Sender<WorkerEvent>,
     ) -> Result<DispatchAttempt> {
         match scheduled.resources.run {
             RunClass::AsyncIo => {
                 let rejected_path = task_path(&scheduled.task);
-                let event_tx = self.event_tx.clone();
+                let event_tx = event_tx.clone();
                 let config = self.config.clone();
                 match self.dispatcher.dispatch(move || async move {
                     let ScheduledTask {
                         node_id,
+                        #[cfg(feature = "hdiff-patch")]
+                        mut task,
+                        #[cfg(not(feature = "hdiff-patch"))]
                         task,
                         resources,
                         enqueued_at,
                         started_at,
+                        global_lease,
                     } = scheduled;
+                    #[cfg(feature = "hdiff-patch")]
+                    let global_lease = {
+                        let mut lease = global_lease;
+                        if let Task::DecodeHdiffPatchEntry { retained, .. } = &mut task {
+                            if let Some(lease) = &mut lease {
+                                lease.bind_hdiff_memory(retained);
+                            }
+                        }
+                        lease
+                    };
                     let path = task_path(&task);
                     let queue_wait = started_at.saturating_duration_since(enqueued_at);
                     let run = match AssertUnwindSafe(run_async_task(
@@ -619,11 +752,13 @@ impl TaskPoolRunner {
                         Err(_) => TaskRun::failed("task run panicked"),
                     };
                     let _ = finish_tx.send(TaskFinish {
+                        global_lease,
                         node_id,
                         path,
                         resources,
                         queue_wait,
                         run_time: started_at.elapsed(),
+                        observed_storage_read_bytes: None,
                         run,
                     });
                 }) {
@@ -647,7 +782,7 @@ impl TaskPoolRunner {
                 // task outside the closure so the coordinator can restore it.
                 let job = Arc::new(Mutex::new(Some(scheduled)));
                 let job_for_task = Arc::clone(&job);
-                let event_tx = self.event_tx.clone();
+                let event_tx = event_tx.clone();
                 let config = self.config.clone();
                 match self.dispatcher.dispatch_blocking(move || {
                     let scheduled = job_for_task
@@ -661,9 +796,11 @@ impl TaskPoolRunner {
                         resources,
                         enqueued_at,
                         started_at,
+                        global_lease,
                     } = scheduled;
                     let path = task_path(&task);
                     let queue_wait = started_at.saturating_duration_since(enqueued_at);
+                    let mut observed_storage_read_bytes = None;
                     let run = match catch_unwind(AssertUnwindSafe(|| {
                         run_blocking_task(
                             task,
@@ -671,17 +808,20 @@ impl TaskPoolRunner {
                             config.extraction_progress_buffer_bytes,
                             config.extract_shards,
                             &event_tx,
+                            &mut observed_storage_read_bytes,
                         )
                     })) {
                         Ok(run) => run,
                         Err(_) => TaskRun::failed("task run panicked"),
                     };
                     let _ = finish_tx.send(TaskFinish {
+                        global_lease,
                         node_id,
                         path,
                         resources,
                         queue_wait,
                         run_time: started_at.elapsed(),
+                        observed_storage_read_bytes,
                         run,
                     });
                 }) {
@@ -769,6 +909,7 @@ fn refill_ready_frontier(
     volume_keys: &mut VolumeKeyCache,
     frontier_limit: usize,
     in_flight: usize,
+    scheduler_trace: &mut SchedulerTraceRecorder,
 ) -> usize {
     let routed = queue.queued_len().saturating_add(in_flight);
     route_ready_tasks(
@@ -776,6 +917,7 @@ fn refill_ready_frontier(
         ready,
         volume_keys,
         frontier_limit.saturating_sub(routed),
+        scheduler_trace,
     )
 }
 
@@ -784,6 +926,7 @@ fn route_ready_tasks(
     ready: &mut ReadyBacklog,
     volume_keys: &mut VolumeKeyCache,
     max_tasks: usize,
+    scheduler_trace: &mut SchedulerTraceRecorder,
 ) -> usize {
     let mut routed = 0usize;
     while routed < max_tasks {
@@ -791,11 +934,12 @@ fn route_ready_tasks(
             break;
         };
         let resources = task_resources_cached(&ready.task, volume_keys);
-        let priority = if ready.continuation {
+        let priority = if ready.dag_hint.uses_continuation_lane() {
             TaskPriority::Continuation
         } else {
             TaskPriority::Bulk
         };
+        scheduler_trace.routed(ready.id, priority, &resources);
         queue.push(ready.id, ready.task, resources, priority);
         routed = routed.saturating_add(1);
     }
@@ -819,6 +963,36 @@ mod frontier_tests {
     }
 
     #[test]
+    fn typed_dag_hints_preserve_ready_backlog_lane_order() {
+        use crate::task_pool::graph::{DagHint, ReadyTask, TaskOrigin};
+        use crate::task_pool::NodeId;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut backlog = ReadyBacklog::default();
+        backlog.extend(vec![
+            ReadyTask {
+                id: NodeId::from_index(0),
+                task: verify_task(temp.path().join("bulk.bin")),
+                dag_hint: DagHint::new(TaskOrigin::Root, 0),
+            },
+            ReadyTask {
+                id: NodeId::from_index(1),
+                task: verify_task(temp.path().join("dynamic.bin")),
+                dag_hint: DagHint::new(TaskOrigin::DynamicExpansion, 1),
+            },
+            ReadyTask {
+                id: NodeId::from_index(2),
+                task: verify_task(temp.path().join("continuation.bin")),
+                dag_hint: DagHint::new(TaskOrigin::Continuation, 0),
+            },
+        ]);
+
+        assert_eq!(backlog.pop().unwrap().id, NodeId::from_index(1));
+        assert_eq!(backlog.pop().unwrap().id, NodeId::from_index(2));
+        assert_eq!(backlog.pop().unwrap().id, NodeId::from_index(0));
+    }
+
+    #[test]
     fn ready_frontier_routes_only_the_requested_window() {
         let temp = tempfile::tempdir().unwrap();
         let mut backlog = ReadyBacklog::default();
@@ -830,7 +1004,8 @@ mod frontier_tests {
         let mut queue = SchedulerQueue::default();
         let mut volumes = VolumeKeyCache::default();
 
-        let routed = route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 256);
+        let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+        let routed = route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 256, &mut trace);
 
         assert_eq!(routed, 256);
         assert_eq!(queue.queued_len(), 256);
@@ -843,8 +1018,12 @@ mod frontier_tests {
         let mut backlog = ReadyBacklog::default();
         let mut graph = TaskGraph::from_tasks(vec![
             verify_task(PathBuf::from("cpu.bin")),
-            Task::ApplyExtractedVfsPatchManifest {
-                install_root: PathBuf::from("blocking"),
+            Task::VerifyMetadata {
+                path: PathBuf::from("blocking"),
+                logical_path: "blocking".to_string(),
+                expected_hash: crate::ContentHash::md5("00000000000000000000000000000000").unwrap(),
+                expected_size: 0,
+                on_fail: None,
             },
             Task::ApplyDeleteManifest {
                 install_root: PathBuf::from("async"),
@@ -855,6 +1034,12 @@ mod frontier_tests {
         assert_eq!(run_class(&backlog.pop().unwrap().task), RunClass::AsyncIo);
         assert_eq!(run_class(&backlog.pop().unwrap().task), RunClass::Cpu);
         assert_eq!(run_class(&backlog.pop().unwrap().task), RunClass::Blocking);
+        assert_eq!(
+            run_class(&Task::ApplyExtractedVfsPatchManifest {
+                install_root: PathBuf::from("patch-root"),
+            }),
+            RunClass::Cpu
+        );
     }
 }
 
@@ -911,5 +1096,535 @@ mod admission_config_tests {
 
         let error = validate_config(&config).unwrap_err().to_string();
         assert!(error.contains("reserved compio fallback lanes"));
+    }
+}
+
+#[cfg(test)]
+mod observatory_tests {
+    use super::*;
+    use crate::task_pool::graph::GraphExpansion;
+    use crate::task_pool::{
+        ResourceOccupancyAction, SchedulerCompletion, SchedulerTrace, SchedulerTraceEventKind,
+        TaskGraphBuilder,
+    };
+    use std::path::PathBuf;
+
+    fn delete_manifest_task(path: PathBuf) -> Task {
+        Task::ApplyDeleteManifest { install_root: path }
+    }
+
+    fn blocking_task(path: PathBuf) -> Task {
+        Task::VerifyMetadata {
+            path,
+            logical_path: "blocking".to_string(),
+            expected_hash: crate::ContentHash::md5("00000000000000000000000000000000").unwrap(),
+            expected_size: 0,
+            on_fail: None,
+        }
+    }
+
+    fn traced_config() -> TaskPoolConfig {
+        TaskPoolConfig::default().with_scheduler_trace(true)
+    }
+
+    fn prepare_paths(temp: &tempfile::TempDir, count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|index| {
+                let path = temp.path().join(format!("node-{index}"));
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn event_position(
+        trace: &SchedulerTrace,
+        predicate: impl Fn(&SchedulerTraceEventKind) -> bool,
+    ) -> usize {
+        trace
+            .events
+            .iter()
+            .position(|event| predicate(&event.kind))
+            .expect("expected trace event")
+    }
+
+    fn assert_dependency_finishes_before_ready(
+        trace: &SchedulerTrace,
+        dependency: usize,
+        dependent: usize,
+    ) {
+        let finished = event_position(
+            trace,
+            |kind| matches!(kind, SchedulerTraceEventKind::Finished { node_id, .. } if *node_id == dependency),
+        );
+        let ready = event_position(
+            trace,
+            |kind| matches!(kind, SchedulerTraceEventKind::Ready { node_id, .. } if *node_id == dependent),
+        );
+        assert!(finished < ready);
+    }
+
+    #[test]
+    fn traced_chain_records_lifecycle_and_resource_occupancy() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 3);
+
+        let mut builder = TaskGraphBuilder::new();
+        let first = builder.add_root(delete_manifest_task(paths[0].clone()));
+        let second = builder
+            .add_task(delete_manifest_task(paths[1].clone()), [first])
+            .unwrap();
+        builder
+            .add_task(delete_manifest_task(paths[2].clone()), [second])
+            .unwrap();
+
+        let result = run_task_graph(builder.build(), traced_config()).unwrap();
+        assert_eq!(result.metrics.graph.succeeded_nodes, 3);
+        let trace = result.scheduler_trace.expect("trace enabled");
+
+        for node_id in 0..3 {
+            let mut created = false;
+            let mut ready = false;
+            let mut routed = false;
+            let mut admitted = false;
+            let mut started = false;
+            let mut finished = false;
+            for event in &trace.events {
+                match &event.kind {
+                    SchedulerTraceEventKind::Created { node_id: id } if *id == node_id => {
+                        created = true;
+                    }
+                    SchedulerTraceEventKind::Ready { node_id: id, .. } if *id == node_id => {
+                        assert!(created);
+                        ready = true;
+                    }
+                    SchedulerTraceEventKind::Routed {
+                        node_id: id,
+                        demand,
+                        ..
+                    } if *id == node_id => {
+                        assert!(ready);
+                        assert_eq!(demand.network_class, None);
+                        assert_eq!(demand.metadata_volumes.len(), 1);
+                        assert_eq!(demand.mutation_paths.len(), 1);
+                        routed = true;
+                    }
+                    SchedulerTraceEventKind::Admitted { node_id: id, .. } if *id == node_id => {
+                        assert!(routed);
+                        admitted = true;
+                    }
+                    SchedulerTraceEventKind::Started { node_id: id } if *id == node_id => {
+                        assert!(admitted);
+                        started = true;
+                    }
+                    SchedulerTraceEventKind::Finished { node_id: id, .. } if *id == node_id => {
+                        assert!(started);
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(created && ready && routed && admitted && started && finished);
+        }
+
+        assert_dependency_finishes_before_ready(&trace, 0, 1);
+        assert_dependency_finishes_before_ready(&trace, 1, 2);
+        assert!(trace.events.iter().any(|event| matches!(
+            &event.kind,
+            SchedulerTraceEventKind::Occupancy {
+                action: ResourceOccupancyAction::Acquire,
+                occupancy,
+                ..
+            } if occupancy.mutation_paths_used >= 1
+                && occupancy.volumes.iter().any(|volume| volume.metadata_used >= 1)
+        )));
+        let final_release = trace
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                SchedulerTraceEventKind::Occupancy {
+                    action: ResourceOccupancyAction::Release,
+                    occupancy,
+                    ..
+                } => Some(occupancy),
+                _ => None,
+            });
+        let final_release = final_release.expect("finished task must release resources");
+        assert_eq!(final_release.cpu_used, 0);
+        assert_eq!(final_release.network_used, 0);
+        assert_eq!(final_release.blocking_used, 0);
+        assert_eq!(final_release.extract_used, 0);
+        assert_eq!(final_release.mutation_paths_used, 0);
+        assert!(final_release.storage_reserved_bytes.is_empty());
+        assert!(final_release.volumes.is_empty());
+    }
+
+    #[test]
+    fn m5_capture_path_keeps_existing_run_and_uses_unique_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("capture.ndjson");
+        std::fs::write(&base, "existing").unwrap();
+        let sibling = observatory::unique_capture_path(&base, 42);
+        assert_eq!(sibling, temp.path().join("capture.run-42.ndjson"));
+        assert_eq!(std::fs::read_to_string(base).unwrap(), "existing");
+    }
+
+    #[test]
+    fn m5_streaming_capture_round_trips_through_validate_compact_and_replay() {
+        use crate::task_pool::{
+            replay_workload, validate_workload_trace, CompactWorkload, ReplayPolicy,
+            WorkloadCaptureConfig, WorkloadTrace,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 3);
+        let trace_path = temp.path().join("synthetic-chain.ndjson");
+
+        let mut builder = TaskGraphBuilder::new();
+        let first = builder.add_root(delete_manifest_task(paths[0].clone()));
+        let second = builder
+            .add_task(delete_manifest_task(paths[1].clone()), [first])
+            .unwrap();
+        builder
+            .add_task(delete_manifest_task(paths[2].clone()), [second])
+            .unwrap();
+
+        let config = TaskPoolConfig {
+            workload_capture: Some(
+                WorkloadCaptureConfig::streaming_strict(&trace_path, "synthetic-source-tree")
+                    .with_workload_kind("synthetic-chain"),
+            ),
+            ..TaskPoolConfig::default()
+        };
+        let result = run_task_graph(builder.build(), config).unwrap();
+        assert!(
+            result.scheduler_trace.is_none(),
+            "M5 capture must not enable the M1 Vec trace"
+        );
+
+        let trace = WorkloadTrace::from_path(&trace_path).unwrap();
+        let report = validate_workload_trace(&trace).unwrap();
+        assert!(report.replay_authority);
+        let compact = CompactWorkload::from_trace(&trace).unwrap();
+        assert_eq!(compact.nodes.len(), 3);
+        let first = replay_workload(&compact, ReplayPolicy::CurrentProduction).unwrap();
+        let second = replay_workload(&compact, ReplayPolicy::CurrentProduction).unwrap();
+        assert_eq!(first.summary, second.summary);
+        assert_eq!(first.summary.completed_work_units, 3);
+
+        let raw = std::fs::read_to_string(&trace_path).unwrap();
+        assert!(!raw.contains(temp.path().to_string_lossy().as_ref()));
+        assert!(raw.contains("path#"));
+        assert!(raw.contains("\"record\":\"footer\""));
+    }
+
+    #[test]
+    fn synthetic_long_chain_preserves_dependency_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 5);
+        let mut builder = TaskGraphBuilder::new();
+        let mut previous = builder.add_root(delete_manifest_task(paths[0].clone()));
+        for path in paths.iter().skip(1) {
+            previous = builder
+                .add_task(delete_manifest_task(path.clone()), [previous])
+                .unwrap();
+        }
+
+        let result = run_task_graph(builder.build(), traced_config()).unwrap();
+        let trace = result.scheduler_trace.unwrap();
+        assert_eq!(trace.aggregate().finished, 5);
+        for node in 1..5 {
+            assert_dependency_finishes_before_ready(&trace, node - 1, node);
+        }
+    }
+
+    #[test]
+    fn synthetic_wide_fan_out_records_frontier() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 5);
+        let mut builder = TaskGraphBuilder::new();
+        let root = builder.add_root(delete_manifest_task(paths[0].clone()));
+        for path in paths.iter().skip(1) {
+            builder
+                .add_task(delete_manifest_task(path.clone()), [root])
+                .unwrap();
+        }
+
+        let result = run_task_graph(builder.build(), traced_config()).unwrap();
+        let trace = result.scheduler_trace.unwrap();
+        let aggregate = trace.aggregate();
+        assert_eq!(aggregate.created, 5);
+        assert_eq!(aggregate.finished, 5);
+        for child in 1..5 {
+            assert_dependency_finishes_before_ready(&trace, 0, child);
+        }
+        assert!(aggregate.max_ready_frontier_len >= 4);
+    }
+
+    #[test]
+    fn synthetic_diamond_waits_for_both_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 4);
+        let mut builder = TaskGraphBuilder::new();
+        let a = builder.add_root(delete_manifest_task(paths[0].clone()));
+        let b = builder
+            .add_task(delete_manifest_task(paths[1].clone()), [a])
+            .unwrap();
+        let c = builder
+            .add_task(delete_manifest_task(paths[2].clone()), [a])
+            .unwrap();
+        builder
+            .add_task(delete_manifest_task(paths[3].clone()), [b, c])
+            .unwrap();
+
+        let result = run_task_graph(builder.build(), traced_config()).unwrap();
+        let trace = result.scheduler_trace.unwrap();
+        assert_dependency_finishes_before_ready(&trace, 0, 1);
+        assert_dependency_finishes_before_ready(&trace, 0, 2);
+        assert_dependency_finishes_before_ready(&trace, 1, 3);
+        assert_dependency_finishes_before_ready(&trace, 2, 3);
+    }
+
+    #[test]
+    fn synthetic_critical_chain_plus_bulk_is_measurement_only_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 104);
+        let mut builder = TaskGraphBuilder::new();
+        let a = builder.add_root(delete_manifest_task(paths[0].clone()));
+        let b = builder
+            .add_task(delete_manifest_task(paths[1].clone()), [a])
+            .unwrap();
+        let c = builder
+            .add_task(delete_manifest_task(paths[2].clone()), [b])
+            .unwrap();
+        builder
+            .add_task(delete_manifest_task(paths[3].clone()), [c])
+            .unwrap();
+        for path in paths.iter().skip(4) {
+            builder.add_root(delete_manifest_task(path.clone()));
+        }
+
+        let result = run_task_graph(builder.build(), traced_config()).unwrap();
+        let trace = result.scheduler_trace.unwrap();
+        let aggregate = trace.aggregate();
+        assert_eq!(aggregate.created, 104);
+        assert_eq!(aggregate.finished, 104);
+        assert!(aggregate.max_ready_frontier_len >= 101);
+        assert_eq!(aggregate.decisions, 104);
+        assert_eq!(
+            aggregate.selected_candidate_indices.values().sum::<u64>(),
+            aggregate.decisions
+        );
+        assert_dependency_finishes_before_ready(&trace, 0, 1);
+        assert_dependency_finishes_before_ready(&trace, 1, 2);
+        assert_dependency_finishes_before_ready(&trace, 2, 3);
+    }
+
+    #[test]
+    fn synthetic_dynamic_expansion_traces_inserted_nodes_without_unlocking_child_early() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 5);
+        let config = traced_config();
+        let mut graph = TaskGraph::from_tasks(vec![delete_manifest_task(paths[0].clone())]);
+        let started_at = Instant::now();
+        let mut trace = SchedulerTraceRecorder::new(true, started_at);
+        trace.created_range(0, graph.node_count());
+        let initial_ready = graph.start();
+        trace.ready_tasks(&initial_ready);
+        let mut backlog = ReadyBacklog::default();
+        backlog.extend(initial_ready);
+        let mut queue = SchedulerQueue::default();
+        let mut volumes = VolumeKeyCache::default();
+        assert_eq!(
+            route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace),
+            1
+        );
+        let scheduled = queue
+            .pop_next_observed(&config, true, &mut trace, backlog.len)
+            .unwrap();
+        graph.mark_running(scheduled.node_id).unwrap();
+        trace.started(scheduled.node_id);
+
+        let mut expansion = GraphExpansion::new();
+        let b = expansion.add_root(delete_manifest_task(paths[1].clone()));
+        expansion
+            .add_task(delete_manifest_task(paths[2].clone()), [b])
+            .unwrap();
+        expansion.add_root(delete_manifest_task(paths[3].clone()));
+        expansion.add_root(delete_manifest_task(paths[4].clone()));
+
+        let (event_tx, _event_rx) = flume::unbounded();
+        let metrics = SchedulerMetrics::default();
+        let mut in_flight = 1;
+        complete_task(
+            TaskFinish {
+                global_lease: scheduled.global_lease,
+                node_id: scheduled.node_id,
+                path: paths[0].display().to_string(),
+                resources: scheduled.resources,
+                queue_wait: Duration::ZERO,
+                run_time: Duration::from_nanos(1),
+                observed_storage_read_bytes: None,
+                run: TaskRun::expand(expansion),
+            },
+            &mut in_flight,
+            &mut queue,
+            &metrics,
+            &mut graph,
+            &event_tx,
+            &mut backlog,
+            &config,
+            &mut trace,
+        )
+        .unwrap();
+
+        assert_eq!(graph.node_count(), 5);
+        assert_eq!(in_flight, 0);
+        assert_eq!(
+            backlog.len, 3,
+            "B and two bulk roots become ready; C waits for B"
+        );
+        assert_eq!(
+            route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 8, &mut trace),
+            3
+        );
+        let trace = trace.finish().unwrap().unwrap();
+        let aggregate = trace.aggregate();
+        assert_eq!(aggregate.created, 5);
+        assert_eq!(aggregate.ready, 4);
+        assert_eq!(aggregate.routed, 4);
+        assert!(trace.events.iter().any(|event| matches!(
+            event.kind,
+            SchedulerTraceEventKind::Finished {
+                node_id: 0,
+                completion: SchedulerCompletion::Expanded,
+                ..
+            }
+        )));
+        assert!(!trace.events.iter().any(|event| matches!(
+            event.kind,
+            SchedulerTraceEventKind::Ready { node_id: 2, .. }
+        )));
+    }
+
+    #[test]
+    fn tracing_preserves_failed_descendant_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 2);
+        let config = traced_config();
+        let mut builder = TaskGraphBuilder::new();
+        let root = builder.add_root(blocking_task(paths[0].clone()));
+        builder
+            .add_task(delete_manifest_task(paths[1].clone()), [root])
+            .unwrap();
+        let mut graph = builder.build();
+        let mut trace = SchedulerTraceRecorder::new(true, Instant::now());
+        trace.created_range(0, graph.node_count());
+        let ready = graph.start();
+        trace.ready_tasks(&ready);
+        let mut backlog = ReadyBacklog::default();
+        backlog.extend(ready);
+        let mut queue = SchedulerQueue::default();
+        let mut volumes = VolumeKeyCache::default();
+        route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace);
+        let authority = global_capacity::GlobalCapacityAuthority::new(&config);
+        let runner = authority.register();
+        let scheduled = queue
+            .pop_next_observed_global(&config, true, &runner, &mut trace, backlog.len)
+            .unwrap();
+        assert_eq!(authority.snapshot().0.blocking, 1);
+        graph.mark_running(scheduled.node_id).unwrap();
+        trace.started(scheduled.node_id);
+
+        let (event_tx, _event_rx) = flume::unbounded();
+        let mut in_flight = 1;
+        complete_task(
+            TaskFinish {
+                global_lease: scheduled.global_lease,
+                node_id: scheduled.node_id,
+                path: paths[0].display().to_string(),
+                resources: scheduled.resources,
+                queue_wait: Duration::ZERO,
+                run_time: Duration::from_nanos(1),
+                observed_storage_read_bytes: None,
+                run: TaskRun::failed("synthetic failure"),
+            },
+            &mut in_flight,
+            &mut queue,
+            &SchedulerMetrics::default(),
+            &mut graph,
+            &event_tx,
+            &mut backlog,
+            &config,
+            &mut trace,
+        )
+        .unwrap();
+        assert_eq!(authority.snapshot().0.blocking, 0);
+
+        let summary = graph.summary();
+        assert_eq!(summary.failed_nodes, 1);
+        assert_eq!(summary.cancelled_nodes, 1);
+        assert!(backlog.is_empty());
+        let trace = trace.finish().unwrap().unwrap();
+        assert!(!trace.events.iter().any(|event| matches!(
+            event.kind,
+            SchedulerTraceEventKind::Ready { node_id: 1, .. }
+                | SchedulerTraceEventKind::Started { node_id: 1 }
+        )));
+    }
+    #[test]
+    fn global_capacity_releases_before_graph_finish_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = prepare_paths(&temp, 2);
+        let config = traced_config();
+        let mut graph = TaskGraph::from_tasks(vec![blocking_task(paths[0].clone())]);
+        let mut trace = SchedulerTraceRecorder::new(true, Instant::now());
+        trace.created_range(0, graph.node_count());
+        let ready = graph.start();
+        trace.ready_tasks(&ready);
+        let mut backlog = ReadyBacklog::default();
+        backlog.extend(ready);
+        let mut queue = SchedulerQueue::default();
+        let mut volumes = VolumeKeyCache::default();
+        route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace);
+        let authority = global_capacity::GlobalCapacityAuthority::new(&config);
+        let runner = authority.register();
+        let scheduled = queue
+            .pop_next_observed_global(&config, true, &runner, &mut trace, backlog.len)
+            .unwrap();
+        assert_eq!(authority.snapshot().0.blocking, 1);
+
+        // Deliberately leave the node in Ready instead of Running. complete_task
+        // releases local and global admission before graph.finish(), so even a
+        // graph/dynamic-completion error cannot leak command-wide capacity.
+        let mut expansion = GraphExpansion::new();
+        expansion.add_root(delete_manifest_task(paths[1].clone()));
+        let (event_tx, _event_rx) = flume::unbounded();
+        let mut in_flight = 1;
+        let error = complete_task(
+            TaskFinish {
+                global_lease: scheduled.global_lease,
+                node_id: scheduled.node_id,
+                path: paths[0].display().to_string(),
+                resources: scheduled.resources,
+                queue_wait: Duration::ZERO,
+                run_time: Duration::from_nanos(1),
+                observed_storage_read_bytes: None,
+                run: TaskRun::expand(expansion),
+            },
+            &mut in_flight,
+            &mut queue,
+            &SchedulerMetrics::default(),
+            &mut graph,
+            &event_tx,
+            &mut backlog,
+            &config,
+            &mut trace,
+        )
+        .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(authority.snapshot().0.blocking, 0);
+        assert_eq!(in_flight, 0);
     }
 }

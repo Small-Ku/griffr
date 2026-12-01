@@ -197,7 +197,6 @@ class Checker:
                 "compio",
                 "cyper",
                 "zip",
-                "hdiffpatch-rs",
                 "windows-sys",
                 "libc",
                 "griffr-hypergryph-api",

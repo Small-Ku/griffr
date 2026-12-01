@@ -27,6 +27,7 @@ pub(crate) fn should_report_item_progress(finished: usize, total: usize) -> bool
 pub struct PatchApplyWork {
     plan: Arc<PatchPlan>,
     finished_entries: AtomicUsize,
+    hdiff_budget: usize,
     verification_cache: VerifiedArtifactCache,
 }
 
@@ -35,8 +36,20 @@ impl PatchApplyWork {
         Arc::new(Self {
             plan: Arc::new(plan),
             finished_entries: AtomicUsize::new(0),
+            hdiff_budget: usize::MAX,
             verification_cache: VerifiedArtifactCache::default(),
         })
+    }
+
+    pub(crate) fn hdiff_budget(&self) -> usize {
+        self.hdiff_budget
+    }
+
+    #[cfg(all(test, feature = "hdiff-patch"))]
+    pub(crate) fn with_hdiff_budget(plan: PatchPlan, hdiff_budget: usize) -> Arc<Self> {
+        let mut work = Self::new(plan);
+        Arc::get_mut(&mut work).unwrap().hdiff_budget = hdiff_budget;
+        work
     }
 
     pub(crate) fn plan(&self) -> &PatchPlan {

@@ -418,3 +418,109 @@ fn patch_archive_extracts_only_selected_payloads_and_direct_entries() {
         b"owned by task"
     );
 }
+
+#[cfg(feature = "hdiff-patch")]
+#[test]
+fn source_directed_hdiff_archive_applies_and_finishes_marker() {
+    source_directed_hdiff_archive_case(false);
+}
+
+#[cfg(feature = "hdiff-patch")]
+#[test]
+fn unsupported_hdiff_archive_preserves_install_before_direct_commit() {
+    source_directed_hdiff_archive_case(true);
+}
+
+#[cfg(feature = "hdiff-patch")]
+fn source_directed_hdiff_archive_case(unsupported: bool) {
+    let temp = tempdir().unwrap();
+    let install = temp.path().join("install");
+    let vfs = install.join("VFS");
+    std::fs::create_dir_all(&vfs).unwrap();
+    let base = (0..8192)
+        .map(|i| ((i * 47 + 13) % 256) as u8)
+        .collect::<Vec<_>>();
+    let mut expected = base.clone();
+    expected.extend((0..901).map(|i| ((i * 13 + 3) % 256) as u8));
+    std::fs::write(vfs.join("base.bin"), &base).unwrap();
+    std::fs::write(install.join("config.ini"), b"version=1").unwrap();
+
+    let archive = temp.path().join("patch.zip");
+    let diff: &[u8] = if unsupported {
+        b"HDIFF13&\0"
+    } else {
+        include_bytes!("../../patch_apply/hdiff_sf20_reference_tail.patch")
+    };
+    std::fs::write(install.join("ordinary.bin"), b"old ordinary").unwrap();
+    std::fs::write(install.join("obsolete.bin"), b"old obsolete").unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let controls = serde_json::json!({
+        "version": "2", "vfs_base_path": "VFS", "files": [{
+            "name": "output.bin", "md5": griffr_core::to_hex(&Md5::digest(&expected)),
+            "size": expected.len(), "diffType": 1, "patch": [{
+                "base_file": "base.bin", "base_md5": griffr_core::to_hex(&Md5::digest(&base)),
+                "base_size": base.len(), "patch": "output.patch", "patch_size": diff.len()
+            }]
+        }]
+    });
+    for (name, bytes) in [
+        ("patch.json", serde_json::to_vec(&controls).unwrap()),
+        ("vfs_files/vfs_patch/output.patch", diff.to_vec()),
+        ("delete_files.txt", b"VFS/base.bin\nobsolete.bin\n".to_vec()),
+        ("ordinary.bin", b"new ordinary".to_vec()),
+        ("config.ini", b"version=2".to_vec()),
+    ] {
+        zip.start_file(name, FileOptions::<()>::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let result = run_tasks(
+        vec![Task::OpenArchive {
+            base_name: "source-directed-patch".to_string(),
+            source: ArchiveSource::Local(vec![archive]),
+            dest: install.clone(),
+            retention: ArchiveRetention::Ephemeral,
+            password: None,
+            patch_options: crate::PatchApplyOptions::default(),
+            expected_files: archive_expected_files(Vec::new()),
+            excluded_commit_paths: Default::default(),
+        }],
+        TaskPoolConfig::default(),
+    )
+    .unwrap();
+    if unsupported {
+        assert!(
+            result.metrics.graph.failed_nodes > 0,
+            "{:?}",
+            result.outcomes
+        );
+        assert!(format!("{:?}", result.outcomes).contains("unsupported HDiff format"));
+        assert_eq!(
+            std::fs::read(install.join("ordinary.bin")).unwrap(),
+            b"old ordinary"
+        );
+        assert_eq!(
+            std::fs::read(install.join("obsolete.bin")).unwrap(),
+            b"old obsolete"
+        );
+        assert_eq!(
+            std::fs::read(install.join("config.ini")).unwrap(),
+            b"version=1"
+        );
+        assert_eq!(std::fs::read(vfs.join("base.bin")).unwrap(), base);
+        assert!(!vfs.join("output.bin").exists());
+        return;
+    }
+    assert_eq!(
+        result.metrics.graph.failed_nodes, 0,
+        "{:?}",
+        result.outcomes
+    );
+    assert_eq!(std::fs::read(vfs.join("output.bin")).unwrap(), expected);
+    assert_eq!(
+        std::fs::read(install.join("config.ini")).unwrap(),
+        b"version=2"
+    );
+    assert!(!vfs.join("base.bin").exists());
+    assert!(!crate::griffr_patch_path(&install).exists());
+}

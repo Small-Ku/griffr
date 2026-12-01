@@ -66,12 +66,12 @@ floor before production payload I/O. The retained lifecycle adds a package-aware
 preflight; if a full game cannot fit, use the bounded streaming lane or the local lifecycle harness
 on a roomier volume instead of maintaining a default self-hosted Actions runner.
 The classifier has regression coverage in `scripts/tests/test_live_e2e_policy.py`.
-`test_ci_workflows.py` additionally locks the intended build-once/shard topology, the aggregate
+`test_ci_workflows.py` additionally locks the intended build-once/run-all topology, the aggregate
 required gate, sccache setup, hosted-first live execution, build-space reclamation, and smoke/disk
 gates for destructive lanes.
 
 Normal CI compiles a cargo-nextest archive once per operating system with Cargo `profile.ci` and
-runs four hash-partitioned shards from the archive. Cargo registry/Git source downloads are cached
+runs all non-ignored tests once per platform from the archive. Cargo registry/Git source downloads are cached
 separately; `sccache` caches compiler outputs. Neither is a replacement for the archive, and the
 workflow does not persist the complete `target/` tree.
 

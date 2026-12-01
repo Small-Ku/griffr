@@ -1,9 +1,14 @@
 use super::{AdmissionSnapshot, ResourceState, SchedulerQueue};
+use crate::task_pool::scheduler::observatory::SchedulerTraceRecorder;
 use crate::task_pool::scheduler::routing::{ResourceRequest, RunClass};
 use crate::task_pool::scheduler::TaskPriority;
-use crate::task_pool::{NodeId, Task, TaskPoolConfig, VolumeIoPolicy, VolumeStreamingMode};
+use crate::task_pool::{
+    AdmissionBlockReason, NodeId, SchedulerTraceEventKind, Task, TaskPoolConfig, VolumeIoPolicy,
+    VolumeStreamingMode,
+};
 use crate::ContentHash;
 use std::path::PathBuf;
+use std::time::Instant;
 
 fn task(name: &str) -> Task {
     Task::ApplyDeleteManifest {
@@ -196,6 +201,109 @@ fn runnable_task_beyond_priority_lookahead_is_still_admitted() {
             if install_root == &PathBuf::from("async-after-lookahead")
     ));
     queue.release(&selected.resources);
+}
+
+#[test]
+fn observed_selection_reports_priority_lookahead_exhaustion_without_changing_choice() {
+    let mut queue = SchedulerQueue::default();
+    let config = TaskPoolConfig::default();
+    for index in 0..64 {
+        queue.push(
+            NodeId::from_index(index),
+            task(&format!("blocking-{index}")),
+            ResourceRequest {
+                run: RunClass::Blocking,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+    }
+    queue.push(
+        NodeId::from_index(64),
+        task("async-after-lookahead"),
+        ResourceRequest {
+            run: RunClass::AsyncIo,
+            ..ResourceRequest::default()
+        },
+        TaskPriority::Bulk,
+    );
+
+    let mut trace = SchedulerTraceRecorder::new(true, Instant::now());
+    let selected = queue
+        .pop_next_observed(&config, false, &mut trace, 7)
+        .unwrap();
+    assert!(matches!(
+        selected.task,
+        Task::ApplyDeleteManifest { ref install_root }
+            if install_root == &PathBuf::from("async-after-lookahead")
+    ));
+    queue.release(&selected.resources);
+
+    let trace = trace
+        .finish()
+        .expect("trace finish")
+        .expect("trace enabled");
+    let decision = trace.events.iter().find_map(|event| match &event.kind {
+        SchedulerTraceEventKind::Decision(decision) => Some(decision),
+        _ => None,
+    });
+    let decision = decision.expect("selected task must emit a decision");
+    assert_eq!(decision.ready_frontier_len, 65);
+    assert_eq!(decision.ready_backlog_len, 7);
+    assert_eq!(decision.candidate_index, 64);
+    assert!(decision.lookahead_exhausted);
+    assert!(!decision.batch_member);
+}
+
+#[test]
+fn observed_probe_reports_resource_block_without_forcing_an_admission() {
+    let mut queue = SchedulerQueue::default();
+    let mut config = TaskPoolConfig {
+        cpu_slots: 1,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    for index in 0..2 {
+        queue.push(
+            NodeId::from_index(index),
+            task(&format!("cpu-{index}")),
+            ResourceRequest {
+                run: RunClass::Cpu,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+    }
+
+    let first = queue.pop_next(&config, true).unwrap();
+    let mut trace = SchedulerTraceRecorder::new(true, Instant::now());
+    assert!(queue
+        .pop_next_observed(&config, true, &mut trace, 0)
+        .is_none());
+    let trace = trace
+        .finish()
+        .expect("trace finish")
+        .expect("trace enabled");
+    let blocked_probes = trace
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                SchedulerTraceEventKind::Considered { blocked_by, .. }
+                    if blocked_by.contains(&AdmissionBlockReason::Cpu)
+            )
+        })
+        .count();
+    assert_eq!(
+        blocked_probes, 1,
+        "an unrestricted CPU probe must not scan the same lane twice"
+    );
+    assert!(queue.pop_next(&config, true).is_none());
+    queue.release(&first.resources);
+    let remaining = queue.pop_next(&config, true).unwrap();
+    assert_eq!(remaining.node_id, NodeId::from_index(1));
+    queue.release(&remaining.resources);
 }
 
 #[test]
@@ -455,10 +563,10 @@ fn runnable_tasks_prefer_smaller_work_on_the_same_backlogged_volume() {
     let config = TaskPoolConfig::default();
     let mut large = resources("volume-a");
     large.run = RunClass::Blocking;
-    large.estimated_bytes = 1024;
+    large.priority_cost = 1024;
     let mut small = resources("volume-a");
     small.run = RunClass::Blocking;
-    small.estimated_bytes = 1;
+    small.priority_cost = 1;
     queue.push(
         NodeId::from_index(0),
         task("large"),
@@ -602,9 +710,9 @@ fn cached_admission_expires_when_writer_reservation_becomes_due() {
     };
     let mut writer = write("volume-a");
     writer.run = RunClass::AsyncIo;
-    writer.estimated_bytes = 100;
+    writer.priority_cost = 100;
     let mut reader = read("volume-a");
-    reader.estimated_bytes = 1;
+    reader.priority_cost = 1;
     queue.push(
         NodeId::from_index(0),
         task("writer"),
@@ -631,4 +739,437 @@ fn cached_admission_expires_when_writer_reservation_becomes_due() {
         Task::ApplyDeleteManifest { ref install_root } if install_root == &PathBuf::from("writer")
     ));
     assert_eq!(queue.admission_rebuilds(), 2);
+}
+
+#[test]
+#[ignore = "M1 measurement probe; run explicitly with --ignored --nocapture"]
+fn m1_trace_overhead_probe() {
+    const ITERATIONS: usize = 20_000;
+
+    fn direct(iterations: usize) -> std::time::Duration {
+        let config = TaskPoolConfig::default();
+        let mut queue = SchedulerQueue::default();
+        queue.push(
+            NodeId::from_index(0),
+            task("m1-overhead"),
+            ResourceRequest {
+                run: RunClass::AsyncIo,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+        let started = Instant::now();
+        for _ in 0..iterations {
+            let scheduled = queue.pop_next(&config, true).unwrap();
+            queue.release(&scheduled.resources);
+            queue.push(
+                scheduled.node_id,
+                scheduled.task,
+                scheduled.resources,
+                TaskPriority::Bulk,
+            );
+        }
+        started.elapsed()
+    }
+
+    fn observed(iterations: usize, enabled: bool) -> (std::time::Duration, usize) {
+        let config = TaskPoolConfig::default();
+        let mut queue = SchedulerQueue::default();
+        queue.push(
+            NodeId::from_index(0),
+            task("m1-overhead"),
+            ResourceRequest {
+                run: RunClass::AsyncIo,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+        let mut trace = SchedulerTraceRecorder::new(enabled, Instant::now());
+        let started = Instant::now();
+        for _ in 0..iterations {
+            let scheduled = queue
+                .pop_next_observed(&config, true, &mut trace, 0)
+                .unwrap();
+            queue.release_observed(scheduled.node_id, &scheduled.resources, &config, &mut trace);
+            queue.push(
+                scheduled.node_id,
+                scheduled.task,
+                scheduled.resources,
+                TaskPriority::Bulk,
+            );
+        }
+        let elapsed = started.elapsed();
+        let events = trace
+            .finish()
+            .expect("trace finish")
+            .map_or(0, |trace| trace.events.len());
+        (elapsed, events)
+    }
+
+    let direct = direct(ITERATIONS);
+    let (disabled, disabled_events) = observed(ITERATIONS, false);
+    let (enabled, enabled_events) = observed(ITERATIONS, true);
+    assert_eq!(disabled_events, 0);
+    assert!(enabled_events >= ITERATIONS * 4);
+
+    let ns = |elapsed: std::time::Duration| elapsed.as_nanos() as f64 / ITERATIONS as f64;
+    println!(
+        "M1_TRACE_OVERHEAD iterations={ITERATIONS} direct_ns_per_selection={:.1} \
+         disabled_ns_per_selection={:.1} enabled_ns_per_selection={:.1} \
+         disabled_vs_direct={:.3} enabled_vs_direct={:.3} enabled_events={enabled_events}",
+        ns(direct),
+        ns(disabled),
+        ns(enabled),
+        disabled.as_secs_f64() / direct.as_secs_f64(),
+        enabled.as_secs_f64() / direct.as_secs_f64(),
+    );
+}
+
+#[test]
+fn shared_global_capacity_blocks_a_second_runner_at_the_hard_limit() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+
+    let mut config = TaskPoolConfig {
+        cpu_slots: 1,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let authority = GlobalCapacityAuthority::new(&config);
+    let runner_a = authority.register();
+    let runner_b = authority.register();
+    let mut queue_a = SchedulerQueue::default();
+    let mut queue_b = SchedulerQueue::default();
+    let cpu = ResourceRequest {
+        run: RunClass::Cpu,
+        ..ResourceRequest::default()
+    };
+    queue_a.push(
+        NodeId::from_index(0),
+        task("a"),
+        cpu.clone(),
+        TaskPriority::Bulk,
+    );
+    queue_b.push(NodeId::from_index(1), task("b"), cpu, TaskPriority::Bulk);
+    let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+
+    let first = queue_a
+        .pop_next_observed_global(&config, true, &runner_a, &mut trace, 0)
+        .unwrap();
+    assert!(queue_b
+        .pop_next_observed_global(&config, true, &runner_b, &mut trace, 0)
+        .is_none());
+
+    queue_a.release(&first.resources);
+    drop(first);
+    let second = queue_b
+        .pop_next_observed_global(&config, true, &runner_b, &mut trace, 0)
+        .unwrap();
+    queue_b.release(&second.resources);
+    drop(second);
+}
+
+#[test]
+fn idle_runner_does_not_reserve_its_nominal_global_share() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+
+    let mut config = TaskPoolConfig {
+        cpu_slots: 2,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let authority = GlobalCapacityAuthority::new(&config);
+    let _idle = authority.register();
+    let busy = authority.register();
+    let mut queue = SchedulerQueue::default();
+    for index in 0..3 {
+        queue.push(
+            NodeId::from_index(index),
+            task(&format!("busy-{index}")),
+            ResourceRequest {
+                run: RunClass::Cpu,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+    }
+    let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+
+    let first = queue
+        .pop_next_observed_global(&config, true, &busy, &mut trace, 0)
+        .unwrap();
+    let second = queue
+        .pop_next_observed_global(&config, true, &busy, &mut trace, 0)
+        .unwrap();
+    assert!(queue
+        .pop_next_observed_global(&config, true, &busy, &mut trace, 0)
+        .is_none());
+
+    queue.release(&first.resources);
+    drop(first);
+    queue.release(&second.resources);
+    drop(second);
+}
+
+#[test]
+fn waking_runner_reclaims_released_capacity_before_borrower_can_reborrow() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+
+    let mut config = TaskPoolConfig {
+        cpu_slots: 2,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let authority = GlobalCapacityAuthority::new(&config);
+    let waking = authority.register();
+    let borrower = authority.register();
+    let mut waking_queue = SchedulerQueue::default();
+    let mut borrower_queue = SchedulerQueue::default();
+    let cpu = ResourceRequest {
+        run: RunClass::Cpu,
+        ..ResourceRequest::default()
+    };
+    waking_queue.push(
+        NodeId::from_index(0),
+        task("waking"),
+        cpu.clone(),
+        TaskPriority::Bulk,
+    );
+    for index in 1..=3 {
+        borrower_queue.push(
+            NodeId::from_index(index),
+            task(&format!("borrower-{index}")),
+            cpu.clone(),
+            TaskPriority::Bulk,
+        );
+    }
+    let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+
+    let first = borrower_queue
+        .pop_next_observed_global(&config, true, &borrower, &mut trace, 0)
+        .unwrap();
+    let second = borrower_queue
+        .pop_next_observed_global(&config, true, &borrower, &mut trace, 0)
+        .unwrap();
+    // The borrower is already at its local/global hard limit, so its extra
+    // queued task cannot establish a speculative waiter ahead of real demand.
+    assert!(borrower_queue
+        .pop_next_observed_global(&config, true, &borrower, &mut trace, 0)
+        .is_none());
+    assert!(waking_queue
+        .pop_next_observed_global(&config, true, &waking, &mut trace, 0)
+        .is_none());
+
+    borrower_queue.release(&first.resources);
+    drop(first);
+    // The first released slot is reserved for the waking runner; the borrower
+    // cannot immediately turn the released credit back into another borrow.
+    assert!(borrower_queue
+        .pop_next_observed_global(&config, true, &borrower, &mut trace, 0)
+        .is_none());
+    let reclaimed = waking_queue
+        .pop_next_observed_global(&config, true, &waking, &mut trace, 0)
+        .unwrap();
+
+    borrower_queue.release(&second.resources);
+    drop(second);
+    waking_queue.release(&reclaimed.resources);
+    drop(reclaimed);
+}
+
+#[test]
+fn observed_global_denial_is_visible_in_m1_trace() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+
+    let mut config = TaskPoolConfig {
+        cpu_slots: 1,
+        scheduler_trace: true,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let authority = GlobalCapacityAuthority::new(&config);
+    let holder = authority.register();
+    let waiter = authority.register();
+    let mut holder_queue = SchedulerQueue::default();
+    let mut waiter_queue = SchedulerQueue::default();
+    let cpu = ResourceRequest {
+        run: RunClass::Cpu,
+        ..ResourceRequest::default()
+    };
+    holder_queue.push(
+        NodeId::from_index(0),
+        task("holder"),
+        cpu.clone(),
+        TaskPriority::Bulk,
+    );
+    waiter_queue.push(
+        NodeId::from_index(1),
+        task("waiter"),
+        cpu,
+        TaskPriority::Bulk,
+    );
+    let mut trace = SchedulerTraceRecorder::new(true, Instant::now());
+
+    let held = holder_queue
+        .pop_next_observed_global(&config, true, &holder, &mut trace, 0)
+        .unwrap();
+    assert!(waiter_queue
+        .pop_next_observed_global(&config, true, &waiter, &mut trace, 0)
+        .is_none());
+    let finished = trace.finish().unwrap().unwrap();
+    assert!(finished.events.iter().any(|event| matches!(
+        &event.kind,
+        SchedulerTraceEventKind::Considered { blocked_by, .. }
+            if blocked_by.contains(&AdmissionBlockReason::GlobalCpu)
+    )));
+
+    holder_queue.release(&held.resources);
+    drop(held);
+}
+
+#[test]
+fn abandoned_admitted_task_releases_global_capacity_by_ownership() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+
+    let mut config = TaskPoolConfig {
+        cpu_slots: 1,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let authority = GlobalCapacityAuthority::new(&config);
+    let runner = authority.register();
+    let mut queue = SchedulerQueue::default();
+    queue.push(
+        NodeId::from_index(0),
+        task("abandoned"),
+        ResourceRequest {
+            run: RunClass::Cpu,
+            ..ResourceRequest::default()
+        },
+        TaskPriority::Bulk,
+    );
+    let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+    let scheduled = queue
+        .pop_next_observed_global(&config, true, &runner, &mut trace, 0)
+        .unwrap();
+    assert_eq!(authority.snapshot().0.cpu, 1);
+
+    // A runner-level error/shutdown drops its local queue state. The admitted
+    // task still owns the global lease, so abandoning that task returns the
+    // command-wide credit without a separate rollback protocol.
+    drop(queue);
+    drop(scheduled);
+    assert_eq!(authority.snapshot().0.cpu, 0);
+}
+
+#[test]
+fn restore_front_returns_global_capacity_before_retry() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+
+    let mut config = TaskPoolConfig {
+        blocking_slots: 1,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let authority = GlobalCapacityAuthority::new(&config);
+    let runner = authority.register();
+    let mut queue = SchedulerQueue::default();
+    queue.push(
+        NodeId::from_index(0),
+        task("retry"),
+        ResourceRequest {
+            run: RunClass::Blocking,
+            ..ResourceRequest::default()
+        },
+        TaskPriority::Bulk,
+    );
+    let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+    let scheduled = queue
+        .pop_next_observed_global(&config, true, &runner, &mut trace, 0)
+        .unwrap();
+    assert_eq!(authority.snapshot().0.blocking, 1);
+    queue.restore_front(scheduled);
+    assert_eq!(authority.snapshot().0.blocking, 0);
+
+    let scheduled = queue
+        .pop_next_observed_global(&config, true, &runner, &mut trace, 0)
+        .unwrap();
+    queue.release(&scheduled.resources);
+    drop(scheduled);
+    assert_eq!(authority.snapshot().0.blocking, 0);
+}
+
+#[test]
+#[ignore = "M2 synthetic scheduler-accounting overhead probe; run explicitly with --ignored --nocapture"]
+fn m2_shared_accounting_overhead_probe() {
+    use crate::task_pool::scheduler::global_capacity::GlobalCapacityAuthority;
+    use std::time::Duration;
+
+    const ITERATIONS: usize = 20_000;
+    fn run_local(config: &TaskPoolConfig) -> Duration {
+        let mut queue = SchedulerQueue::default();
+        queue.push(
+            NodeId::from_index(0),
+            task("local"),
+            ResourceRequest {
+                run: RunClass::Cpu,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            let scheduled = queue.pop_next(config, true).unwrap();
+            let node_id = scheduled.node_id;
+            let task = scheduled.task.clone();
+            let resources = scheduled.resources.clone();
+            queue.release(&scheduled.resources);
+            drop(scheduled);
+            queue.push(node_id, task, resources, TaskPriority::Bulk);
+        }
+        started.elapsed()
+    }
+
+    fn run_global(config: &TaskPoolConfig) -> Duration {
+        let authority = GlobalCapacityAuthority::new(config);
+        let runner = authority.register();
+        let mut queue = SchedulerQueue::default();
+        queue.push(
+            NodeId::from_index(0),
+            task("global"),
+            ResourceRequest {
+                run: RunClass::Cpu,
+                ..ResourceRequest::default()
+            },
+            TaskPriority::Bulk,
+        );
+        let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            let scheduled = queue
+                .pop_next_observed_global(config, true, &runner, &mut trace, 0)
+                .unwrap();
+            let node_id = scheduled.node_id;
+            let task = scheduled.task.clone();
+            let resources = scheduled.resources.clone();
+            queue.release(&scheduled.resources);
+            drop(scheduled);
+            queue.push(node_id, task, resources, TaskPriority::Bulk);
+        }
+        assert_eq!(authority.snapshot().0.cpu, 0);
+        started.elapsed()
+    }
+
+    let mut config = TaskPoolConfig {
+        cpu_slots: 1,
+        ..TaskPoolConfig::default()
+    };
+    config.fit_blocking_pool();
+    let local = run_local(&config);
+    let global = run_global(&config);
+    println!(
+        "M2_ACCOUNTING_OVERHEAD iterations={ITERATIONS} local_ns_per_cycle={:.1} global_ns_per_cycle={:.1} global_vs_local={:.3}",
+        local.as_nanos() as f64 / ITERATIONS as f64,
+        global.as_nanos() as f64 / ITERATIONS as f64,
+        global.as_secs_f64() / local.as_secs_f64(),
+    );
 }

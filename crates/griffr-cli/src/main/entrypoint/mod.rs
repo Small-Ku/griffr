@@ -10,6 +10,48 @@ use tracing::debug;
 mod account;
 mod debug;
 
+fn validate_workload_capture_cli(cli: &Cli) -> Result<()> {
+    if cli.scheduler_trace_out.is_none() {
+        return Ok(());
+    }
+    match cli.command.as_ref() {
+        Commands::Install { .. } => Ok(()),
+        Commands::Update { batch, paths, .. } | Commands::Verify { batch, paths, .. }
+            if batch.jobs == 1 && paths.paths.len() == 1 =>
+        {
+            Ok(())
+        }
+        Commands::Update { .. } | Commands::Verify { .. } => anyhow::bail!(
+            "--scheduler-trace-out currently requires exactly one --path and --jobs 1"
+        ),
+        _ => anyhow::bail!(
+            "--scheduler-trace-out currently supports install, update, and verify commands"
+        ),
+    }
+}
+
+fn resolve_source_tree() -> Result<String> {
+    let mut candidates = vec![std::env::current_dir()?];
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for cwd in candidates {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD^{tree}"])
+            .current_dir(cwd)
+            .output();
+        if let Ok(output) = output {
+            if output.status.success() {
+                let tree = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if tree.len() == 40 && tree.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Ok(tree);
+                }
+            }
+        }
+    }
+    anyhow::bail!(
+        "--scheduler-trace-out requires a Git checkout so the source tree can be recorded"
+    )
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -89,6 +131,7 @@ pub(crate) async fn run() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("cli parser thread panicked"))?;
 
+    validate_workload_capture_cli(&cli)?;
     crate::ui::set_quiet(cli.quiet);
     let default_level = if cli.verbose {
         "warn,griffr=debug,griffr_core=debug,griffr_hypergryph_api=debug,griffr_yostar_api=debug,griffr_runtime=debug"
@@ -106,7 +149,10 @@ pub(crate) async fn run() -> Result<()> {
         .without_time()
         .init();
 
-    let opts = GlobalOptions::from_environment(false, cli.verbose, OutputFormat::Text);
+    let mut opts = GlobalOptions::from_environment(false, cli.verbose, OutputFormat::Text);
+    if let Some(path) = cli.scheduler_trace_out.clone() {
+        opts = opts.with_workload_capture(path, resolve_source_tree()?);
+    }
 
     if opts.verbose {
         debug!("Griffr CLI started");
@@ -122,10 +168,11 @@ pub(crate) async fn run() -> Result<()> {
             force,
             reuse,
             resource_policy,
-            skip_vfs,
             keep_pack_archives,
         } => {
-            let opts = opts.with_dry_run(mutation.dry_run);
+            let opts = opts
+                .with_dry_run(mutation.dry_run)
+                .with_workload_kind("install");
             let target = parse_remote_args(remote)?;
             let PathArg { path } = path;
             let ReuseSourcesArg {
@@ -133,7 +180,7 @@ pub(crate) async fn run() -> Result<()> {
                 force_copy,
             } = reuse;
 
-            let resource_policy = ResourcePolicyArg::resolve(resource_policy, skip_vfs);
+            let resource_policy = resource_policy.unwrap_or(ResourcePolicyArg::Auto);
             let opts = GlobalOptions {
                 resource_policy,
                 keep_pack_archives,
@@ -171,20 +218,20 @@ pub(crate) async fn run() -> Result<()> {
             full_package,
             stage_dir,
             require_staged,
-            use_predownload,
             resource_policy,
-            skip_vfs,
             keep_pack_archives,
             work_dir,
             external_asset_root,
         } => {
-            let opts = opts.with_dry_run(mutation.dry_run);
+            let opts = opts
+                .with_dry_run(mutation.dry_run)
+                .with_workload_kind("update");
             let TargetPathsArg { paths } = paths;
             let ReuseSourcesArg {
                 reuse_from,
                 force_copy,
             } = reuse;
-            let resource_policy = ResourcePolicyArg::resolve(resource_policy, skip_vfs);
+            let resource_policy = resource_policy.unwrap_or(ResourcePolicyArg::Auto);
             let opts = GlobalOptions {
                 skip_verify: defer_verification,
                 force_full_package: full_package,
@@ -192,10 +239,9 @@ pub(crate) async fn run() -> Result<()> {
                 keep_pack_archives,
                 ..opts
             };
-            let use_default_stage = use_predownload && stage_dir.is_none();
             opts.verbose(format!(
-                "Update paths: {:?}, reuse_from={:?}, force_copy={}, stage_dir={:?}, require_staged={}, use_default_stage={}",
-                paths, reuse_from, force_copy, stage_dir, require_staged, use_default_stage
+                "Update paths: {:?}, reuse_from={:?}, force_copy={}, stage_dir={:?}, require_staged={}",
+                paths, reuse_from, force_copy, stage_dir, require_staged
             ));
             commands::update(
                 paths,
@@ -204,7 +250,6 @@ pub(crate) async fn run() -> Result<()> {
                 force_copy,
                 stage_dir,
                 require_staged,
-                use_default_stage,
                 batch,
                 griffr_runtime::PatchApplyOptions {
                     work_dir,
@@ -234,49 +279,6 @@ pub(crate) async fn run() -> Result<()> {
                     path, stage_dir
                 ));
                 commands::predownload_fetch(path, overrides, stage_dir, opts).await?;
-            }
-            StageCommands::Apply {
-                mutation,
-                path,
-                overrides,
-                stage_dir,
-                defer_verification,
-                resource_policy,
-                skip_vfs,
-                keep_pack_archives,
-                work_dir,
-                external_asset_root,
-            } => {
-                let opts = opts.with_dry_run(mutation.dry_run);
-                let PathArg { path } = path;
-                let resource_policy = ResourcePolicyArg::resolve(resource_policy, skip_vfs);
-                let opts = GlobalOptions {
-                    skip_verify: defer_verification,
-                    resource_policy,
-                    keep_pack_archives,
-                    ..opts
-                };
-                opts.verbose(format!(
-                    "Legacy stage apply path: {:?}, stage_dir={:?}",
-                    path, stage_dir
-                ));
-                commands::predownload_apply(
-                    path,
-                    overrides,
-                    stage_dir,
-                    griffr_runtime::PatchApplyOptions {
-                        work_dir,
-                        external_asset_root,
-                    },
-                    opts,
-                )
-                .await?;
-            }
-            StageCommands::Resume { mutation, path } => {
-                let opts = opts.with_dry_run(mutation.dry_run);
-                let PathArg { path } = path;
-                opts.verbose(format!("Predownload resume path: {:?}", path));
-                commands::predownload_resume(path, opts).await?;
             }
         },
 
@@ -312,7 +314,6 @@ pub(crate) async fn run() -> Result<()> {
             reuse,
             relink_reuse,
             scope,
-            skip_vfs,
             skip_local_detect,
             report,
         } => {
@@ -325,11 +326,6 @@ pub(crate) async fn run() -> Result<()> {
                 force_copy,
             } = reuse;
             let remote = parse_optional_remote_args(remote)?;
-            let scope = if skip_vfs {
-                Some(VerifyScopeArg::Core)
-            } else {
-                scope
-            };
             opts.verbose(format!(
                 "Verify paths: {:?}, remote={:?}, repair={}, reuse_from={:?}, force_copy={}, relink_reuse={}, scope={:?}, skip_local_detect={}",
                 paths, remote, repair, reuse_from, force_copy, relink_reuse, scope, skip_local_detect
@@ -354,10 +350,6 @@ pub(crate) async fn run() -> Result<()> {
                 dispatch_resource_sync(args, opts).await?;
             }
         },
-        Commands::SetupPersistentResources { args } => {
-            dispatch_resource_sync(args, opts).await?;
-        }
-
         Commands::Info { selector } => {
             let opts = opts.with_output(selector.report.output);
             opts.verbose("Info query");

@@ -1,29 +1,37 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::patch_apply::{
-    entry_wave_indices, PatchPlan, PlannedPatchEntry, PlannedPatchSource, PATCH_DEFERRED_DIR,
-};
+use crate::patch_apply::{PatchPlan, PlannedPatchEntry, PlannedPatchSource, PATCH_DEFERRED_DIR};
 use crate::task_pool::verify::VerifiedArtifactCache;
 use crate::{griffr_patch_path, ArtifactExpectation, ArtifactProof, ArtifactSource};
 
-use super::super::super::artifact::{
-    commit_unchecked_artifact, commit_verified_artifact, verify_artifact,
-};
-use super::super::apply::apply_hdiff_patch;
+use super::super::super::artifact::verify_artifact;
+#[cfg(feature = "hdiff-patch")]
+use super::super::apply::stage_hdiff_output;
+use super::super::apply::{commit_hdiff_patch_output, commit_local_patch_output};
 use super::filesystem::remove_path_if_exists;
 
-pub(super) fn apply_planned_entry(
+#[derive(Debug)]
+pub(crate) enum PatchEntryPreparation {
+    Complete(ArtifactProof),
+    #[cfg(feature = "hdiff-patch")]
+    Hdiff(crate::task_pool::types::PreparedHdiffPatchOutput),
+}
+
+fn entry_logical_path(plan: &PatchPlan, entry: &PlannedPatchEntry) -> String {
+    plan.vfs_base_path
+        .join(&entry.name)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+pub(super) fn prepare_planned_entry(
     plan: &PatchPlan,
     entry: &PlannedPatchEntry,
     verification_cache: &VerifiedArtifactCache,
-) -> Result<ArtifactProof> {
-    let logical_path = plan
-        .vfs_base_path
-        .join(&entry.name)
-        .to_string_lossy()
-        .replace('\\', "/");
+) -> Result<PatchEntryPreparation> {
+    let logical_path = entry_logical_path(plan, entry);
     let expectation = ArtifactExpectation::new(
         &logical_path,
         &entry.expected_md5,
@@ -38,7 +46,8 @@ pub(super) fn apply_planned_entry(
         )
         .is_none()
     {
-        return verify_artifact(&entry.destination, &expectation, ArtifactSource::Existing);
+        return verify_artifact(&entry.destination, &expectation, ArtifactSource::Existing)
+            .map(PatchEntryPreparation::Complete);
     }
     match &entry.source {
         PlannedPatchSource::AlreadyPresent => Err(Error::Message {
@@ -60,12 +69,8 @@ pub(super) fn apply_planned_entry(
                     ),
                 });
             }
-            commit_verified_artifact(
-                &source,
-                &entry.destination,
-                &expectation,
-                ArtifactSource::LocalPatch,
-            )
+            commit_local_patch_output(&source, &entry.destination, &expectation)
+                .map(PatchEntryPreparation::Complete)
         }
         PlannedPatchSource::Hdiff {
             base,
@@ -101,19 +106,44 @@ pub(super) fn apply_planned_entry(
                     ),
                 });
             }
-            let proof = apply_hdiff_patch(
-                base,
-                &payload_path,
+            #[cfg(not(feature = "hdiff-patch"))]
+            return Err(Error::Message {
+                context: "Patch support unavailable: ",
+                detail: "griffr-runtime was built without the hdiff-patch feature".to_string(),
+            });
+            #[cfg(feature = "hdiff-patch")]
+            stage_hdiff_output(
+                &plan.install_root,
                 &entry.destination,
-                &logical_path,
-                &entry.expected_md5,
-                entry.expected_size,
                 plan.work_dir.as_deref(),
-            )?;
-            remove_path_if_exists(&payload_path)?;
-            Ok(proof)
+            )
+            .map(PatchEntryPreparation::Hdiff)
         }
     }
+}
+
+pub(super) fn commit_prepared_hdiff_entry(
+    plan: &PatchPlan,
+    entry: &PlannedPatchEntry,
+    temp_path: &Path,
+    copy_to_destination_temp: bool,
+) -> Result<ArtifactProof> {
+    let PlannedPatchSource::Hdiff { .. } = &entry.source else {
+        return Err(Error::Message {
+            context: "Task pool error: ",
+            detail: format!("patch entry {} is not an HDiff continuation", entry.name),
+        });
+    };
+    let logical_path = entry_logical_path(plan, entry);
+    commit_hdiff_patch_output(
+        &plan.install_root,
+        temp_path,
+        &entry.destination,
+        &logical_path,
+        &entry.expected_md5,
+        entry.expected_size,
+        copy_to_destination_temp,
+    )
 }
 
 pub(super) fn logical_vfs_root(plan: &PatchPlan) -> PathBuf {
@@ -145,8 +175,9 @@ pub(super) fn final_output_paths(plan: &PatchPlan) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-pub(super) fn entry_waves(plan: &PatchPlan) -> Result<Vec<Vec<&PlannedPatchEntry>>> {
-    entry_wave_indices(plan).map(|waves| {
+#[cfg(test)]
+fn entry_waves(plan: &PatchPlan) -> Result<Vec<Vec<&PlannedPatchEntry>>> {
+    crate::patch_apply::entry_wave_indices(plan).map(|waves| {
         waves
             .into_iter()
             .map(|wave| wave.into_iter().map(|index| &plan.entries[index]).collect())
@@ -160,47 +191,38 @@ pub(super) fn ordered_entries(plan: &PatchPlan) -> Result<Vec<&PlannedPatchEntry
 }
 
 pub(super) fn delete_unreferenced_paths_before_patch(plan: &PatchPlan) -> Result<()> {
+    if plan.delete_paths.is_empty() {
+        return Ok(());
+    }
     let bases = plan
         .entries
         .iter()
         .filter_map(|entry| match &entry.source {
-            PlannedPatchSource::Hdiff { base, .. } => Some(base.clone()),
+            PlannedPatchSource::Hdiff { base, .. } => {
+                Some(PathBuf::from(crate::artifact::physical_path_key(base)))
+            }
             PlannedPatchSource::AlreadyPresent | PlannedPatchSource::Local { .. } => None,
         })
         .collect::<BTreeSet<_>>();
     let outputs = plan
         .entries
         .iter()
-        .map(|entry| entry.destination.clone())
+        .map(|entry| PathBuf::from(crate::artifact::physical_path_key(&entry.destination)))
         .collect::<BTreeSet<_>>();
     for relative in &plan.delete_paths {
         let path = physical_delete_path(plan, relative);
-        if !bases.contains(&path) && !outputs.contains(&path) {
+        let key = PathBuf::from(crate::artifact::physical_path_key(&path));
+        if !bases
+            .range(key.clone()..)
+            .next()
+            .is_some_and(|base| base.starts_with(&key))
+            && !outputs
+                .range(key.clone()..)
+                .next()
+                .is_some_and(|output| output.starts_with(&key))
+        {
             remove_path_if_exists(&path)?;
         }
-    }
-    Ok(())
-}
-
-pub(super) fn release_base_if_unused(
-    plan: &PatchPlan,
-    base: &Path,
-    remaining: &mut BTreeMap<PathBuf, usize>,
-    delete_set: &BTreeSet<PathBuf>,
-    outputs: &BTreeSet<PathBuf>,
-) -> Result<()> {
-    let Some(count) = remaining.get_mut(base) else {
-        return Ok(());
-    };
-    *count = count.saturating_sub(1);
-    if *count != 0 {
-        return Ok(());
-    }
-    let Some(relative) = relative_install_path(plan, base) else {
-        return Ok(());
-    };
-    if delete_set.contains(&relative) && !outputs.contains(&relative) {
-        remove_path_if_exists(base)?;
     }
     Ok(())
 }
@@ -248,7 +270,14 @@ pub(super) fn commit_deferred_files(plan: &PatchPlan) -> Result<()> {
                 source: source_error,
             })?;
         }
-        commit_unchecked_artifact(&source, &target)?;
+        // Preserve the private marker until final state cleanup. A crash after
+        // the atomic replace can resume with the same persisted plan.
+        let bytes = std::fs::read(&source).map_err(|error| Error::IoAt {
+            action: "open file",
+            path: source,
+            source: error,
+        })?;
+        super::super::super::artifact::write_atomic_bytes(&target, &bytes)?;
     }
     Ok(())
 }

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use crate::error::{Error, Result};
 
@@ -11,14 +10,15 @@ use super::{PatchPlan, PlannedPatchSource};
 /// writer will replace. Entries with no such conflict have no dependencies and
 /// may run together.
 pub(crate) fn entry_dependency_indices(plan: &PatchPlan) -> Result<Vec<Vec<usize>>> {
-    let mut destination_writers = BTreeMap::<PathBuf, usize>::new();
+    let mut destination_writers = BTreeMap::<String, usize>::new();
     for (index, entry) in plan.entries.iter().enumerate() {
         let logical_destination = plan
             .install_root
             .join(&plan.vfs_base_path)
             .join(&entry.name);
-        let aliases = [entry.destination.clone(), logical_destination]
+        let aliases = [&entry.destination, &logical_destination]
             .into_iter()
+            .map(|path| crate::artifact::physical_path_key(path))
             .collect::<BTreeSet<_>>();
         for destination in aliases {
             if destination_writers
@@ -27,10 +27,7 @@ pub(crate) fn entry_dependency_indices(plan: &PatchPlan) -> Result<Vec<Vec<usize
             {
                 return Err(Error::Message {
                     context: "VFS error: ",
-                    detail: format!(
-                        "Patch plan has multiple writers for {}",
-                        destination.display()
-                    ),
+                    detail: format!("Patch plan has multiple writers for {}", destination),
                 });
             }
         }
@@ -41,7 +38,9 @@ pub(crate) fn entry_dependency_indices(plan: &PatchPlan) -> Result<Vec<Vec<usize
         let PlannedPatchSource::Hdiff { base, .. } = &entry.source else {
             continue;
         };
-        let Some(&writer_index) = destination_writers.get(base) else {
+        let Some(&writer_index) =
+            destination_writers.get(&crate::artifact::physical_path_key(base))
+        else {
             continue;
         };
         if writer_index != consumer_index {
@@ -131,6 +130,7 @@ pub(crate) fn entry_wave_indices(plan: &PatchPlan) -> Result<Vec<Vec<usize>>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(test)]
     use std::path::PathBuf;
 
     use super::*;

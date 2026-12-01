@@ -15,7 +15,7 @@ The `auto` resource policy calls `get_latest_resources` without hard-coded param
 
 The `package-only` policy skips `get_latest_resources`. Package archives and `game_files` manage resource files.
 
-`--resources package-only` selects package-only handling on install and update. The hidden legacy `--skip-vfs` alias remains for compatibility; it does not filter resource entries inside packages or `game_files`.
+`--resources package-only` selects package-only handling on install and update. This policy does not filter resource entries inside packages or `game_files`.
 
 ---
 
@@ -65,7 +65,7 @@ Install and update run a final closure pass against the command-scoped `ContentP
 Verification supports three scopes:
 
 - `all`: core game files and launcher resource baseline
-- `core`: core files only; direct alias for `verify --skip-vfs`
+- `core`: core files only
 - `resources`: launcher resource baseline only
 
 During repair, launcher metadata is excluded from generic file repair. `game_files` and `package_files` commit after payload closure; `config.ini` commits last.

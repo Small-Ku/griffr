@@ -95,6 +95,16 @@ fn entry_is_recoverable(
 /// rebuild its plan and replay archive ranges. Files already committed to the
 /// install remain in place and will be recognized as valid by the next plan.
 pub fn discard_incomplete_patch_apply(install_root: &Path) -> Result<()> {
+    let plan_path = griffr_patch_path(install_root).join(PATCH_PLAN_NAME);
+    let plan = if plan_path.is_file() {
+        Some(read_patch_plan(install_root)?)
+    } else {
+        None
+    };
+    #[cfg(feature = "hdiff-patch")]
+    if let Some(plan) = &plan {
+        crate::task_pool::fs_ops::reclaim_hdiff_outputs(plan)?;
+    }
     let manifest_path = install_root.join(PATCH_MANIFEST_NAME);
     if manifest_path.is_file() {
         std::fs::remove_file(&manifest_path).map_err(|source| Error::IoAt {
@@ -119,9 +129,7 @@ pub fn discard_incomplete_patch_apply(install_root: &Path) -> Result<()> {
             source,
         })?;
     }
-    let plan_path = griffr_patch_path(install_root).join(PATCH_PLAN_NAME);
-    if plan_path.is_file() {
-        let plan = read_patch_plan(install_root)?;
+    if let Some(plan) = plan {
         if plan.stage_root.exists() {
             std::fs::remove_dir_all(&plan.stage_root).map_err(|source| Error::IoAt {
                 action: "remove file or directory",

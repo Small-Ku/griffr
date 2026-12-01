@@ -81,14 +81,6 @@ impl ArtifactExpectation {
         &self.expected_hash
     }
 
-    /// Compatibility accessor for Hypergryph/Gryphline manifest-only code.
-    pub fn expected_md5(&self) -> &str {
-        match &self.expected_hash {
-            ContentHash::Md5(value) => value,
-            ContentHash::Crc64Xz(_) => panic!("expected MD5 artifact, found CRC64-XZ"),
-        }
-    }
-
     pub fn expected_size(&self) -> Option<u64> {
         self.expected_size
     }
@@ -190,10 +182,6 @@ impl ArtifactProof {
 
     pub fn expected_hash(&self) -> &ContentHash {
         self.expectation.expected_hash()
-    }
-
-    pub fn expected_md5(&self) -> &str {
-        self.expectation.expected_md5()
     }
 
     pub fn expected_size(&self) -> Option<u64> {

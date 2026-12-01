@@ -1,12 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::patch_apply::{
-    read_patch_plan, write_patch_plan, PatchCheckReport, PatchPlan, PlannedPatchSource,
-};
+use crate::patch_apply::{write_patch_plan, PatchPlan};
 use crate::task_pool::verify::VerifiedArtifactCache;
 use crate::ArtifactProof;
+pub(crate) use steps::PatchEntryPreparation;
 
 mod filesystem;
 mod steps;
@@ -15,9 +14,9 @@ use filesystem::{commit_top_level_files, prepare_external_asset_root};
 #[cfg(test)]
 use steps::ordered_entries;
 use steps::{
-    apply_planned_entry, apply_remaining_deletes, cleanup_staging, commit_deferred_files,
-    delete_unreferenced_paths_before_patch, entry_waves, final_output_paths,
-    release_base_if_unused, remove_patch_state_dir,
+    apply_remaining_deletes, cleanup_staging, commit_deferred_files, commit_prepared_hdiff_entry,
+    delete_unreferenced_paths_before_patch, final_output_paths, prepare_planned_entry,
+    remove_patch_state_dir,
 };
 
 pub(crate) fn prepare_patch_apply(
@@ -25,16 +24,62 @@ pub(crate) fn prepare_patch_apply(
     commit_callback: Option<&mut dyn FnMut(&Path, usize, usize)>,
 ) -> Result<()> {
     plan.validate()?;
+    for entry in &plan.entries {
+        if let crate::PlannedPatchSource::Hdiff {
+            payload, base_size, ..
+        } = &entry.source
+        {
+            let result = crate::patch_apply::validate_hdiff_input(
+                &plan.stage_root.join(payload),
+                *base_size,
+                entry.expected_size,
+            );
+            if let Err(error) = result {
+                // Already committed entries no longer require a base or payload.
+                if crate::task_pool::verify::build_issue(
+                    &entry.destination,
+                    &entry.name,
+                    &entry.expected_md5,
+                    Some(entry.expected_size),
+                )
+                .is_some()
+                {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "hdiff-patch")]
+    super::apply::reclaim_hdiff_outputs(plan)?;
     write_patch_plan(plan)?;
     prepare_external_asset_root(plan)?;
     commit_top_level_files(plan, commit_callback)?;
     delete_unreferenced_paths_before_patch(plan)
 }
 
-pub(crate) fn apply_patch_entry(
+pub(crate) fn prepare_patch_entry(
     plan: &PatchPlan,
     entry_index: usize,
     verification_cache: &VerifiedArtifactCache,
+) -> Result<PatchEntryPreparation> {
+    let entry = plan
+        .entries
+        .get(entry_index)
+        .ok_or_else(|| Error::Message {
+            context: "Task pool error: ",
+            detail: format!("patch entry index {entry_index} is out of range"),
+        })?;
+    prepare_planned_entry(plan, entry, verification_cache).map_err(|error| Error::Message {
+        context: "",
+        detail: format!("Failed to apply patch entry {}: {}", entry.name, error),
+    })
+}
+
+pub(crate) fn commit_hdiff_patch_entry(
+    plan: &PatchPlan,
+    entry_index: usize,
+    temp_path: &Path,
+    copy_to_destination_temp: bool,
 ) -> Result<ArtifactProof> {
     let entry = plan
         .entries
@@ -43,9 +88,11 @@ pub(crate) fn apply_patch_entry(
             context: "Task pool error: ",
             detail: format!("patch entry index {entry_index} is out of range"),
         })?;
-    apply_planned_entry(plan, entry, verification_cache).map_err(|error| Error::Message {
-        context: "",
-        detail: format!("Failed to apply patch entry {}: {}", entry.name, error),
+    commit_prepared_hdiff_entry(plan, entry, temp_path, copy_to_destination_temp).map_err(|error| {
+        Error::Message {
+            context: "",
+            detail: format!("Failed to apply patch entry {}: {}", entry.name, error),
+        }
     })
 }
 
@@ -69,87 +116,31 @@ pub(crate) fn apply_patch_deletes(
 }
 
 pub(crate) fn commit_deferred_patch_files(plan: &PatchPlan) -> Result<()> {
+    cleanup_staging(plan)?;
     commit_deferred_files(plan)
 }
 
 pub(crate) fn clean_patch_apply(plan: &PatchPlan) -> Result<()> {
-    cleanup_staging(plan)?;
-    remove_patch_state_dir(plan)
-}
-
-pub(crate) fn run_patch_apply(
-    plan: &PatchPlan,
-    _report: Option<&PatchCheckReport>,
-    commit_callback: Option<&mut dyn FnMut(&Path, usize, usize)>,
-    mut patch_callback: Option<&mut dyn FnMut(&str, usize, usize)>,
-    delete_callback: Option<&mut dyn FnMut(&Path, usize, usize)>,
-    verification_cache: &VerifiedArtifactCache,
-) -> Result<Vec<ArtifactProof>> {
-    prepare_patch_apply(plan, commit_callback)?;
-
-    let delete_set = plan.delete_paths.iter().cloned().collect::<BTreeSet<_>>();
-    let outputs = final_output_paths(plan);
-    let mut remaining = BTreeMap::<PathBuf, usize>::new();
-    for entry in &plan.entries {
-        if let PlannedPatchSource::Hdiff { base, .. } = &entry.source {
-            *remaining.entry(base.clone()).or_default() += 1;
-        }
-    }
-    let waves = entry_waves(plan)?;
-    let total = waves.iter().map(Vec::len).sum::<usize>();
-    if total > 0 {
-        if let Some(callback) = patch_callback.as_deref_mut() {
-            callback("", 0, total);
-        }
-    }
-    let mut finished = 0usize;
-    let mut proofs = Vec::with_capacity(total);
-    for wave in waves {
-        for entry in &wave {
-            let proof = apply_planned_entry(plan, entry, verification_cache).map_err(|error| {
-                Error::Message {
-                    context: "",
-                    detail: format!("Failed to apply patch entry {}: {}", entry.name, error),
+    if plan.is_extracted_manifest() {
+        for name in [
+            crate::PATCH_MANIFEST_NAME,
+            crate::DELETE_FILES_MANIFEST_NAME,
+        ] {
+            let path = plan.install_root.join(name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::IoAt {
+                        action: "remove file",
+                        path,
+                        source,
+                    })
                 }
-            })?;
-            proofs.push(proof);
-            if let PlannedPatchSource::Hdiff { base, .. } = &entry.source {
-                release_base_if_unused(plan, base, &mut remaining, &delete_set, &outputs)?;
-            }
-            finished = finished.saturating_add(1);
-            if let Some(callback) = patch_callback.as_deref_mut() {
-                let logical_path = plan.vfs_base_path.join(&entry.name);
-                callback(
-                    &logical_path.to_string_lossy().replace('\\', "/"),
-                    finished,
-                    total,
-                );
             }
         }
     }
-    apply_remaining_deletes(plan, delete_callback)?;
-    commit_deferred_files(plan)?;
-    cleanup_staging(plan)?;
-    remove_patch_state_dir(plan)?;
-    Ok(proofs)
-}
-
-pub(crate) fn resume_patch_apply(
-    install_root: &Path,
-    commit_callback: Option<&mut dyn FnMut(&Path, usize, usize)>,
-    patch_callback: Option<&mut dyn FnMut(&str, usize, usize)>,
-    delete_callback: Option<&mut dyn FnMut(&Path, usize, usize)>,
-) -> Result<Vec<ArtifactProof>> {
-    let plan = read_patch_plan(install_root)?;
-    let verification_cache = VerifiedArtifactCache::default();
-    run_patch_apply(
-        &plan,
-        None,
-        commit_callback,
-        patch_callback,
-        delete_callback,
-        &verification_cache,
-    )
+    remove_patch_state_dir(plan)
 }
 
 #[cfg(test)]

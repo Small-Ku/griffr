@@ -1,8 +1,6 @@
-use super::fs_ops::{
-    apply_delete_files_manifest_async, apply_extracted_vfs_patch_manifest, resume_patch_apply,
-};
+use super::fs_ops::apply_delete_files_manifest_async;
 use super::graph::TaskRun;
-use super::types::{should_report_item_progress, Task, WorkerEvent};
+use super::types::{Task, WorkerEvent};
 
 mod archive;
 mod transfer;
@@ -13,6 +11,7 @@ pub(crate) fn run_blocking_task(
     extraction_progress_buffer_bytes: usize,
     extract_shards: usize,
     event_tx: &flume::Sender<WorkerEvent>,
+    observed_storage_read_bytes: &mut Option<u64>,
 ) -> TaskRun {
     match task {
         Task::OpenArchive {
@@ -40,14 +39,18 @@ pub(crate) fn run_blocking_task(
             expected_hash,
             expected_size,
             on_fail,
-        } => super::verify::run_verify(
-            &path,
-            &logical_path,
-            &expected_hash,
-            expected_size,
-            on_fail,
-            event_tx,
-        ),
+        } => {
+            let (run, read_bytes) = super::verify::run_verify(
+                &path,
+                &logical_path,
+                &expected_hash,
+                expected_size,
+                on_fail,
+                event_tx,
+            );
+            *observed_storage_read_bytes = Some(read_bytes);
+            run
+        }
         Task::VerifyMetadata {
             path,
             logical_path,
@@ -122,6 +125,11 @@ pub(crate) fn run_blocking_task(
         Task::ApplyPatchEntry { patch, entry_index } => {
             archive::run_apply_patch_entry(patch, entry_index, event_tx)
         }
+        Task::CommitHdiffPatchEntry {
+            patch,
+            entry_index,
+            prepared,
+        } => archive::run_commit_hdiff_patch_entry(patch, entry_index, prepared, event_tx),
         Task::ReleasePatchBase { patch, base } => archive::run_release_patch_base(patch, base),
         Task::ApplyPatchDeletes { patch } => archive::run_apply_patch_deletes(patch, event_tx),
         Task::CommitPatchDeferred { patch } => archive::run_commit_patch_deferred(patch, event_tx),
@@ -131,7 +139,7 @@ pub(crate) fn run_blocking_task(
         } => archive::run_clean_patch_apply(patch, archive_work),
         Task::CleanupArchive { work } => archive::run_clean_archive(work, event_tx),
         Task::ApplyExtractedVfsPatchManifest { install_root } => {
-            run_apply_patch_manifest(install_root, event_tx)
+            run_apply_patch_manifest(install_root)
         }
         task @ Task::ReuseFile {
             copy_only: false, ..
@@ -144,7 +152,8 @@ pub(crate) fn run_blocking_task(
         | Task::ReuseFile {
             copy_only: true, ..
         }
-        | Task::ApplyDeleteManifest { .. } => {
+        | Task::ApplyDeleteManifest { .. }
+        | Task::DecodeHdiffPatchEntry { .. } => {
             unreachable!("async I/O task routed to blocking runner")
         }
     }
@@ -204,6 +213,27 @@ pub(crate) async fn run_async_task(
         Task::ReuseFile {
             copy_only: false, ..
         } => unreachable!("hardlink reuse routed to async I/O runner"),
+        Task::DecodeHdiffPatchEntry {
+            patch,
+            entry_index,
+            prepared,
+            #[cfg(feature = "hdiff-patch")]
+            checkpoint,
+            #[cfg(feature = "hdiff-patch")]
+            retained,
+            ..
+        } => {
+            archive::run_decode_hdiff_patch_entry(
+                patch,
+                entry_index,
+                prepared,
+                #[cfg(feature = "hdiff-patch")]
+                checkpoint,
+                #[cfg(feature = "hdiff-patch")]
+                retained,
+            )
+            .await
+        }
         Task::ApplyDeleteManifest { install_root } => {
             run_apply_delete_manifest(install_root, event_tx).await
         }
@@ -211,89 +241,18 @@ pub(crate) async fn run_async_task(
     }
 }
 
-fn run_apply_patch_manifest(
-    install_root: std::path::PathBuf,
-    event_tx: &flume::Sender<WorkerEvent>,
-) -> TaskRun {
+fn run_apply_patch_manifest(install_root: std::path::PathBuf) -> TaskRun {
     let plan_path = crate::griffr_patch_path(&install_root).join(crate::PATCH_PLAN_NAME);
-    let has_patch_plan = plan_path.is_file();
-    let result = if has_patch_plan {
-        let mut on_commit = |path: &std::path::Path, finished: usize, total: usize| {
-            let normalized = path.to_string_lossy().replace('\\', "/");
-            if finished > 0 {
-                let _ = event_tx.send(WorkerEvent::changed(normalized.clone()));
-            }
-            if should_report_item_progress(finished, total) {
-                let _ = event_tx.send(WorkerEvent::progress(
-                    crate::ProgressPhase::Commit,
-                    normalized,
-                    finished as u64,
-                    total as u64,
-                    false,
-                ));
-            }
-        };
-        let mut on_patch = |path: &str, finished: usize, total: usize| {
-            if should_report_item_progress(finished, total) {
-                let _ = event_tx.send(WorkerEvent::progress(
-                    crate::ProgressPhase::Patch,
-                    path.to_string(),
-                    finished as u64,
-                    total as u64,
-                    false,
-                ));
-            }
-        };
-        let mut on_delete = |path: &std::path::Path, finished: usize, total: usize| {
-            let normalized = path.to_string_lossy().replace('\\', "/");
-            if finished > 0 {
-                let _ = event_tx.send(WorkerEvent::changed(normalized.clone()));
-            }
-            if should_report_item_progress(finished, total) {
-                let _ = event_tx.send(WorkerEvent::progress(
-                    crate::ProgressPhase::Delete,
-                    normalized,
-                    finished as u64,
-                    total as u64,
-                    false,
-                ));
-            }
-        };
-        resume_patch_apply(
-            &install_root,
-            Some(&mut on_commit),
-            Some(&mut on_patch),
-            Some(&mut on_delete),
-        )
+    let plan = if plan_path.is_file() {
+        crate::patch_apply::read_patch_plan(&install_root).map(Some)
     } else {
-        let mut on_progress = |path: &str, finished: usize, total: usize| {
-            if should_report_item_progress(finished, total) {
-                let _ = event_tx.send(WorkerEvent::progress(
-                    crate::ProgressPhase::Patch,
-                    path.to_string(),
-                    finished as u64,
-                    total as u64,
-                    false,
-                ));
-            }
-        };
-        apply_extracted_vfs_patch_manifest(&install_root, Some(&mut on_progress))
+        crate::patch_apply::plan_extracted_patch(&install_root)
     };
-
-    match result {
-        Ok(proofs) => {
-            for proof in proofs {
-                if proof.source() != crate::ArtifactSource::Existing {
-                    let _ = event_tx.send(WorkerEvent::changed(proof.logical_path().to_string()));
-                }
-                let _ = event_tx.send(WorkerEvent::committed(proof));
-            }
-            if has_patch_plan {
-                TaskRun::succeeded()
-            } else {
-                TaskRun::then(Task::ApplyDeleteManifest { install_root })
-            }
+    match plan {
+        Ok(Some(plan)) => {
+            archive::schedule_patch_apply(None, super::types::PatchApplyWork::new(plan))
         }
+        Ok(None) => TaskRun::then(Task::ApplyDeleteManifest { install_root }),
         Err(error) => TaskRun::failed(error.to_string()),
     }
 }

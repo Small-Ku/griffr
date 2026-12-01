@@ -7,10 +7,6 @@ use crate::{DELETE_FILES_MANIFEST_NAME, PATCH_MANIFEST_NAME, PATCH_STAGE_DIR};
 
 use super::{entry_wave_indices, PatchPlan, PlannedPatchSource};
 
-fn normalized_archive_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
 fn is_patch_archive_control_path(path: &Path) -> bool {
     path == Path::new(PATCH_MANIFEST_NAME)
         || path == Path::new(DELETE_FILES_MANIFEST_NAME)
@@ -61,13 +57,6 @@ pub(super) struct SimulatedSpacePeaks {
     pub(super) install: u64,
     pub(super) vfs: u64,
     pub(super) work: u64,
-}
-
-fn payload_size(archive_entries: &BTreeMap<String, u64>, payload: &Path) -> u64 {
-    archive_entries
-        .get(&normalized_archive_path(payload))
-        .copied()
-        .unwrap_or(0)
 }
 
 fn logical_vfs_root(plan: &PatchPlan) -> PathBuf {
@@ -190,20 +179,10 @@ pub(super) fn simulate_space_peaks(
     }
 
     for wave in entry_wave_indices(plan)? {
-        reserve_wave_outputs(
-            plan,
-            archive_entries,
-            &wave,
-            &stage_key,
-            &vfs_key,
-            work_key.as_deref(),
-            &mut ledger,
-        );
+        reserve_wave_outputs(plan, &wave, &vfs_key, work_key.as_deref(), &mut ledger);
         commit_wave_outputs(
             plan,
-            archive_entries,
             wave,
-            &stage_key,
             &vfs_key,
             &outputs,
             &delete_set,
@@ -222,9 +201,7 @@ pub(super) fn simulate_space_peaks(
 
 fn reserve_wave_outputs(
     plan: &PatchPlan,
-    archive_entries: &BTreeMap<String, u64>,
     wave: &[usize],
-    stage_key: &str,
     vfs_key: &str,
     work_key: Option<&str>,
     ledger: &mut VolumeSpaceLedger,
@@ -235,13 +212,10 @@ fn reserve_wave_outputs(
         let entry = &plan.entries[*index];
         match &entry.source {
             PlannedPatchSource::AlreadyPresent => {}
-            PlannedPatchSource::Local { payload } => {
-                let staged = payload_size(archive_entries, payload);
-                if stage_key != vfs_key {
-                    ledger.add(vfs_key, entry.expected_size);
-                } else if entry.expected_size > staged {
-                    ledger.add(vfs_key, entry.expected_size - staged);
-                }
+            PlannedPatchSource::Local { .. } => {
+                // A same-volume hard link normally costs no file data. Model
+                // the copy fallback and retain all staged payloads until cleanup.
+                ledger.add(vfs_key, entry.expected_size);
             }
             PlannedPatchSource::Hdiff { .. } => {
                 ledger.add(work_key.unwrap_or(vfs_key), entry.expected_size);
@@ -270,9 +244,7 @@ fn reserve_wave_outputs(
 #[allow(clippy::too_many_arguments)]
 fn commit_wave_outputs(
     plan: &PatchPlan,
-    archive_entries: &BTreeMap<String, u64>,
     wave: Vec<usize>,
-    stage_key: &str,
     vfs_key: &str,
     outputs: &BTreeSet<PathBuf>,
     delete_set: &BTreeSet<PathBuf>,
@@ -288,18 +260,11 @@ fn commit_wave_outputs(
             .unwrap_or_else(|| metadata_len(&logical_path_for_physical(plan, &entry.destination)));
         match &entry.source {
             PlannedPatchSource::AlreadyPresent => {}
-            PlannedPatchSource::Local { payload } => {
-                let staged = payload_size(archive_entries, payload);
-                if stage_key != vfs_key {
-                    ledger.remove(stage_key, staged);
-                } else if staged > entry.expected_size {
-                    ledger.remove(stage_key, staged - entry.expected_size);
-                }
+            PlannedPatchSource::Local { .. } => {
                 ledger.remove(vfs_key, existing);
                 current_sizes.insert(entry.destination.clone(), entry.expected_size);
             }
-            PlannedPatchSource::Hdiff { base, payload, .. } => {
-                ledger.remove(stage_key, payload_size(archive_entries, payload));
+            PlannedPatchSource::Hdiff { base, .. } => {
                 ledger.remove(vfs_key, existing);
                 current_sizes.insert(entry.destination.clone(), entry.expected_size);
                 release_last_deleted_base(

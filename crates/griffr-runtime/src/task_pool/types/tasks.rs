@@ -65,6 +65,204 @@ impl std::fmt::Debug for DownloadResumeState {
     }
 }
 
+/// Owns a generated HDiff temporary across a same-node scheduler continuation.
+/// Dropping the last clone removes the temporary, which makes queued
+/// cancellation and runner teardown release the intermediate without retaining
+/// a scheduler resource lease across WorkUnits.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PreparedHdiffPatchOutput {
+    inner: Arc<PreparedHdiffPatchOutputInner>,
+}
+
+#[derive(Debug)]
+struct PreparedHdiffPatchOutputInner {
+    path: PathBuf,
+    directory: Option<PathBuf>,
+    owner: Option<std::fs::File>,
+    copy_to_destination_temp: bool,
+}
+
+impl PreparedHdiffPatchOutputInner {
+    const OWNER_NAME: &str = "owner";
+}
+
+impl Drop for PreparedHdiffPatchOutputInner {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return; // Keep the recovery marker so a later run can reclaim the output.
+            }
+        }
+        if let Some(directory) = &self.directory {
+            if let Some(owner) = self.owner.take() {
+                drop(owner);
+                let _ = std::fs::remove_file(directory.join(Self::OWNER_NAME));
+            }
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
+}
+
+impl PreparedHdiffPatchOutput {
+    #[cfg(test)]
+    pub(crate) fn create(
+        directory: PathBuf,
+        copy_to_destination_temp: bool,
+    ) -> std::io::Result<Self> {
+        Self::create_owned(directory, copy_to_destination_temp, None)
+    }
+
+    #[cfg(feature = "hdiff-patch")]
+    pub(crate) fn create_recoverable(
+        directory: PathBuf,
+        copy_to_destination_temp: bool,
+        scope: &[u8],
+    ) -> std::io::Result<Self> {
+        Self::create_owned(directory, copy_to_destination_temp, Some(scope))
+    }
+
+    pub(crate) fn create_local(directory: PathBuf) -> std::io::Result<Self> {
+        Self::create_owned(directory, false, None)
+    }
+
+    fn create_owned(
+        directory: PathBuf,
+        copy_to_destination_temp: bool,
+        scope: Option<&[u8]>,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir(&directory)?;
+        let mut inner = PreparedHdiffPatchOutputInner {
+            path: directory.join("output"),
+            directory: Some(directory),
+            owner: None,
+            copy_to_destination_temp,
+        };
+        if let Some(scope) = scope {
+            use std::io::Write;
+            let marker = inner
+                .directory
+                .as_ref()
+                .unwrap()
+                .join(PreparedHdiffPatchOutputInner::OWNER_NAME);
+            inner.owner = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(marker)?,
+            );
+            let owner = inner.owner.as_mut().unwrap();
+            owner.lock()?;
+            owner.write_all(scope)?;
+            owner.sync_all()?;
+        }
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Remove only a Griffr-owned output whose process no longer holds the
+    /// marker's exclusive lock. The caller supplies the exact install scope.
+    #[cfg(feature = "hdiff-patch")]
+    pub(crate) fn reclaim_orphan(directory: &Path, scope: &[u8]) -> std::io::Result<()> {
+        use std::fs::{OpenOptions, TryLockError};
+        use std::io::{ErrorKind, Read};
+        let marker = directory.join(PreparedHdiffPatchOutputInner::OWNER_NAME);
+        let metadata = match std::fs::symlink_metadata(&marker) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || metadata.len() != scope.len() as u64 {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(());
+            }
+        }
+        let mut owner = match OpenOptions::new().read(true).write(true).open(&marker) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut token = vec![0; scope.len()];
+        // The length check skips an empty marker while its creator is
+        // acquiring the lock. The scope bytes are written only after locking.
+        // Windows can reject reads of active locked bytes with a lock violation.
+        match owner.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        owner.read_exact(&mut token)?;
+        if token != scope {
+            return Ok(());
+        }
+        let output = directory.join("output");
+        match std::fs::remove_file(output) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        drop(owner);
+        match std::fs::remove_file(marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match std::fs::remove_dir(directory) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(path: PathBuf, copy_to_destination_temp: bool) -> Self {
+        Self {
+            inner: Arc::new(PreparedHdiffPatchOutputInner {
+                path,
+                directory: None,
+                owner: None,
+                copy_to_destination_temp,
+            }),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub(crate) fn copy_to_destination_temp(&self) -> bool {
+        self.inner.copy_to_destination_temp
+    }
+}
+
+impl std::fmt::Debug for PreparedHdiffPatchOutput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedHdiffPatchOutput")
+            .field("path", &self.inner.path)
+            .field(
+                "copy_to_destination_temp",
+                &self.inner.copy_to_destination_temp,
+            )
+            .finish()
+    }
+}
+
 /// Borrowed canonical view of a task that reads or writes one final file.
 /// Source-specific task variants keep their scheduler data, while integrity,
 /// ownership, and frontend code use this shared view.
@@ -493,6 +691,27 @@ pub enum Task {
         patch: Arc<PatchApplyWork>,
         entry_index: usize,
     },
+    /// Decode a prevalidated HDiff patch through compio. The temporary is
+    /// carried by RAII ownership across the same-node WorkUnit continuation.
+    #[doc(hidden)]
+    DecodeHdiffPatchEntry {
+        patch: Arc<PatchApplyWork>,
+        entry_index: usize,
+        #[cfg(feature = "hdiff-patch")]
+        checkpoint: crate::patch_apply::hdiff_sf20::HdiffCheckpoint,
+        #[cfg(feature = "hdiff-patch")]
+        retained: Option<crate::task_pool::scheduler::HdiffMemoryLease>,
+        prepared: PreparedHdiffPatchOutput,
+    },
+    /// Third scheduling WorkUnit for an HDiff entry. `TaskRun::Continue`
+    /// replaces the payload of the same graph node, so this is not a new DAG
+    /// dependency/correctness node.
+    #[doc(hidden)]
+    CommitHdiffPatchEntry {
+        patch: Arc<PatchApplyWork>,
+        entry_index: usize,
+        prepared: PreparedHdiffPatchOutput,
+    },
     #[doc(hidden)]
     ReleasePatchBase {
         patch: Arc<PatchApplyWork>,
@@ -509,7 +728,7 @@ pub enum Task {
     #[doc(hidden)]
     CleanPatchApply {
         patch: Arc<PatchApplyWork>,
-        archive: Arc<ArchiveWork>,
+        archive: Option<Arc<ArchiveWork>>,
     },
     #[doc(hidden)]
     CleanupArchive {

@@ -27,5 +27,16 @@ pub(crate) fn read_patch_plan(install_root: &Path) -> Result<PatchPlan> {
             source,
         })?)?;
     plan.validate()?;
+    if crate::artifact::physical_path_key(&plan.install_root)
+        != crate::artifact::physical_path_key(install_root)
+    {
+        return Err(Error::Message {
+            context: "Configuration error: ",
+            detail: format!(
+                "Patch plan {} belongs to a different install",
+                path.display()
+            ),
+        });
+    }
     Ok(plan)
 }

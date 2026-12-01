@@ -114,6 +114,30 @@ impl VolumeTaskMetrics {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalCapacityMetrics {
+    pub runner_id: u64,
+    pub cpu_capacity: usize,
+    pub blocking_capacity: usize,
+    pub network_capacity: usize,
+    pub extract_capacity: usize,
+    pub reuse_probe_capacity: usize,
+    pub global_cpu_peak: usize,
+    pub global_blocking_peak: usize,
+    pub global_network_peak: usize,
+    pub global_extract_peak: usize,
+    pub global_reuse_probe_peak: usize,
+    pub runner_cpu_peak: usize,
+    pub runner_blocking_peak: usize,
+    pub runner_network_peak: usize,
+    pub runner_extract_peak: usize,
+    pub runner_reuse_probe_peak: usize,
+    pub global_borrow_events: u64,
+    pub global_admission_denials: u64,
+    pub borrow_events: u64,
+    pub admission_denials: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TaskPoolMetrics {
     pub finished_tasks: usize,
@@ -129,6 +153,7 @@ pub struct TaskPoolMetrics {
     pub ready_backlog_peak: usize,
     pub volume_cache_hits: usize,
     pub volume_cache_misses: usize,
+    pub global_capacity: GlobalCapacityMetrics,
     pub volumes: BTreeMap<String, VolumeTaskMetrics>,
 }
 
@@ -145,6 +170,7 @@ fn bytes_per_second(bytes: u64, duration: Duration) -> f64 {
 pub struct TaskPoolResult {
     pub outcomes: Vec<TaskOutcome>,
     pub metrics: TaskPoolMetrics,
+    pub scheduler_trace: Option<super::SchedulerTrace>,
 }
 
 #[derive(Clone)]
@@ -152,11 +178,12 @@ pub struct TaskPoolRunnerGroup {
     pub(crate) dispatcher: std::sync::Arc<compio::dispatcher::Dispatcher>,
     pub(crate) dispatcher_threads: usize,
     pub(crate) blocking_pool_limit: usize,
+    pub(crate) global_capacity:
+        std::sync::Arc<crate::task_pool::scheduler::GlobalCapacityAuthority>,
 }
 
 pub struct TaskPoolRunner {
     pub(crate) config: super::TaskPoolConfig,
     pub(crate) dispatcher: std::sync::Arc<compio::dispatcher::Dispatcher>,
-    pub(crate) event_tx: flume::Sender<WorkerEvent>,
-    pub(crate) event_rx: flume::Receiver<WorkerEvent>,
+    pub(crate) global_capacity: crate::task_pool::scheduler::GlobalCapacityRunner,
 }

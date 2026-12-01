@@ -1,4 +1,4 @@
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -145,31 +145,31 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         })?;
     }
     let temp = make_temp_write_path(path)?;
-    let result = (|| -> Result<()> {
-        use std::io::Write;
-        let mut output = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)
-            .map_err(|source| Error::IoAt {
-                action: "write to file",
-                path: temp.clone(),
-                source,
-            })?;
-        output.write_all(bytes).map_err(|source| Error::IoAt {
+    let mut output = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|source| Error::IoAt {
             action: "write to file",
             path: temp.clone(),
             source,
         })?;
+    let temp_for_write = &temp;
+    let result = (move || -> Result<()> {
+        output.write_all(bytes).map_err(|source| Error::IoAt {
+            action: "write to file",
+            path: temp_for_write.clone(),
+            source,
+        })?;
         output.sync_all().map_err(|source| Error::IoAt {
             action: "write to file",
-            path: temp.clone(),
+            path: temp_for_write.clone(),
             source,
         })?;
         drop(output);
         #[cfg(test)]
         crate::test_checkpoint::hit("atomic_write.after_sync");
-        move_path_replace(&temp, path)
+        move_path_replace(temp_for_write, path)
     })();
     if result.is_err() {
         match std::fs::remove_file(&temp) {

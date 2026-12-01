@@ -223,7 +223,7 @@ impl ContentPlan {
                     || crate::is_resource_baseline_path(claim.expectation().logical_path())
                     || crate::is_resource_baseline_path(previous.expectation.logical_path());
                 if !is_res_baseline
-                    && (previous.expectation.expected_md5() != claim.expectation().expected_md5()
+                    && (previous.expectation.expected_hash() != claim.expectation().expected_hash()
                         || previous.expectation.expected_size()
                             != claim.expectation().expected_size())
                 {

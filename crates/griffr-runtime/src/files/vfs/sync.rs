@@ -67,7 +67,7 @@ fn register_resource_claim(
     if let Some(previous) = claims_by_path.get(&key) {
         let previous_expectation = previous.expectation();
         let expectation = claim.expectation();
-        if previous_expectation.expected_md5() != expectation.expected_md5()
+        if previous_expectation.expected_hash() != expectation.expected_hash()
             || previous_expectation.expected_size() != expectation.expected_size()
         {
             return Err(Error::Message {
@@ -251,9 +251,15 @@ pub async fn plan_vfs_tasks(
                 ),
             });
         };
+        let crate::ContentHash::Md5(md5) = claim.expectation().expected_hash() else {
+            return Err(Error::Message {
+                context: "VFS error: ",
+                detail: format!("Resource claim {} does not use MD5", claim.path().display()),
+            });
+        };
         managed_files.push(ManagedResourceFile {
             path: claim.expectation().logical_path().to_string(),
-            md5: claim.expectation().expected_md5().to_string(),
+            md5: md5.clone(),
             size,
         });
     }

@@ -35,6 +35,7 @@ fn test_global_options() -> GlobalOptions {
         volume_streaming_mode: griffr_runtime::task_pool::DEFAULT_VOLUME_STREAMING_MODE,
         reuse_queue_limit: griffr_runtime::task_pool::DEFAULT_REUSE_QUEUE_LIMIT,
         output: OutputFormat::Text,
+        workload_capture: None,
     }
 }
 mod archives;

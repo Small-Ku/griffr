@@ -121,14 +121,25 @@ class CiWorkflowTopologyTests(unittest.TestCase):
         feature = job_block(workflow, "feature-boundaries")
         self.assertIn("needs: [repository-policy, formatting]", feature)
 
-    def test_ci_builds_one_nextest_archive_per_platform_then_shards(self) -> None:
+    def test_ci_builds_one_nextest_archive_and_runs_all_tests_per_platform(self) -> None:
         workflow = read(".github/workflows/ci.yml")
         self.assertEqual(workflow.count("cargo nextest archive --workspace"), 2)
-        self.assertIn("nextest-linux.tar.zst", workflow)
-        self.assertIn("nextest-windows.tar.zst", workflow)
-        self.assertIn('shard: [1, 2, 3, 4]', workflow)
-        self.assertEqual(workflow.count("--partition \"hash:${{ matrix.shard }}/4\""), 2)
-        self.assertEqual(workflow.count('--workspace-remap "${{ github.workspace }}"'), 2)
+        for os_name in ("linux", "windows"):
+            build = job_block(workflow, f"build-tests-{os_name}")
+            tests = job_block(workflow, f"test-{os_name}")
+            self.assertIn(f"nextest-{os_name}.tar.zst", build)
+            self.assertIn(f"needs: build-tests-{os_name}", tests)
+            self.assertIn(
+                f"cargo-nextest nextest run -P ci --archive-file nextest-{os_name}.tar.zst "
+                '--workspace-remap "${{ github.workspace }}"',
+                tests,
+            )
+            self.assertNotIn("--partition", tests)
+            self.assertNotIn("matrix:", tests)
+            self.assertNotIn("--filterset", tests)
+            self.assertNotIn("--run-ignored", tests)
+            self.assertIn("if: always()", tests)
+            self.assertIn(f"junit-{os_name}-", tests)
 
     def test_archive_test_runners_do_not_recompile_workspace(self) -> None:
         workflow = read(".github/workflows/ci.yml")

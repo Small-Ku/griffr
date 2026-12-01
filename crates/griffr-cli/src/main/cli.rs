@@ -24,6 +24,10 @@ pub(crate) struct Cli {
     #[arg(short, long, global = true, conflicts_with = "verbose")]
     pub(crate) quiet: bool,
 
+    /// Write a strict, content-free scheduler workload trace to this path
+    #[arg(long = "scheduler-trace-out", global = true, value_name = "PATH")]
+    pub(crate) scheduler_trace_out: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub(crate) command: Box<Commands>,
 }
@@ -308,17 +312,8 @@ pub(crate) enum Commands {
         reuse: ReuseSourcesArg,
 
         /// Choose how launcher resource-index files are sourced
-        #[arg(
-            long = "resources",
-            alias = "resource-policy",
-            value_enum,
-            conflicts_with = "skip_vfs"
-        )]
+        #[arg(long = "resources", alias = "resource-policy", value_enum)]
         resource_policy: Option<ResourcePolicyArg>,
-
-        /// Skip launcher resource-index sync. Package and game_files resource entries are still installed and verified.
-        #[arg(long, hide = true, conflicts_with = "resource_policy")]
-        skip_vfs: bool,
 
         /// Keep downloaded package archives after successful extraction
         #[arg(long)]
@@ -361,7 +356,7 @@ pub(crate) enum Commands {
         reuse: ReuseSourcesArg,
 
         /// Commit downloaded content but keep the install blocked until a later verify --repair
-        #[arg(long = "defer-verification", alias = "skip-verify")]
+        #[arg(long = "defer-verification")]
         defer_verification: bool,
 
         /// Force full package instead of patch
@@ -376,22 +371,9 @@ pub(crate) enum Commands {
         #[arg(long, requires = "stage_dir")]
         require_staged: bool,
 
-        /// Deprecated alias that uses Griffr's default stage directory
-        #[arg(long, hide = true)]
-        use_predownload: bool,
-
         /// Choose how launcher resource-index files are sourced
-        #[arg(
-            long = "resources",
-            alias = "resource-policy",
-            value_enum,
-            conflicts_with = "skip_vfs"
-        )]
+        #[arg(long = "resources", alias = "resource-policy", value_enum)]
         resource_policy: Option<ResourcePolicyArg>,
-
-        /// Skip launcher resource-index sync. Package and game_files resource entries are still installed and verified.
-        #[arg(long, hide = true, conflicts_with = "resource_policy")]
-        skip_vfs: bool,
 
         /// Keep downloaded package archives after successful extraction
         #[arg(long)]
@@ -473,12 +455,8 @@ pub(crate) enum Commands {
         relink_reuse: bool,
 
         /// Select integrity scope. Without this option, unfinished changes reuse their saved resource policy; other verifies use all files.
-        #[arg(long, value_enum, conflicts_with = "skip_vfs")]
+        #[arg(long, value_enum)]
         scope: Option<VerifyScopeArg>,
-
-        /// Deprecated alias for --scope core
-        #[arg(long, hide = true, conflicts_with = "scope")]
-        skip_vfs: bool,
 
         /// Do not read game/region/channel from local install metadata; requires --game and --region
         #[arg(long, requires = "game", requires = "region")]
@@ -491,13 +469,6 @@ pub(crate) enum Commands {
     Resources {
         #[command(subcommand)]
         command: ResourceCommands,
-    },
-
-    /// Legacy alias for `resources sync`
-    #[command(hide = true)]
-    SetupPersistentResources {
-        #[command(flatten)]
-        args: PersistentResourceArgs,
     },
 
     /// Print native local launcher metadata and optionally the matching remote state
@@ -548,17 +519,6 @@ pub enum ResourcePolicyArg {
 }
 
 impl ResourcePolicyArg {
-    pub const fn resolve(value: Option<Self>, skip_vfs: bool) -> Self {
-        if skip_vfs {
-            Self::PackageOnly
-        } else {
-            match value {
-                Some(value) => value,
-                None => Self::Auto,
-            }
-        }
-    }
-
     pub const fn uses_resource_index(self) -> bool {
         matches!(self, Self::Auto)
     }

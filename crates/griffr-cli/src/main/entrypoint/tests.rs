@@ -217,7 +217,7 @@ fn verify_batch_peers_can_satisfy_relink_parse_requirements() {
 }
 
 #[test]
-fn skip_vfs_keeps_install_and_verify_cli_parity() {
+fn package_only_and_core_scope_are_explicit() {
     let install = Cli::try_parse_from([
         "griffr",
         "install",
@@ -226,58 +226,67 @@ fn skip_vfs_keeps_install_and_verify_cli_parity() {
         "--region",
         "sg",
         "--path",
-        r"C:\Games\Endfield",
-        "--skip-vfs",
+        "install",
+        "--resources",
+        "package-only",
     ])
     .unwrap();
-    let Commands::Install {
-        resource_policy,
-        skip_vfs,
-        ..
-    } = *install.command
-    else {
-        panic!("expected install command");
-    };
-    assert!(resource_policy.is_none());
-    assert!(skip_vfs);
-    assert_eq!(
-        ResourcePolicyArg::resolve(resource_policy, skip_vfs),
-        ResourcePolicyArg::PackageOnly
-    );
-
-    let verify = Cli::try_parse_from([
-        "griffr",
-        "verify",
-        "--path",
-        r"C:\Games\Endfield",
-        "--skip-vfs",
-    ])
-    .unwrap();
-    let Commands::Verify {
-        scope, skip_vfs, ..
-    } = *verify.command
-    else {
-        panic!("expected verify command");
-    };
-    assert!(scope.is_none());
-    assert!(skip_vfs);
-}
-
-#[test]
-fn explicit_resource_policy_conflicts_with_skip_vfs() {
-    let Err(error) = Cli::try_parse_from([
+    assert!(matches!(
+        *install.command,
+        Commands::Install {
+            resource_policy: Some(ResourcePolicyArg::PackageOnly),
+            ..
+        }
+    ));
+    let update = Cli::try_parse_from([
         "griffr",
         "update",
         "--path",
-        r"C:\Games\Endfield",
-        "--resource-policy",
-        "auto",
-        "--skip-vfs",
-    ]) else {
-        panic!("expected argument conflict error");
-    };
+        "install",
+        "--resources",
+        "package-only",
+    ])
+    .unwrap();
+    assert!(matches!(
+        *update.command,
+        Commands::Update {
+            resource_policy: Some(ResourcePolicyArg::PackageOnly),
+            ..
+        }
+    ));
+    let verify =
+        Cli::try_parse_from(["griffr", "verify", "--path", "install", "--scope", "core"]).unwrap();
+    assert!(matches!(
+        *verify.command,
+        Commands::Verify {
+            scope: Some(VerifyScopeArg::Core),
+            ..
+        }
+    ));
+}
 
-    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+#[test]
+fn removed_command_aliases_are_rejected() {
+    for args in [
+        vec!["griffr", "update", "--path", "install", "--skip-vfs"],
+        vec!["griffr", "verify", "--path", "install", "--skip-vfs"],
+        vec!["griffr", "update", "--path", "install", "--use-predownload"],
+        vec!["griffr", "update", "--path", "install", "--skip-verify"],
+        vec!["griffr", "stage", "apply", "--help"],
+        vec!["griffr", "stage", "resume", "--help"],
+        vec!["griffr", "setup-persistent-resources", "--help"],
+        vec![
+            "griffr",
+            "stage",
+            "fetch",
+            "--path",
+            "install",
+            "--output-dir",
+            "stage",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(args.clone()).is_err(), "{args:?}");
+    }
 }
 
 #[test]
@@ -485,6 +494,11 @@ fn batch_targets_keep_full_disjoint_volume_policy() {
     let batch = options.task_pool_config_for_batch(options.batch_parallelism_limit());
 
     assert_eq!(batch.default_volume_policy, base.default_volume_policy);
+    assert_eq!(batch.network_slots, base.network_slots);
+    assert_eq!(batch.cpu_slots, base.cpu_slots);
+    assert_eq!(batch.blocking_slots, base.blocking_slots);
+    assert_eq!(batch.extract_slots, base.extract_slots);
+    assert_eq!(batch.reuse_queue_limit, base.reuse_queue_limit);
     assert!(options.batch_parallelism_limit() <= base.cpu_slots);
     assert!(options.batch_parallelism_limit() <= base.blocking_slots);
     assert!(options.batch_parallelism_limit() <= base.network_slots);
@@ -493,10 +507,16 @@ fn batch_targets_keep_full_disjoint_volume_policy() {
 #[test]
 fn batch_task_pool_configs_keep_required_blocking_headroom() {
     let options = GlobalOptions::from_environment(false, false, OutputFormat::Text);
+    let base = options.task_pool_config();
     for jobs in [1, 2, 3, 8, 16] {
         let (group, config) = options
             .task_pool_batch(jobs)
             .unwrap_or_else(|error| panic!("invalid shared task pool for {jobs} jobs: {error}"));
+        assert_eq!(config.network_slots, base.network_slots);
+        assert_eq!(config.cpu_slots, base.cpu_slots);
+        assert_eq!(config.blocking_slots, base.blocking_slots);
+        assert_eq!(config.extract_slots, base.extract_slots);
+        assert_eq!(config.reuse_queue_limit, base.reuse_queue_limit);
         group
             .runner(config)
             .unwrap_or_else(|error| panic!("invalid task-pool config for {jobs} jobs: {error}"));
@@ -520,4 +540,41 @@ fn quiet_is_global_and_conflicts_with_verbose() {
         panic!("expected quiet and verbose to conflict");
     };
     assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
+fn scheduler_trace_out_parses_as_global_capture_flag() {
+    let cli = Cli::try_parse_from([
+        "griffr",
+        "--scheduler-trace-out",
+        "capture.ndjson",
+        "verify",
+        "--path",
+        r"C:\Games\Endfield",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.scheduler_trace_out.as_deref(),
+        Some(std::path::Path::new("capture.ndjson"))
+    );
+    validate_workload_capture_cli(&cli).unwrap();
+}
+
+#[test]
+fn scheduler_trace_out_rejects_parallel_multi_target_capture() {
+    let cli = Cli::try_parse_from([
+        "griffr",
+        "verify",
+        "--scheduler-trace-out",
+        "capture.ndjson",
+        "--jobs",
+        "2",
+        "--path",
+        r"C:\Games\A",
+        "--path",
+        r"D:\Games\B",
+    ])
+    .unwrap();
+    let error = validate_workload_capture_cli(&cli).unwrap_err().to_string();
+    assert!(error.contains("exactly one --path"));
 }

@@ -108,7 +108,8 @@ struct ResourceRequest {
     extract: bool,
     mutation_paths: Vec<PathId>,
     storage_reservations: Vec<(VolumeId, Path, Bytes)>,
-    estimated_bytes: u64,
+    service_estimate: ServiceEstimate,
+    priority_cost: u64,
     reuse_probe: bool,
     reuse_commit: bool,
 }
@@ -126,7 +127,9 @@ HTTP transfers use a bounded receive/write pipeline. Small body chunks are coale
 
 Root nodes enter a bounded ready frontier before the admission queue. The frontier scales with command capacity and remains between 256 and 1,024 routed nodes, so a large manifest starts workers without first resolving every path. Unrouted nodes retain graph-ready state in a lightweight backlog. The backlog samples async I/O, CPU, and blocking classes round-robin, preventing one large root class from hiding otherwise usable capacity.
 
-Requeued nodes and nodes created by dynamic expansion enter the continuation side of the backlog. Continuations route before bulk roots; once routed, the scheduler admits up to three continuations before forcing a bulk admission when bulk work is runnable. This keeps retries and dependency-unblocking work near the critical path without starving a large first scan.
+Requeued nodes and nodes created by dynamic expansion enter the continuation side of the backlog. Continuations route before bulk roots; once routed, the scheduler admits up to four continuations before forcing a bulk admission when bulk work is runnable. This keeps retries and dependency-unblocking work near the critical path without starving a large first scan.
+
+`DagHint` distinguishes root, static dependency, dynamic expansion, and continuation origins. Depth and local rank are descriptive graph facts; they do not override feasibility or the existing queue ordering. Dynamic expansions and continuations use the continuation lane, while roots and static dependencies use the bulk lane.
 
 Within one priority class, selection considers:
 
@@ -134,10 +137,14 @@ Within one priority class, selection considers:
 2. physical-volume backlog;
 3. waiting-writer reservation;
 4. metadata rank;
-5. estimated byte cost;
+5. the priority cost scalar used by the scheduler;
 6. original queue order.
 
-General, archive, and VFS network tasks receive weighted opportunities in a `4:2:1` cycle, while unused capacity remains borrowable.
+`ServiceEstimate` is measurement data, not a scheduling key in M1. Its CPU field is an abstract relative cost; network/read/write fields are physical bytes; metadata is a coarse operation count. The separate `priority_cost` preserves current ordering semantics without pretending the scalar is always a byte quantity.
+
+General, archive, VFS, and archive-background network tasks receive weighted opportunities in a `4:2:1:1` cycle, while unused capacity remains borrowable.
+
+A new HDiff decoder requires a retained decoder slot in the same global admission transaction as its execution resources. A continuation that already owns a slot requests only its execution resources. The global authority registers a denied bundle for wakeup and counts it for FIFO fairness only while the whole bundle fits. Both traced and untraced probes use this decision, and releasing the final retention owner advances the global wakeup generation.
 
 ---
 
@@ -156,6 +163,15 @@ Known-size writers also declare their peak additional allocation per physical vo
 Reservations cover download remainders, range-cache files, reuse copies, extraction outputs, retained archive parts, patch preparation relocation, cross-volume commits, and local/HDiff patch outputs. Composite tasks declare the total output that can coexist during that task. Reservations are released when the task finishes; persistent output usage is observed through the next live free-space query. The queue takes one free-space snapshot per relevant volume for each scheduling pass, rather than querying once per candidate task.
 
 The graph does not encode these capacity constraints as edges. Doing so would make the graph machine-specific and would serialize work unnecessarily. The graph expresses correctness ordering; admission expresses current hardware capacity.
+
+The native HDiff path claims the full output at its first decode admission and
+asks the filesystem to allocate it before writing. Windows keeps that
+allocation with a separate unregistered handle while slices reopen their
+compio handles. The runner-local snapshot still governs scheduling pressure,
+and independent runner groups see the allocation through the filesystem.
+When a coordinator abandons a batch, it clears its waiter claims. Workers
+still own their execution leases until they finish or are dropped, and late
+worker events remain isolated to the departed batch.
 
 ---
 
@@ -218,8 +234,8 @@ Archive repair is deliberately simple in this phase: it uses the archive only wh
 ### Batch Execution and Peer Reuse
 
 - **Batch Execution**: `update` and `verify` build a dependency graph over target and reuse-source physical volumes. Targets that share any volume retain input-order serialization; unrelated targets start as soon as their own predecessors finish instead of waiting for a wave-wide barrier.
-- **Shared Runtime**: Concurrent targets use independent schedulers and event channels over one command-scoped compio `Dispatcher` and one correctly sized blocking pool. This prevents `--jobs` from multiplying runtime threads and validates every runner against the real shared capacity.
-- **Resource Partitioning**: Network, CPU, blocking, extraction, and reuse lanes are divided by the graph's achievable target parallelism, not the requested `--jobs` value. Per-volume limits remain intact because the outer graph already prevents conflicting targets from running together.
+- **Shared Runtime**: Concurrent targets use independent schedulers and event channels over one command-scoped compio `Dispatcher` and one correctly sized blocking pool. This prevents `--jobs` from multiplying runtime threads.
+- **Shared Scalar Capacity**: `TaskPoolRunnerGroup` owns one command-wide global capacity authority for CPU, blocking, network, extraction, and reuse-probe admission. Runner-local scalar limits are not statically divided by target count: an idle runner strands no scalar capacity, while aggregate admission can never exceed the command-wide hard limit. Per-volume limits remain runner-local because the outer volume-dependency graph serializes targets that name the same physical volume. Global waiter ordering only protects an older overlapping request once its complete scalar demand is feasible; it does not reserve partial resources for a multi-resource request.
 - **Reuse Provenance**: Selected same-game targets act as automatic peer sources for later batch targets. Explicit `--reuse-from` enables manifest-driven updates without archive extraction. Automatic peers bypass archives only when target-version matched; otherwise, they serve as VFS/repair sources.
 - **Candidate Validation**: Reused files are verified against the target manifest's size and MD5 before commit. Cross-game reuse is rejected.
 - **Hardlink Safety**: Hardlink reuse uses atomic replacement to maintain copy-on-write isolation for Griffr mutations. `--force-copy` forces copy fallback.
@@ -397,7 +413,9 @@ Terminal facts are defined only in `TaskOutcome`; they are not mirrored as separ
 - task-duration p50 and p95;
 - initial graph activation, initial routing, and first-task-start latency;
 - ready-frontier limit, peak unrouted backlog, and volume-key cache hit/miss counts;
-- per-volume read/write/metadata counts, estimated bytes, and service time.
+- per-volume read/write/metadata counts, typed estimated read/write service bytes, and service time.
+
+When `TaskPoolConfig::scheduler_trace` is enabled, the same run also returns a versioned `SchedulerTrace`. The default remains disabled. Trace events cover node creation/readiness/routing/admission/start/finish, every observed candidate probe and blocker set, selected candidate index/lookahead state, and snapshots of the existing `ResourceState` after acquire/release. Routed events serialize the resource vector materialized at the bounded ready frontier; no trace-heavy state is stored permanently in DAG nodes. The trace can be serialized as versioned JSON, parsed with schema validation, re-aggregated into scheduler metrics, and paired into per-attempt service-estimate/runtime samples.
 
 `run_tasks*` remains a convenience wrapper that turns a vector into independent root nodes. Callers that need explicit ordering use `TaskGraphBuilder` and `run_task_graph*` or `TaskPoolRunner::run_graph`.
 
@@ -415,3 +433,13 @@ DAG nodes represent meaningful restartable work:
 Network chunks, read buffers, and individual hashing blocks are intentionally not nodes. Fine-grained byte processing stays inside one runner to avoid millions of scheduler entries.
 
 Patch apply ordering and recovery are documented in [`DESIGN_patch_steps.md`](DESIGN_patch_steps.md). File allocation and Windows storage strategy are documented in [`DESIGN_optimizations.md`](DESIGN_optimizations.md).
+
+## Durable workload capture and replay
+
+The optional scheduler trace output records schema-versioned NDJSON with run and node identities, explicit dependency edges, WorkUnit phases and continuation generations, resource demand, admission and completion events, and service quantities with observed, estimated, or unknown provenance. Scalar and batched verification record actual storage bytes read. Path and volume identities are interned into opaque identifiers before records reach the bounded writer queue; payload bytes and original path components are not included.
+
+Strict capture waits for space in the bounded queue; loss-aware capture records dropped events and cannot provide replay authority if records were lost. Incomplete captures, invalid dependency or lifecycle references, and dangling decoder retention are rejected for replay. A rejected dispatch is not a started attempt: admission and decoder retention are restored before retry. Compact schema 5 retains the validated workload semantics, including decoder slot acquisition and release and observed batch service evidence.
+
+Replay advances virtual time through readiness, current-policy selection, complete feasibility, atomic admission and observed service durations. Batch selection reserves resource demand as each member is selected. Replay summaries are deterministic for the same compact input and configuration. Replay is structural evidence, not a calibrated prediction of throughput under different capacity, devices, caching, or concurrent runners. It does not implement adaptive capacity or change the production ordering policy.
+
+Use `--scheduler-trace-out <trace.ndjson>` on a normal install, update, or verify command to request strict capture. Update and verify capture are restricted to one target and one job. Capture records the resolved Git source tree; subsequent scheduler runs use separate sibling trace files.

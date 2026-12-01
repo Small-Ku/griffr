@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::super::super::types::Task;
 use super::super::builder::{
-    NodeId, NodeState, TaskDependencyToken, TaskGraphBuilder, TaskGraphSummary,
+    DagHint, NodeId, NodeState, TaskDependencyToken, TaskGraphBuilder, TaskGraphSummary, TaskOrigin,
 };
 use super::expansion::{GraphExpansion, TaskRun};
 use crate::error::{Error, Result};
@@ -15,7 +15,7 @@ pub(crate) struct TaskNode {
     pub(crate) dependents: Vec<NodeId>,
     pub(crate) waiters: Vec<NodeId>,
     pub(crate) waiting_remaining: usize,
-    pub(crate) continuation: bool,
+    pub(crate) dag_hint: DagHint,
 }
 
 /// A command-scoped, append-only task DAG.
@@ -60,6 +60,34 @@ impl TaskGraph {
 
     pub fn node_state(&self, id: NodeId) -> Option<NodeState> {
         self.nodes.get(id.index()).map(|node| node.state)
+    }
+
+    pub(crate) fn trace_task(&self, id: NodeId) -> Option<&Task> {
+        self.nodes
+            .get(id.index())
+            .and_then(|node| node.task.as_ref())
+    }
+
+    pub(crate) fn trace_dag_hint(&self, id: NodeId) -> Option<DagHint> {
+        self.nodes.get(id.index()).map(|node| node.dag_hint)
+    }
+
+    pub(crate) fn trace_edges_touching_range(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Vec<(NodeId, NodeId)> {
+        let mut edges = Vec::new();
+        for (from_index, node) in self.nodes.iter().enumerate() {
+            for &to in &node.dependents {
+                if (start..end).contains(&from_index) || (start..end).contains(&to.index()) {
+                    let from =
+                        NodeId::new(from_index).expect("existing graph node id must fit u32");
+                    edges.push((from, to));
+                }
+            }
+        }
+        edges
     }
 
     pub fn summary(&self) -> TaskGraphSummary {
@@ -276,6 +304,8 @@ impl TaskGraph {
             resolved_dependencies.push(dependencies);
         }
 
+        let expansion_root_depth = self.nodes[parent.index()].dag_hint.depth.saturating_add(1);
+        let mut expansion_depths = Vec::with_capacity(nodes.len());
         for (local_index, node) in nodes.iter().enumerate() {
             let unresolved_dependencies = resolved_dependencies[local_index]
                 .iter()
@@ -284,6 +314,18 @@ impl TaskGraph {
                         || self.nodes[dependency.index()].state != NodeState::Succeeded
                 })
                 .count();
+            let depth = resolved_dependencies[local_index]
+                .iter()
+                .map(|dependency| {
+                    if dependency.index() >= base {
+                        expansion_depths[dependency.index() - base]
+                    } else {
+                        self.nodes[dependency.index()].dag_hint.depth
+                    }
+                    .saturating_add(1)
+                })
+                .fold(expansion_root_depth, u32::max);
+            expansion_depths.push(depth);
             self.nodes.push(TaskNode {
                 task: None,
                 state: NodeState::Pending,
@@ -291,7 +333,7 @@ impl TaskGraph {
                 dependents: Vec::new(),
                 waiters: Vec::new(),
                 waiting_remaining: 0,
-                continuation: true,
+                dag_hint: DagHint::new(TaskOrigin::DynamicExpansion, depth),
             });
             if let Some(binding) = node.binding {
                 self.bindings.insert(binding, global_ids[local_index]);
@@ -358,7 +400,7 @@ impl TaskGraph {
         ready.push(ReadyTask {
             id,
             task,
-            continuation: node.continuation,
+            dag_hint: node.dag_hint,
         });
     }
 
@@ -367,11 +409,12 @@ impl TaskGraph {
         node.state = NodeState::Ready;
         node.waiting_remaining = 0;
         node.task = None;
-        node.continuation = true;
+        node.dag_hint.origin = TaskOrigin::Continuation;
+        node.dag_hint.local_rank = None;
         ready.push(ReadyTask {
             id,
             task,
-            continuation: true,
+            dag_hint: node.dag_hint,
         });
     }
 
@@ -473,5 +516,5 @@ impl TaskGraph {
 pub(crate) struct ReadyTask {
     pub(crate) id: NodeId,
     pub(crate) task: Task,
-    pub(crate) continuation: bool,
+    pub(crate) dag_hint: DagHint,
 }

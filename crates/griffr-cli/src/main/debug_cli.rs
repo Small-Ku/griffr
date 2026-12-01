@@ -328,62 +328,8 @@ pub(crate) enum StageCommands {
         overrides: InstallTargetOverrideArgs,
 
         /// Directory for downloaded staged archives
-        #[arg(long = "stage-dir", alias = "output-dir")]
+        #[arg(long = "stage-dir")]
         stage_dir: Option<std::path::PathBuf>,
-    },
-    /// Legacy alias for `update --stage-dir ... --require-staged`
-    #[command(hide = true)]
-    Apply {
-        #[command(flatten)]
-        mutation: MutationArgs,
-
-        #[command(flatten)]
-        path: PathArg,
-
-        #[command(flatten)]
-        overrides: InstallTargetOverrideArgs,
-
-        /// Directory containing staged archives
-        #[arg(long = "stage-dir", alias = "output-dir")]
-        stage_dir: Option<std::path::PathBuf>,
-
-        /// Commit content but defer final verification
-        #[arg(long = "defer-verification", alias = "skip-verify")]
-        defer_verification: bool,
-
-        /// Choose how launcher resource-index files are sourced
-        #[arg(
-            long = "resources",
-            alias = "resource-policy",
-            value_enum,
-            conflicts_with = "skip_vfs"
-        )]
-        resource_policy: Option<crate::ResourcePolicyArg>,
-
-        /// Skip launcher resource-index sync. Package and game_files resource entries are still installed and verified.
-        #[arg(long, conflicts_with = "resource_policy")]
-        skip_vfs: bool,
-
-        /// Keep archive files after successful extraction
-        #[arg(long)]
-        keep_pack_archives: bool,
-
-        /// Put extraction staging and patch temporary files under this directory
-        #[arg(long)]
-        work_dir: Option<std::path::PathBuf>,
-
-        /// Persist the patch-managed asset tree under this directory and link it into the install root
-        #[arg(long)]
-        external_asset_root: Option<std::path::PathBuf>,
-    },
-    /// Legacy alias for the top-level recover command
-    #[command(hide = true)]
-    Resume {
-        #[command(flatten)]
-        mutation: MutationArgs,
-
-        #[command(flatten)]
-        path: PathArg,
     },
 }
 
@@ -459,7 +405,7 @@ pub(crate) enum AccountCommands {
 /// Runtime options shared across command implementations. User-facing I/O
 /// tuning is configured through `GRIFFR_*` environment variables so normal
 /// command help stays focused on operation semantics.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GlobalOptions {
     pub dry_run: bool,
     pub verbose: bool,
@@ -476,6 +422,7 @@ pub struct GlobalOptions {
     pub volume_streaming_mode: griffr_runtime::task_pool::VolumeStreamingMode,
     pub reuse_queue_limit: usize,
     pub output: OutputFormat,
+    pub workload_capture: Option<griffr_runtime::task_pool::WorkloadCaptureConfig>,
 }
 
 impl GlobalOptions {
@@ -536,11 +483,26 @@ impl GlobalOptions {
                 DEFAULT_REUSE_QUEUE_LIMIT,
             ),
             output,
+            workload_capture: None,
         }
     }
 
     pub fn with_output(self, output: OutputFormat) -> Self {
         Self { output, ..self }
+    }
+
+    pub fn with_workload_capture(mut self, path: std::path::PathBuf, source_tree: String) -> Self {
+        self.workload_capture = Some(
+            griffr_runtime::task_pool::WorkloadCaptureConfig::streaming_strict(path, source_tree),
+        );
+        self
+    }
+
+    pub fn with_workload_kind(mut self, kind: &'static str) -> Self {
+        if let Some(capture) = self.workload_capture.as_mut() {
+            capture.workload_kind = Some(kind.to_owned());
+        }
+        self
     }
 
     pub fn with_dry_run(self, dry_run: bool) -> Self {
@@ -553,26 +515,18 @@ impl GlobalOptions {
 
     pub fn task_pool_config_for_batch(
         &self,
-        target_jobs: usize,
+        _target_jobs: usize,
     ) -> griffr_runtime::task_pool::TaskPoolConfig {
         use griffr_runtime::task_pool::{TaskPoolConfig, VolumeIoPolicy};
 
-        let target_jobs = target_jobs.max(1);
-        let share = |value: usize| value.div_ceil(target_jobs).max(1);
         let mut config = TaskPoolConfig::with_progress_buffers(
             self.extraction_progress_buffer_bytes,
             self.download_progress_buffer_bytes,
         );
-        config.dispatcher_threads = share(config.dispatcher_threads);
-        config.network_slots = share(config.network_slots);
-        config.cpu_slots = share(config.cpu_slots);
-        config.blocking_slots = share(config.blocking_slots);
-        config.fit_blocking_pool();
-        config.extract_slots = share(config.extract_slots);
-        config.extract_shards = share(config.extract_shards);
-        // Batch targets that share a physical volume are serialized by the
-        // outer dependency scheduler. Keep the full per-volume policy so a
-        // target on an independent volume is not throttled by unrelated jobs.
+        // Scalar resource limits remain command-wide hard capacities. The
+        // TaskPoolRunnerGroup owns their shared accounting, so per-runner
+        // div_ceil partitions would both waste idle capacity and create odd-
+        // capacity over-admission when summed across runners.
         config.default_volume_policy = VolumeIoPolicy::new(
             self.volume_read_limit,
             self.volume_write_limit,
@@ -580,7 +534,8 @@ impl GlobalOptions {
             self.volume_streaming_pressure_limit,
             self.volume_streaming_mode,
         );
-        config.reuse_queue_limit = share(self.reuse_queue_limit);
+        config.reuse_queue_limit = self.reuse_queue_limit;
+        config.workload_capture = self.workload_capture.clone();
         config
     }
 
@@ -597,20 +552,15 @@ impl GlobalOptions {
 
     pub fn task_pool_batch(
         &self,
-        target_jobs: usize,
+        _target_jobs: usize,
     ) -> griffr_runtime::error::Result<(
         griffr_runtime::task_pool::TaskPoolRunnerGroup,
         griffr_runtime::task_pool::TaskPoolConfig,
     )> {
         use griffr_runtime::task_pool::TaskPoolRunnerGroup;
 
-        let target_jobs = target_jobs.max(1);
-        let runner_config = self.task_pool_config_for_batch(target_jobs);
-        let mut dispatcher_config = self.task_pool_config();
-        dispatcher_config.cpu_slots = runner_config.cpu_slots;
-        dispatcher_config.blocking_slots = runner_config.blocking_slots;
-        dispatcher_config.fit_blocking_pool_for_runners(target_jobs);
-        let group = TaskPoolRunnerGroup::new(dispatcher_config)?;
+        let runner_config = self.task_pool_config();
+        let group = TaskPoolRunnerGroup::new(runner_config.clone())?;
         Ok((group, runner_config))
     }
 

@@ -33,8 +33,7 @@ pub use install::install;
 pub use launch::launch;
 pub use news::show as news_show;
 pub use predownload::{
-    apply as predownload_apply, check as predownload_check, fetch as predownload_fetch,
-    resume as predownload_resume,
+    check as predownload_check, fetch as predownload_fetch, resume as predownload_resume,
 };
 pub use setup_persistent_resources::setup_persistent_resources;
 pub use uninstall::uninstall;

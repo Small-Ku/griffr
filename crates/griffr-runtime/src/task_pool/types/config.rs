@@ -95,7 +95,7 @@ pub struct TaskPoolConfig {
     pub dispatcher_threads: usize,
     /// Shared network capacity across general, archive, and VFS transfers.
     pub network_slots: usize,
-    /// Maximum CPU-heavy tasks admitted to Dispatcher::dispatch_blocking().
+    /// Maximum CPU-heavy WorkUnits admitted across both dispatcher lanes.
     pub cpu_slots: usize,
     /// Maximum non-CPU blocking tasks admitted to Dispatcher::dispatch_blocking().
     pub blocking_slots: usize,
@@ -121,6 +121,12 @@ pub struct TaskPoolConfig {
     pub user_agent: String,
     pub extraction_progress_buffer_bytes: usize,
     pub download_progress_buffer_bytes: usize,
+    /// Capture the detailed scheduler measurement trace in `TaskPoolResult`.
+    /// Disabled by default so the production hot path does not allocate trace events.
+    pub scheduler_trace: bool,
+    /// Optional M5 content-free workload capture. This is separate from the
+    /// in-memory M1 trace so long-running capture does not retain every event.
+    pub workload_capture: Option<super::super::workload::WorkloadCaptureConfig>,
 }
 
 impl TaskPoolConfig {
@@ -140,6 +146,11 @@ impl TaskPoolConfig {
             download_progress_buffer_bytes,
             ..Self::default()
         }
+    }
+
+    pub fn with_scheduler_trace(mut self, enabled: bool) -> Self {
+        self.scheduler_trace = enabled;
+        self
     }
 
     pub fn with_extract_slots(extract_slots: usize) -> Self {
@@ -240,6 +251,8 @@ impl Default for TaskPoolConfig {
             user_agent: MIN_USER_AGENT.to_owned(),
             extraction_progress_buffer_bytes: DEFAULT_PROGRESS_BUFFER_BYTES,
             download_progress_buffer_bytes: DEFAULT_PROGRESS_BUFFER_BYTES,
+            scheduler_trace: false,
+            workload_capture: None,
         }
     }
 }

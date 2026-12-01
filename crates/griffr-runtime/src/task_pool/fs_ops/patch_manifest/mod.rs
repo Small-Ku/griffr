@@ -1,117 +1,165 @@
-use std::path::{Path, PathBuf};
-
-use crate::error::{Error, Result};
-use crate::{ArtifactProof, PATCH_MANIFEST_NAME, PATCH_STAGE_DIR};
-
-use griffr_hypergryph_api::ResourcePatch;
-
-use super::path_safety::parse_safe_relative_path;
-
 mod apply;
 mod apply_steps;
 
+#[cfg(feature = "hdiff-patch")]
+pub(crate) use apply::reclaim_hdiff_outputs;
+
 pub(crate) use apply_steps::{
-    apply_patch_deletes, apply_patch_entry, clean_patch_apply, commit_deferred_patch_files,
-    prepare_patch_apply, release_patch_base, resume_patch_apply,
+    apply_patch_deletes, clean_patch_apply, commit_deferred_patch_files, commit_hdiff_patch_entry,
+    prepare_patch_apply, prepare_patch_entry, release_patch_base, PatchEntryPreparation,
 };
-
-fn resolve_patch_stage_path(
-    install_root: &Path,
-    stage_root: &Path,
-    stage_subdir: &str,
-    label: &str,
-    raw: &str,
-) -> Result<PathBuf> {
-    let relative = parse_safe_relative_path(label, raw)?;
-    let subdir_path = Path::new(stage_subdir);
-    if relative.starts_with(PATCH_STAGE_DIR) {
-        return Ok(install_root.join(relative));
-    }
-    if relative.starts_with(subdir_path) {
-        return Ok(stage_root.join(relative));
-    }
-    Ok(stage_root.join(stage_subdir).join(relative))
-}
-
-pub(crate) fn apply_extracted_vfs_patch_manifest(
-    install_root: &Path,
-    mut progress_callback: Option<&mut dyn FnMut(&str, usize, usize)>,
-) -> Result<Vec<ArtifactProof>> {
-    let manifest_path = install_root.join(PATCH_MANIFEST_NAME);
-    let stage_root = install_root.join(PATCH_STAGE_DIR);
-    if !manifest_path.exists() && !stage_root.exists() {
-        return Ok(Vec::new());
-    }
-    if !manifest_path.is_file() {
-        return Err(Error::Message {
-            context: "VFS error: ",
-            detail: format!(
-                "Extracted VFS patch manifest is missing required data: missing {}",
-                manifest_path.display()
-            ),
-        });
-    }
-
-    let manifest: ResourcePatch =
-        serde_json::from_slice(&std::fs::read(&manifest_path).map_err(|e| Error::IoAt {
-            action: "open file",
-            path: manifest_path.clone(),
-            source: e,
-        })?)?;
-
-    let vfs_base_path =
-        parse_safe_relative_path("patch.json vfs_base_path", manifest.vfs_base_path.trim())?;
-    let dest_root = install_root.join(&vfs_base_path);
-
-    let total_entries = manifest.files.len();
-    if total_entries > 0 {
-        if let Some(cb) = progress_callback.as_deref_mut() {
-            cb("", 0, total_entries);
-        }
-    }
-    let mut proofs = Vec::with_capacity(total_entries);
-    for (index, entry) in manifest.files.iter().enumerate() {
-        let proof = apply::apply_vfs_patch_entry(
-            install_root,
-            &stage_root,
-            &dest_root,
-            &vfs_base_path,
-            entry,
-        )
-        .map_err(|e| Error::Message {
-            context: "",
-            detail: format!("Failed to apply patch entry {}: {e}", entry.name),
-        })?;
-        proofs.push(proof);
-        if let Some(cb) = progress_callback.as_deref_mut() {
-            let logical_path = vfs_base_path.join(&entry.name);
-            cb(
-                &logical_path.to_string_lossy().replace('\\', "/"),
-                index + 1,
-                total_entries,
-            );
-        }
-    }
-
-    std::fs::remove_file(&manifest_path).map_err(|e| Error::IoAt {
-        action: "remove file or directory",
-        path: manifest_path.clone(),
-        source: e,
-    })?;
-    if stage_root.exists() {
-        std::fs::remove_dir_all(&stage_root).map_err(|e| Error::IoAt {
-            action: "remove file or directory",
-            path: stage_root.clone(),
-            source: e,
-        })?;
-    }
-    Ok(proofs)
-}
 
 #[cfg(test)]
 mod tests {
-    use super::apply_extracted_vfs_patch_manifest;
+    use crate::task_pool::{run_tasks, Task, TaskPoolConfig, TaskPoolResult};
+    use std::path::Path;
+
+    fn apply(install_root: &Path) -> TaskPoolResult {
+        run_tasks(
+            vec![Task::ApplyExtractedVfsPatchManifest {
+                install_root: install_root.to_path_buf(),
+            }],
+            TaskPoolConfig::default(),
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "hdiff-patch")]
+    use crate::PATCH_DIFF_STAGE_DIR;
     use crate::{PATCH_MANIFEST_NAME, PATCH_STAGE_DIR};
+
+    #[cfg(feature = "hdiff-patch")]
+    #[test]
+    fn extracted_patch_manifest_decodes_hdiff_with_compio() {
+        extracted_hdiff_contract_case(false);
+    }
+
+    #[cfg(feature = "hdiff-patch")]
+    #[test]
+    fn unsupported_hdiff_extracted_manifest_preserves_pending_outputs() {
+        extracted_hdiff_contract_case(true);
+    }
+
+    #[cfg(feature = "hdiff-patch")]
+    fn extracted_hdiff_contract_case(unsupported: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let install_root = temp.path().join("install");
+        let vfs_root = install_root.join("VFS");
+        let base = vfs_root.join("base.bin");
+        let stage_patch = install_root
+            .join(PATCH_STAGE_DIR)
+            .join(PATCH_DIFF_STAGE_DIR)
+            .join("output.hdiff");
+        std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(stage_patch.parent().unwrap()).unwrap();
+        let old = (0..8192)
+            .map(|i| ((i * 47 + 13) % 256) as u8)
+            .collect::<Vec<_>>();
+        let mut expected = old.clone();
+        expected.extend((0..901).map(|i| ((i * 13 + 3) % 256) as u8));
+        use md5::Digest;
+        let md5_hex = |bytes: &[u8]| {
+            md5::Md5::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let old_md5 = md5_hex(&old);
+        let expected_md5 = md5_hex(&expected);
+        std::fs::write(&base, &old).unwrap();
+        std::fs::write(
+            &stage_patch,
+            if unsupported {
+                &b"HDIFFW26&\0"[..]
+            } else {
+                &include_bytes!("../../../patch_apply/hdiff_sf20_reference_tail.patch")[..]
+            },
+        )
+        .unwrap();
+        let mut manifest = griffr_hypergryph_api::ResourcePatch {
+            version: "test".to_string(),
+            vfs_base_path: "VFS".to_string(),
+            files: vec![griffr_hypergryph_api::ResourcePatchEntry {
+                name: "output.bin".to_string(),
+                md5: expected_md5,
+                size: expected.len() as u64,
+                local_path: None,
+                diff_type: 1,
+                patch: vec![griffr_hypergryph_api::ResourcePatchDiff {
+                    base_file: "base.bin".to_string(),
+                    base_file_path: None,
+                    base_md5: old_md5,
+                    base_size: old.len() as u64,
+                    patch: format!("{PATCH_DIFF_STAGE_DIR}/output.hdiff"),
+                    patch_path: None,
+                    patch_size: std::fs::metadata(&stage_patch).unwrap().len(),
+                }],
+            }],
+        };
+        let mut second = manifest.files[0].clone();
+        second.name = "second.bin".to_string();
+        manifest.files.push(second);
+        let local_payload = install_root
+            .join(PATCH_STAGE_DIR)
+            .join("files/replacement.bin");
+        std::fs::create_dir_all(local_payload.parent().unwrap()).unwrap();
+        std::fs::write(&local_payload, b"replacement base").unwrap();
+        for name in ["base.bin", "local-copy.bin"] {
+            manifest.files.insert(
+                0,
+                griffr_hypergryph_api::ResourcePatchEntry {
+                    name: name.to_string(),
+                    md5: md5_hex(b"replacement base"),
+                    size: 16,
+                    local_path: Some("files/replacement.bin".to_string()),
+                    diff_type: 0,
+                    patch: Vec::new(),
+                },
+            );
+        }
+        std::fs::write(
+            install_root.join(PATCH_MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let result = apply(&install_root);
+        if unsupported {
+            assert!(result.metrics.graph.failed_nodes > 0, "{result:?}");
+            assert!(format!("{:?}", result.outcomes).contains("unsupported HDiff format"));
+            assert_eq!(std::fs::read(&base).unwrap(), old);
+            assert!(!vfs_root.join("output.bin").exists());
+            assert!(!vfs_root.join("local-copy.bin").exists());
+            assert!(stage_patch.exists());
+            assert!(install_root.join(PATCH_MANIFEST_NAME).exists());
+            return;
+        }
+        assert_eq!(result.metrics.graph.failed_nodes, 0, "{result:?}");
+        let proofs = result
+            .outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                crate::task_pool::TaskOutcome::Committed { proof } => Some(proof),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(proofs.len(), 4);
+        assert_eq!(
+            std::fs::read(vfs_root.join("output.bin")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            std::fs::read(vfs_root.join("second.bin")).unwrap(),
+            expected
+        );
+        assert_eq!(std::fs::read(base).unwrap(), b"replacement base");
+        assert_eq!(
+            std::fs::read(vfs_root.join("local-copy.bin")).unwrap(),
+            b"replacement base"
+        );
+        assert!(!install_root.join(PATCH_MANIFEST_NAME).exists());
+        assert!(!install_root.join(PATCH_STAGE_DIR).exists());
+    }
 
     #[test]
     fn corrupt_local_payload_does_not_replace_existing_vfs_file() {
@@ -147,7 +195,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(apply_extracted_vfs_patch_manifest(&install_root, None).is_err());
+        let result = apply(&install_root);
+        assert!(result.outcomes.iter().any(|outcome| matches!(
+            outcome, crate::task_pool::TaskOutcome::Failed { reason, .. }
+                if reason.contains("failed verification")
+        )));
         assert_eq!(std::fs::read(destination).unwrap(), b"old usable bytes");
         assert!(staged_file.exists());
     }
@@ -182,12 +234,16 @@ mod tests {
         )
         .unwrap();
 
-        let mut progress = Vec::new();
-        let mut on_progress = |path: &str, finished: usize, total: usize| {
-            progress.push((path.to_string(), finished, total));
-        };
-        let proofs =
-            apply_extracted_vfs_patch_manifest(&install_root, Some(&mut on_progress)).unwrap();
+        let result = apply(&install_root);
+        assert_eq!(result.metrics.graph.failed_nodes, 0, "{result:?}");
+        let proofs = result
+            .outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                crate::task_pool::TaskOutcome::Committed { proof } => Some(proof),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
 
         assert_eq!(proofs.len(), 1);
         assert_eq!(
@@ -195,17 +251,6 @@ mod tests {
             "Arknights_Data/StreamingAssets/AB/Windows/ui/direct.ab"
         );
         assert_eq!(proofs[0].source(), crate::ArtifactSource::LocalPatch);
-        assert_eq!(
-            progress,
-            vec![
-                ("".to_string(), 0, 1),
-                (
-                    "Arknights_Data/StreamingAssets/AB/Windows/ui/direct.ab".to_string(),
-                    1,
-                    1,
-                ),
-            ]
-        );
         assert_eq!(
             std::fs::read(
                 install_root.join("Arknights_Data/StreamingAssets/AB/Windows/ui/direct.ab")

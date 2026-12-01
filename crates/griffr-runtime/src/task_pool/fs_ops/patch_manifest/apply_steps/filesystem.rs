@@ -216,6 +216,15 @@ pub(super) fn commit_top_level_files(
     plan: &PatchPlan,
     callback: Option<&mut dyn FnMut(&Path, usize, usize)>,
 ) -> Result<()> {
+    if plan.is_extracted_manifest()
+        || !plan.stage_root.try_exists().map_err(|source| Error::IoAt {
+            action: "query file metadata/stat for",
+            path: plan.stage_root.clone(),
+            source,
+        })?
+    {
+        return Ok(());
+    }
     let files = collect_staged_files(&plan.stage_root)?;
     let deferred = plan.deferred_paths.iter().cloned().collect::<BTreeSet<_>>();
     let commit_files = files

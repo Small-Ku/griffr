@@ -145,11 +145,29 @@ pub struct PatchPlan {
     pub deferred_paths: Vec<PathBuf>,
 }
 
+fn validate_plan_relative(label: &str, path: &Path) -> Result<()> {
+    let parsed = parse_safe_relative_path(label, &path.to_string_lossy())?;
+    if parsed != path {
+        return Err(Error::Message {
+            context: "Configuration error: ",
+            detail: format!(
+                "{label} must be a normalized relative path: {}",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl PatchPlan {
     pub const SCHEMA_VERSION: u32 = 2;
 
     pub fn plan_path(&self) -> PathBuf {
         griffr_patch_path(&self.install_root).join(PATCH_PLAN_NAME)
+    }
+
+    pub(crate) fn is_extracted_manifest(&self) -> bool {
+        self.stage_root == self.install_root.join(crate::PATCH_STAGE_DIR)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -184,15 +202,29 @@ impl PatchPlan {
                 ),
             });
         }
-        let vfs_base_path = parse_safe_relative_path(
-            "patch plan vfs_base_path",
-            &self.vfs_base_path.to_string_lossy(),
-        )?;
+        validate_plan_relative("patch plan vfs_base_path", &self.vfs_base_path)?;
+        if is_griffr_private_path(&self.vfs_base_path) {
+            return Err(Error::Message {
+                context: "Configuration error: ",
+                detail: "Patch VFS destination overlaps the private Griffr namespace".to_string(),
+            });
+        }
+        let logical_vfs_root = self.install_root.join(&self.vfs_base_path);
+        if [logical_vfs_root.as_path(), self.vfs_destination.as_path()]
+            .iter()
+            .any(|path| path.starts_with(&self.stage_root) || self.stage_root.starts_with(path))
+        {
+            return Err(Error::Message {
+                context: "Configuration error: ",
+                detail: "Patch staging and VFS destination overlap".to_string(),
+            });
+        }
         let mut names = BTreeSet::new();
         let mut destinations = BTreeSet::new();
         for entry in &self.entries {
-            let relative = parse_safe_relative_path("patch plan entry name", &entry.name)?;
-            if entry.expected_md5.trim().is_empty() || entry.expected_size == 0 {
+            let relative = Path::new(&entry.name);
+            validate_plan_relative("patch plan entry name", relative)?;
+            if entry.expected_md5.trim().is_empty() {
                 return Err(Error::Message {
                     context: "Configuration error: ",
                     detail: format!(
@@ -208,7 +240,7 @@ impl PatchPlan {
                     detail: format!("Patch plan contains a duplicate writer for {}", entry.name),
                 });
             }
-            let expected_destination = self.vfs_destination.join(&relative);
+            let expected_destination = self.vfs_destination.join(relative);
             if entry.destination != expected_destination {
                 return Err(Error::Message {
                     context: "Configuration error: ",
@@ -222,18 +254,26 @@ impl PatchPlan {
             match &entry.source {
                 PlannedPatchSource::AlreadyPresent => {}
                 PlannedPatchSource::Local { payload } => {
-                    parse_safe_relative_path(
-                        "patch plan local payload",
-                        &payload.to_string_lossy(),
-                    )?;
+                    validate_plan_relative("patch plan local payload", payload)?;
                 }
                 PlannedPatchSource::Hdiff {
                     base,
                     payload,
                     base_md5,
-                    base_size,
+                    ..
                 } => {
-                    if !base.starts_with(&self.vfs_destination) {
+                    let valid_base =
+                        base.strip_prefix(&self.vfs_destination)
+                            .ok()
+                            .and_then(|suffix| {
+                                parse_safe_relative_path(
+                                    "patch plan base",
+                                    &suffix.to_string_lossy(),
+                                )
+                                .ok()
+                                .filter(|relative| relative == suffix)
+                            });
+                    if valid_base.is_none() {
                         return Err(Error::Message {
                             context: "Configuration error: ",
                             detail: format!(
@@ -243,11 +283,8 @@ impl PatchPlan {
                             ),
                         });
                     }
-                    parse_safe_relative_path(
-                        "patch plan HDiff payload",
-                        &payload.to_string_lossy(),
-                    )?;
-                    if base_md5.trim().is_empty() || *base_size == 0 {
+                    validate_plan_relative("patch plan HDiff payload", payload)?;
+                    if base_md5.trim().is_empty() {
                         return Err(Error::Message {
                             context: "Configuration error: ",
                             detail: format!(
@@ -260,50 +297,58 @@ impl PatchPlan {
             }
         }
 
-        let logical_vfs_root = self.install_root.join(vfs_base_path);
         let logical_outputs = self
             .entries
             .iter()
-            .map(|entry| logical_vfs_root.join(&entry.name))
+            .filter(|_| !self.delete_paths.is_empty())
+            .map(|entry| {
+                PathBuf::from(crate::artifact::physical_path_key(
+                    &logical_vfs_root.join(&entry.name),
+                ))
+            })
             .collect::<BTreeSet<_>>();
         let mut delete_paths = BTreeSet::new();
         for relative in &self.delete_paths {
-            let parsed =
-                parse_safe_relative_path("patch plan delete path", &relative.to_string_lossy())?;
-            if is_griffr_private_path(&parsed) {
+            validate_plan_relative("patch plan delete path", relative)?;
+            if is_griffr_private_path(relative) {
                 return Err(Error::Message {
                     context: "Configuration error: ",
                     detail: format!(
                         "Patch plan cannot delete private Griffr namespace {}",
-                        parsed.display()
+                        relative.display()
                     ),
                 });
             }
-            if !delete_paths.insert(parsed.clone()) {
+            if !delete_paths.insert(relative) {
                 return Err(Error::Message {
                     context: "Configuration error: ",
                     detail: format!(
                         "Patch plan contains duplicate delete path {}",
-                        parsed.display()
+                        relative.display()
                     ),
                 });
             }
-            if logical_outputs.contains(&self.install_root.join(&parsed)) {
+            let target = self.install_root.join(relative);
+            let key = PathBuf::from(crate::artifact::physical_path_key(&target));
+            let contains_output = logical_outputs
+                .range(key.clone()..)
+                .next()
+                .is_some_and(|output| output.starts_with(&key));
+            if contains_output || self.stage_root.starts_with(&target) {
                 return Err(Error::Message {
                     context: "Configuration error: ",
-                    detail: format!("Patch plan deletes planned output {}", parsed.display()),
+                    detail: format!("Patch plan deletes planned output {}", relative.display()),
                 });
             }
         }
         for relative in &self.deferred_paths {
-            let parsed =
-                parse_safe_relative_path("patch plan deferred path", &relative.to_string_lossy())?;
-            if is_griffr_private_path(&parsed) {
+            validate_plan_relative("patch plan deferred path", relative)?;
+            if is_griffr_private_path(relative) {
                 return Err(Error::Message {
                     context: "Configuration error: ",
                     detail: format!(
                         "Patch plan cannot replace private Griffr namespace {}",
-                        parsed.display()
+                        relative.display()
                     ),
                 });
             }
@@ -330,6 +375,38 @@ pub struct PatchCheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_paths_reject_rooted_payloads_and_controls() {
+        let root = tempfile::tempdir().unwrap();
+        let install_root = root.path().join("install");
+        let mut plan = PatchPlan {
+            schema_version: PatchPlan::SCHEMA_VERSION,
+            install_root: install_root.clone(),
+            stage_root: root.path().join("stage"),
+            vfs_base_path: PathBuf::from("VFS"),
+            vfs_destination: install_root.join("VFS"),
+            work_dir: None,
+            entries: Vec::new(),
+            delete_paths: vec![PathBuf::from("/outside")],
+            deferred_paths: Vec::new(),
+        };
+        assert!(plan.validate().is_err());
+        plan.delete_paths.clear();
+        plan.deferred_paths.push(PathBuf::from("/outside"));
+        assert!(plan.validate().is_err());
+        plan.deferred_paths.clear();
+        plan.entries.push(PlannedPatchEntry {
+            name: "entry.bin".into(),
+            destination: plan.vfs_destination.join("entry.bin"),
+            expected_md5: "0".repeat(32),
+            expected_size: 1,
+            source: PlannedPatchSource::Local {
+                payload: PathBuf::from("/outside"),
+            },
+        });
+        assert!(plan.validate().is_err());
+    }
 
     #[test]
     fn plan_rejects_delete_of_griffr_state() {
@@ -368,12 +445,29 @@ mod tests {
             work_dir: None,
             entries: Vec::new(),
             delete_paths: Vec::new(),
-            deferred_paths: vec![PathBuf::from(".GRIFFR\\PATCH\\PLAN.JSON")],
+            deferred_paths: vec![PathBuf::from(".GRIFFR").join("PATCH").join("PLAN.JSON")],
         };
 
         let error = plan.validate().unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("replace private Griffr namespace"));
+        assert!(
+            error
+                .to_string()
+                .contains("replace private Griffr namespace"),
+            "{error}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn persisted_plan_rejects_non_native_separators() {
+        let error = validate_plan_relative(
+            "patch plan deferred path",
+            Path::new(".GRIFFR\\PATCH\\PLAN.JSON"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("normalized relative path"),
+            "{error}"
+        );
     }
 }

@@ -1,6 +1,7 @@
 mod archive;
 mod config;
 mod events;
+mod measurement;
 mod progress;
 mod tasks;
 
@@ -14,8 +15,16 @@ pub use config::{
 };
 pub(crate) use events::WorkerEvent;
 pub use events::{
-    TaskOutcome, TaskPoolMetrics, TaskPoolResult, TaskPoolRunner, TaskPoolRunnerGroup,
-    VolumeTaskMetrics,
+    GlobalCapacityMetrics, TaskOutcome, TaskPoolMetrics, TaskPoolResult, TaskPoolRunner,
+    TaskPoolRunnerGroup, VolumeTaskMetrics,
+};
+pub use measurement::{
+    AdmissionBlockReason, ResourceOccupancy, ResourceOccupancyAction, ResourceOccupancyPeaks,
+    SchedulerCompletion, SchedulerDecision, SchedulerNetworkClass, SchedulerResourceDemand,
+    SchedulerRunClass, SchedulerServiceSample, SchedulerTaskPriority, SchedulerTrace,
+    SchedulerTraceAggregate, SchedulerTraceEvent, SchedulerTraceEventKind, ServiceEstimate,
+    StorageReservationDemand, VolumeResourceOccupancy, VolumeResourceOccupancyPeak,
+    SCHEDULER_TRACE_SCHEMA_VERSION,
 };
 pub use progress::TaskProgress;
 pub use tasks::*;
