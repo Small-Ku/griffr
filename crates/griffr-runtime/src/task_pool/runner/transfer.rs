@@ -13,6 +13,7 @@ pub(super) fn run_prepare_download(
     task: Task,
     max_retries: u32,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     let Task::Download {
         url,
@@ -34,6 +35,7 @@ pub(super) fn run_prepare_download(
         &logical_path,
         &expected_hash,
         expected_size,
+        direct_write_root,
     ) {
         Ok(super::super::download::DownloadPreparation::Done(proof)) => {
             let _ = event_tx.send(WorkerEvent::downloaded(logical_path, proof.observed_size()));
@@ -85,6 +87,7 @@ pub(super) async fn run_transfer_download(
     download_progress_buffer_bytes: usize,
     user_agent: &str,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     let Task::Download {
         url,
@@ -126,9 +129,22 @@ pub(super) async fn run_transfer_download(
         expected_size.unwrap_or(0),
         false,
     ));
-    let write_path = match super::super::fs_ops::make_partial_download_path(&dest) {
-        Ok(path) => path,
-        Err(error) => return TaskRun::failed(error.to_string()),
+    let write_path = if let Some(root) = direct_write_root {
+        let root = root.to_path_buf();
+        let path = dest.clone();
+        if let Err(error) = crate::compat_fs::run_blocking("validate direct path", move || {
+            super::super::download::check_direct_path(&root, &path)
+        })
+        .await
+        {
+            return TaskRun::failed(error.to_string());
+        }
+        dest.clone()
+    } else {
+        match super::super::fs_ops::make_partial_download_path(&dest) {
+            Ok(path) => path,
+            Err(error) => return TaskRun::failed(error.to_string()),
+        }
     };
     let result = super::super::download::do_prepared_download(
         user_agent,

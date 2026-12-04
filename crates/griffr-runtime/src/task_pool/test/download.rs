@@ -145,7 +145,7 @@ fn do_download(
     use crate::task_pool::download::{do_prepared_download, prepare_download, DownloadPreparation};
 
     let expected_hash = crate::ContentHash::from(expected_md5);
-    match prepare_download(dest, "test.bin", &expected_hash, expected_size)? {
+    match prepare_download(dest, "test.bin", &expected_hash, expected_size, None)? {
         DownloadPreparation::Done(proof) => Ok(proof.observed_size()),
         DownloadPreparation::Resume(resume) => {
             let runtime =

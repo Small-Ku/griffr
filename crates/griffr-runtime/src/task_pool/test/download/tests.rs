@@ -580,3 +580,162 @@ Connection: close
     assert_eq!(std::fs::read(&source).unwrap(), b"old");
     assert!(!make_partial_download_path(&dest).unwrap().exists());
 }
+
+fn direct_download_task(dest: &std::path::Path, url: String, payload: &[u8]) -> Task {
+    Task::Download {
+        url,
+        dest: dest.to_path_buf(),
+        logical_path: "payload.bin".into(),
+        expected_hash: crate::ContentHash::from(griffr_core::to_hex(&Md5::digest(payload))),
+        expected_size: Some(payload.len() as u64),
+        retry_count: 0,
+        transfer_class: TransferClass::General,
+        archive_repair: None,
+        resume: None,
+    }
+}
+
+fn direct_install_marker(root: &std::path::Path) {
+    let state = crate::InstallChangeState::new(
+        crate::InstallChangeKind::Update,
+        crate::InstallChangeSource::Manifest,
+        griffr_core::GameTarget::hypergryph(
+            griffr_core::GameId::ENDFIELD,
+            griffr_core::RegionId::Cn,
+            griffr_core::ChannelPair::parse(griffr_core::RegionId::Cn, None, None).unwrap(),
+        )
+        .unwrap(),
+        Some("1.0".into()),
+        "1.1",
+        None,
+        Vec::new(),
+        false,
+    );
+    crate::start_install_change(root, &state).unwrap();
+}
+
+#[test]
+fn transaction_download_resumes_at_destination_and_leaves_no_part() {
+    let temp = tempdir().unwrap();
+    direct_install_marker(temp.path());
+    let dest = temp.path().join("payload.bin");
+    let payload = b"hello world";
+    std::fs::write(&dest, &payload[..5]).unwrap();
+    let (url, server) = download_test_server(vec![(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 5-10/11\r\nConnection: close\r\n\r\n".to_string(),
+        payload[5..].to_vec(),
+    )]);
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    let result = runner
+        .run_install_files(
+            vec![direct_download_task(&dest, url, payload)],
+            TaskProgress::disabled(),
+            temp.path(),
+        )
+        .unwrap();
+    assert_eq!(
+        result.metrics.graph.failed_nodes, 0,
+        "{:?}",
+        result.outcomes
+    );
+    assert!(server.join().unwrap()[0].contains("range: bytes=5-"));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!make_partial_download_path(&dest).unwrap().exists());
+    assert!(crate::read_install_change(temp.path()).unwrap().is_some());
+}
+
+#[test]
+fn transaction_download_restarts_wrong_prefix_or_ignored_range() {
+    for ignore_range in [false, true] {
+        let temp = tempdir().unwrap();
+        direct_install_marker(temp.path());
+        let dest = temp.path().join("payload.bin");
+        let payload = b"hello world";
+        std::fs::write(&dest, b"wrong").unwrap();
+        let full_header =
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string();
+        let partial_header = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 5-10/11\r\nConnection: close\r\n\r\n".to_string();
+        let (url, server) = download_test_server(vec![
+            if ignore_range {
+                (full_header.clone(), payload.to_vec())
+            } else {
+                (partial_header, payload[5..].to_vec())
+            },
+            (full_header, payload.to_vec()),
+        ]);
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig {
+            max_retries: 1,
+            ..TaskPoolConfig::default()
+        })
+        .unwrap();
+        let result = runner
+            .run_install_files(
+                vec![direct_download_task(&dest, url, payload)],
+                TaskProgress::disabled(),
+                temp.path(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.metrics.graph.failed_nodes, 0,
+            "{:?}",
+            result.outcomes
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("range: bytes=5-"));
+        assert!(!requests[1].contains("range: bytes="));
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!make_partial_download_path(&dest).unwrap().exists());
+    }
+}
+
+#[test]
+fn transaction_download_detaches_shared_short_destination() {
+    let temp = tempdir().unwrap();
+    direct_install_marker(temp.path());
+    let dest = temp.path().join("payload.bin");
+    let peer = temp.path().join("peer.bin");
+    std::fs::write(&peer, b"old").unwrap();
+    std::fs::hard_link(&peer, &dest).unwrap();
+    let payload = b"hello world";
+    let (url, server) = download_test_server(vec![(
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string(),
+        payload.to_vec(),
+    )]);
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    let result = runner
+        .run_install_files(
+            vec![direct_download_task(&dest, url, payload)],
+            TaskProgress::disabled(),
+            temp.path(),
+        )
+        .unwrap();
+    assert_eq!(
+        result.metrics.graph.failed_nodes, 0,
+        "{:?}",
+        result.outcomes
+    );
+    assert!(!server.join().unwrap()[0].contains("range: bytes="));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(std::fs::read(&peer).unwrap(), b"old");
+    assert!(!make_partial_download_path(&dest).unwrap().exists());
+}
+
+#[test]
+fn direct_download_batch_requires_install_marker() {
+    let temp = tempdir().unwrap();
+    let dest = temp.path().join("payload.bin");
+    std::fs::write(&dest, b"old").unwrap();
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    assert!(runner
+        .run_install_files(
+            vec![direct_download_task(
+                &dest,
+                "http://127.0.0.1:1/unused".into(),
+                b"new-data"
+            )],
+            TaskProgress::disabled(),
+            temp.path()
+        )
+        .is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+}

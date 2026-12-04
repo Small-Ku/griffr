@@ -33,6 +33,7 @@ pub enum ArchiveRangePriority {
 #[derive(Clone)]
 pub struct DownloadResumeState {
     pub(crate) offset: u64,
+    pub(crate) prefix: Option<super::super::download::PrefixStamp>,
     hasher: Arc<Mutex<Option<ContentHasher>>>,
 }
 
@@ -40,6 +41,18 @@ impl DownloadResumeState {
     pub(crate) fn new(offset: u64, hasher: ContentHasher) -> Self {
         Self {
             offset,
+            prefix: None,
+            hasher: Arc::new(Mutex::new(Some(hasher))),
+        }
+    }
+
+    pub(crate) fn with_prefix(
+        prefix: super::super::download::PrefixStamp,
+        hasher: ContentHasher,
+    ) -> Self {
+        Self {
+            offset: prefix.len,
+            prefix: Some(prefix),
             hasher: Arc::new(Mutex::new(Some(hasher))),
         }
     }

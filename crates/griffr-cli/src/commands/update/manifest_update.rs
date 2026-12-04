@@ -62,6 +62,7 @@ pub(super) async fn update_via_manifest(
             source_roots: source_roots.to_vec(),
             archive_packs: pkg.packs.clone(),
             skip_destination_check: false,
+            direct_writes: true,
         },
         Some(task_pool_runner),
         ensure_session.sender(),

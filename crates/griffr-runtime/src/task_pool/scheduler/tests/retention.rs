@@ -572,7 +572,7 @@ fn actual_blocking_dispatch_rejection_preserves_commit_candidate() {
     assert_eq!(scheduled.resources.run, RunClass::Cpu);
     assert_eq!(runner.global_capacity.metrics().global_cpu_peak, 1);
     let attempt = runner
-        .dispatch_scheduled(scheduled, finish_tx.clone(), &event_tx)
+        .dispatch_scheduled(scheduled, finish_tx.clone(), &event_tx, None)
         .unwrap();
     let DispatchAttempt::BlockingPoolBusy(mut returned) = attempt else {
         panic!("saturated compio pool did not reject commit submission");
@@ -597,7 +597,7 @@ fn actual_blocking_dispatch_rejection_preserves_commit_candidate() {
             .pop_next_observed_global(&config, true, &runner.global_capacity, &mut trace, 0)
             .unwrap();
         match runner
-            .dispatch_scheduled(scheduled, finish_tx.clone(), &event_tx)
+            .dispatch_scheduled(scheduled, finish_tx.clone(), &event_tx, None)
             .unwrap()
         {
             DispatchAttempt::Submitted => break,

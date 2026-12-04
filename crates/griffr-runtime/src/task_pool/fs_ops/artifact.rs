@@ -128,7 +128,7 @@ pub(crate) fn commit_observed_artifact(
     if !expectation.accepts_digest(digest) {
         return Err(digest_error(expectation, digest, "Integrity error: "));
     }
-    // Directly materialized payloads already occupy their final path.
+    // Direct writes already occupy their final path.
     // The observed digest and resulting proof are identical to staged writes.
     if source_path == destination {
         return proof_from_digest(destination, expectation, source, digest);

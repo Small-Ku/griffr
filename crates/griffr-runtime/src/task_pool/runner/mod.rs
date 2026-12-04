@@ -12,6 +12,7 @@ pub(crate) fn run_blocking_task(
     extract_shards: usize,
     event_tx: &flume::Sender<WorkerEvent>,
     observed_storage_read_bytes: &mut Option<u64>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     match task {
         Task::OpenArchive {
@@ -68,7 +69,7 @@ pub(crate) fn run_blocking_task(
             event_tx,
         ),
         task @ Task::Download { resume: None, .. } => {
-            transfer::run_prepare_download(task, max_retries, event_tx)
+            transfer::run_prepare_download(task, max_retries, event_tx, direct_write_root)
         }
         task @ Task::RepairFile { .. } => transfer::run_repair_file(task),
         Task::ExtractArchiveRepairFile { repair } => archive::run_extract_archive_repair_file(
@@ -167,6 +168,7 @@ pub(crate) async fn run_async_task(
     download_progress_buffer_bytes: usize,
     user_agent: &str,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     match task {
         Task::FetchArchiveRepairFile { repair } => {
@@ -206,6 +208,7 @@ pub(crate) async fn run_async_task(
                 download_progress_buffer_bytes,
                 user_agent,
                 event_tx,
+                direct_write_root,
             )
             .await
         }

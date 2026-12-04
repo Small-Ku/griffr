@@ -406,6 +406,7 @@ pub(super) async fn install_hypergryph(
                 source_roots,
                 archive_packs: content_plan.snapshot().package.packs.clone(),
                 skip_destination_check: !install_path_had_entries,
+                direct_writes: true,
             },
             Some(&mut task_pool),
             ensure_session.sender(),

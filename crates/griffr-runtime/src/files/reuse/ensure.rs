@@ -271,11 +271,20 @@ async fn ensure_game_files_impl(
     let task_progress = crate::task_pool::TaskProgress::new(progress)
         .with_verify(ProgressLane::FILE_ENSURE_VERIFY, total)
         .with_download(ProgressLane::FILE_ENSURE_DOWNLOAD);
-    let run_result = if let Some(runner) = task_pool_runner {
-        runner.run_batch(tasks, task_progress)
+    let mut local_runner;
+    let runner = match task_pool_runner {
+        Some(runner) => runner,
+        None => {
+            local_runner = crate::task_pool::TaskPoolRunner::new(
+                crate::task_pool::TaskPoolConfig::for_file_ensure(),
+            )?;
+            &mut local_runner
+        }
+    };
+    let run_result = if config.direct_writes {
+        runner.run_install_files(tasks, task_progress, install_path)
     } else {
-        let pool_cfg = crate::task_pool::TaskPoolConfig::for_file_ensure();
-        crate::task_pool::run_tasks_with_progress(tasks, pool_cfg, task_progress)
+        runner.run_batch(tasks, task_progress)
     };
     if let Some(session) = archive_session.as_ref() {
         session.cleanup();
@@ -401,6 +410,7 @@ mod tests {
             source_roots: vec![reuse],
             archive_packs: Vec::new(),
             skip_destination_check: false,
+            direct_writes: false,
         };
         let normal = ensure_manifest_delta_with_pool(
             &install,

@@ -17,6 +17,8 @@ pub struct FileMaterializationConfig {
     pub archive_packs: Vec<PackFile>,
     /// Materialize immediately instead of verifying a destination known to be empty.
     pub skip_destination_check: bool,
+    /// Permit partial output at the final path during an active install change.
+    pub direct_writes: bool,
 }
 
 #[derive(Debug, Clone, Default)]

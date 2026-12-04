@@ -316,10 +316,38 @@ impl TaskPoolRunner {
         self.run_graph(TaskGraph::from_tasks(root_tasks), progress)
     }
 
+    pub(crate) fn run_install_files(
+        &mut self,
+        root_tasks: Vec<Task>,
+        progress: TaskProgress,
+        install_root: &std::path::Path,
+    ) -> Result<TaskPoolResult> {
+        if crate::read_install_change(install_root)?.is_none() {
+            return Err(Error::Message {
+                context: "Install change error: ",
+                detail: "Direct writes require an active install change".into(),
+            });
+        }
+        self.run_graph_with_direct_writes(
+            TaskGraph::from_tasks(root_tasks),
+            progress,
+            Some(install_root),
+        )
+    }
+
     pub fn run_graph(
+        &mut self,
+        graph: TaskGraph,
+        progress: TaskProgress,
+    ) -> Result<TaskPoolResult> {
+        self.run_graph_with_direct_writes(graph, progress, None)
+    }
+
+    fn run_graph_with_direct_writes(
         &mut self,
         mut graph: TaskGraph,
         progress: TaskProgress,
+        direct_write_root: Option<&std::path::Path>,
     ) -> Result<TaskPoolResult> {
         let _waiters = self.global_capacity.clear_waiters_on_run_exit();
         // Keep late events from a failed coordinator isolated to its batch.
@@ -453,6 +481,7 @@ impl TaskPoolRunner {
                         scheduled.pop().expect("single scheduled task missing"),
                         finish_tx.clone(),
                         &event_tx,
+                        direct_write_root,
                     )?
                 };
                 match attempt {
@@ -713,7 +742,23 @@ impl TaskPoolRunner {
         scheduled: ScheduledTask,
         finish_tx: flume::Sender<TaskFinish>,
         event_tx: &flume::Sender<WorkerEvent>,
+        direct_write_root: Option<&std::path::Path>,
     ) -> Result<DispatchAttempt> {
+        // The batch contains only manifest-owned game files. Archive range
+        // inputs and metadata retain their own write paths.
+        let direct_write = direct_write_root
+            .and_then(|root| {
+                scheduled.task.final_file().map(|file| {
+                    file.target().strip_prefix(root).is_ok_and(|relative| {
+                        !crate::is_griffr_private_path(relative)
+                            && !crate::is_launcher_metadata_path(&relative.to_string_lossy())
+                    })
+                })
+            })
+            .unwrap_or(false);
+        let direct_write_root = direct_write_root
+            .filter(|_| direct_write)
+            .map(std::path::Path::to_path_buf);
         match scheduled.resources.run {
             RunClass::AsyncIo => {
                 let rejected_path = task_path(&scheduled.task);
@@ -749,6 +794,7 @@ impl TaskPoolRunner {
                         config.download_progress_buffer_bytes,
                         &config.user_agent,
                         &event_tx,
+                        direct_write_root.as_deref(),
                     ))
                     .catch_unwind()
                     .await
@@ -814,6 +860,7 @@ impl TaskPoolRunner {
                             config.extract_shards,
                             &event_tx,
                             &mut observed_storage_read_bytes,
+                            direct_write_root.as_deref(),
                         )
                     })) {
                         Ok(run) => run,
