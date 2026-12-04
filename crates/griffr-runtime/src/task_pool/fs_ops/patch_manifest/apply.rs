@@ -157,6 +157,13 @@ pub(super) fn commit_hdiff_patch_output(
         })?;
     }
     let expectation = ArtifactExpectation::new(logical_path, expected_md5, Some(expected_size));
+    if temp_path == dest_path {
+        return super::super::artifact::verify_artifact(
+            dest_path,
+            &expectation,
+            ArtifactSource::HdiffPatch,
+        );
+    }
     if copy_to_destination_temp {
         let local_temp = stage_hdiff_output(install_root, dest_path, None)?;
         let digest =

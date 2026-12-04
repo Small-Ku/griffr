@@ -30,6 +30,9 @@ pub(super) fn prepare_planned_entry(
     plan: &PatchPlan,
     entry: &PlannedPatchEntry,
     verification_cache: &VerifiedArtifactCache,
+    #[cfg_attr(not(feature = "hdiff-patch"), allow(unused_variables))] direct_write_root: Option<
+        &Path,
+    >,
 ) -> Result<PatchEntryPreparation> {
     let logical_path = entry_logical_path(plan, entry);
     let expectation = ArtifactExpectation::new(
@@ -112,12 +115,43 @@ pub(super) fn prepare_planned_entry(
                 detail: "griffr-runtime was built without the hdiff-patch feature".to_string(),
             });
             #[cfg(feature = "hdiff-patch")]
-            stage_hdiff_output(
-                &plan.install_root,
-                &entry.destination,
-                plan.work_dir.as_deref(),
-            )
-            .map(PatchEntryPreparation::Hdiff)
+            {
+                // The DAG already orders all other consumers before a writer.
+                // Never destroy this entry's own base: it must survive a failed
+                // decode. An explicit external work directory also remains
+                // authoritative for the output allocation.
+                let direct = direct_write_root.filter(|root| {
+                    plan.work_dir.is_none()
+                        && entry.destination.starts_with(root)
+                        && crate::artifact::physical_path_key(base)
+                            != crate::artifact::physical_path_key(&entry.destination)
+                });
+                if let Some(root) = direct {
+                    crate::task_pool::fs_ops::path_safety::check_direct_path(
+                        root,
+                        &entry.destination,
+                    )?;
+                    if let Some(parent) = entry.destination.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    match std::fs::remove_file(&entry.destination) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    return Ok(PatchEntryPreparation::Hdiff(
+                        crate::task_pool::types::PreparedHdiffPatchOutput::direct(
+                            entry.destination.clone(),
+                        ),
+                    ));
+                }
+                stage_hdiff_output(
+                    &plan.install_root,
+                    &entry.destination,
+                    plan.work_dir.as_deref(),
+                )
+                .map(PatchEntryPreparation::Hdiff)
+            }
         }
     }
 }

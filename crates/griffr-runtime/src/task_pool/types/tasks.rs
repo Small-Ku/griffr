@@ -94,6 +94,7 @@ struct PreparedHdiffPatchOutputInner {
     directory: Option<PathBuf>,
     owner: Option<std::fs::File>,
     copy_to_destination_temp: bool,
+    direct: bool,
 }
 
 impl PreparedHdiffPatchOutputInner {
@@ -102,6 +103,11 @@ impl PreparedHdiffPatchOutputInner {
 
 impl Drop for PreparedHdiffPatchOutputInner {
     fn drop(&mut self) {
+        if self.direct {
+            // The transaction owns this final path. A failed or interrupted
+            // decode remains unverified and can be regenerated from its base.
+            return;
+        }
         if let Err(error) = std::fs::remove_file(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return; // Keep the recovery marker so a later run can reclaim the output.
@@ -150,6 +156,7 @@ impl PreparedHdiffPatchOutput {
             directory: Some(directory),
             owner: None,
             copy_to_destination_temp,
+            direct: false,
         };
         if let Some(scope) = scope {
             use std::io::Write;
@@ -250,6 +257,20 @@ impl PreparedHdiffPatchOutput {
                 directory: None,
                 owner: None,
                 copy_to_destination_temp,
+                direct: false,
+            }),
+        }
+    }
+
+    #[cfg(feature = "hdiff-patch")]
+    pub(crate) fn direct(path: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(PreparedHdiffPatchOutputInner {
+                path,
+                directory: None,
+                owner: None,
+                copy_to_destination_temp: false,
+                direct: true,
             }),
         }
     }

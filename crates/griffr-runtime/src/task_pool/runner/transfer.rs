@@ -133,7 +133,7 @@ pub(super) async fn run_transfer_download(
         let root = root.to_path_buf();
         let path = dest.clone();
         if let Err(error) = crate::compat_fs::run_blocking("validate direct path", move || {
-            super::super::download::check_direct_path(&root, &path)
+            super::super::fs_ops::path_safety::check_direct_path(&root, &path)
         })
         .await
         {
@@ -412,6 +412,7 @@ pub(super) fn run_hardlink_reuse_file(
 pub(super) async fn run_copy_reuse_file(
     task: Task,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     let Task::ReuseFile {
         source,
@@ -426,8 +427,15 @@ pub(super) async fn run_copy_reuse_file(
         unreachable!("copy reuse runner requires a reuse task");
     };
     assert!(*copy_only, "hardlink reuse routed to copy runner");
-    let result =
-        copy_verified_file_async(source, dest, logical_path, expected_hash, *expected_size).await;
+    let result = copy_verified_file_async(
+        source,
+        dest,
+        logical_path,
+        expected_hash,
+        *expected_size,
+        direct_write_root,
+    )
+    .await;
     finish_reuse_file(task, result, event_tx)
 }
 

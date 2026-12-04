@@ -61,6 +61,7 @@ pub(crate) fn prepare_patch_entry(
     plan: &PatchPlan,
     entry_index: usize,
     verification_cache: &VerifiedArtifactCache,
+    direct_write_root: Option<&Path>,
 ) -> Result<PatchEntryPreparation> {
     let entry = plan
         .entries
@@ -69,9 +70,11 @@ pub(crate) fn prepare_patch_entry(
             context: "Task pool error: ",
             detail: format!("patch entry index {entry_index} is out of range"),
         })?;
-    prepare_planned_entry(plan, entry, verification_cache).map_err(|error| Error::Message {
-        context: "",
-        detail: format!("Failed to apply patch entry {}: {}", entry.name, error),
+    prepare_planned_entry(plan, entry, verification_cache, direct_write_root).map_err(|error| {
+        Error::Message {
+            context: "",
+            detail: format!("Failed to apply patch entry {}: {}", entry.name, error),
+        }
     })
 }
 

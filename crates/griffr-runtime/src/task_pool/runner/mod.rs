@@ -76,6 +76,7 @@ pub(crate) fn run_blocking_task(
             repair,
             extraction_progress_buffer_bytes,
             event_tx,
+            direct_write_root,
         ),
         Task::VerifyReuseVolume {
             copy_only,
@@ -117,16 +118,19 @@ pub(crate) fn run_blocking_task(
         } => {
             archive::run_save_patch_plan(work, archive_index, patch_check, extract_shards, event_tx)
         }
-        Task::ExtractArchiveShard { shard } => {
-            archive::run_extract_archive_shard(shard, extraction_progress_buffer_bytes, event_tx)
-        }
+        Task::ExtractArchiveShard { shard } => archive::run_extract_archive_shard(
+            shard,
+            extraction_progress_buffer_bytes,
+            event_tx,
+            direct_write_root,
+        ),
         Task::RetainArchiveVolume { work, volume_index } => {
             archive::run_retain_archive_volume(work, volume_index, event_tx)
         }
         Task::FinishArchive { work } => archive::run_finish_archive(work),
         Task::PreparePatchApply { patch } => archive::run_prepare_patch_apply(patch, event_tx),
         Task::ApplyPatchEntry { patch, entry_index } => {
-            archive::run_apply_patch_entry(patch, entry_index, event_tx)
+            archive::run_apply_patch_entry(patch, entry_index, event_tx, direct_write_root)
         }
         Task::CommitHdiffPatchEntry {
             patch,
@@ -214,7 +218,7 @@ pub(crate) async fn run_async_task(
         }
         task @ Task::ReuseFile {
             copy_only: true, ..
-        } => transfer::run_copy_reuse_file(task, event_tx).await,
+        } => transfer::run_copy_reuse_file(task, event_tx, direct_write_root).await,
         Task::ReuseFile {
             copy_only: false, ..
         } => unreachable!("hardlink reuse routed to async I/O runner"),

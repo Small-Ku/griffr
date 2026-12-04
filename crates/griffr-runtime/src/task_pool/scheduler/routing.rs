@@ -110,7 +110,7 @@ impl Default for ResourceRequest {
 
 #[cfg(test)]
 pub(super) fn task_resources(task: &Task) -> ResourceRequest {
-    task_resources_cached(task, &mut VolumeKeyCache::default())
+    task_resources_cached(task, &mut VolumeKeyCache::default(), None)
 }
 
 impl ResourceRequest {
@@ -119,7 +119,11 @@ impl ResourceRequest {
     }
 }
 
-pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -> ResourceRequest {
+pub(super) fn task_resources_cached(
+    task: &Task,
+    volumes: &mut VolumeKeyCache,
+    direct_write_root: Option<&Path>,
+) -> ResourceRequest {
     let mut request = ResourceRequest {
         run: run_class(task),
         ..ResourceRequest::default()
@@ -157,18 +161,31 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
                     .iter()
                     .map(|path| volume_key(volumes, path)),
             );
-            let staging_volume = volume_key(volumes, &repair.staging_dir);
             let destination_volume = volume_key(volumes, &repair.dest);
-            request.write_volumes.push(staging_volume.clone());
             request.write_volumes.push(destination_volume.clone());
-            reserve_storage(
-                &mut request,
-                &repair.staging_dir,
-                repair.expected_size,
-                volumes,
-            );
-            if staging_volume != destination_volume {
+            let direct = crate::task_pool::fs_ops::path_safety::archive_direct_destination(
+                direct_write_root.filter(|root| repair.work.dest == *root),
+                &repair.logical_path,
+                repair
+                    .work
+                    .expected_files
+                    .get(&repair.logical_path.to_ascii_lowercase()),
+            )
+            .is_some_and(|path| path == repair.dest);
+            if direct {
                 reserve_storage(&mut request, &repair.dest, repair.expected_size, volumes);
+            } else {
+                let staging_volume = volume_key(volumes, &repair.staging_dir);
+                request.write_volumes.push(staging_volume.clone());
+                reserve_storage(
+                    &mut request,
+                    &repair.staging_dir,
+                    repair.expected_size,
+                    volumes,
+                );
+                if staging_volume != destination_volume {
+                    reserve_storage(&mut request, &repair.dest, repair.expected_size, volumes);
+                }
             }
             request.mutation_paths.push(path_key(&repair.dest));
             // A successful archive repair retires the direct-download partial.
@@ -358,14 +375,8 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
                     .map(|path| volume_key(volumes, path)),
             );
             let staging_volume = volume_key(volumes, &shard.staging_dir);
-            request.write_volumes.push(staging_volume.clone());
             if shard.direct_commit.is_some() {
-                let peak_staging_bytes = shard
-                    .entries
-                    .iter()
-                    .map(|index| shard.archive_index.entry_sizes[*index])
-                    .max()
-                    .unwrap_or(0);
+                let mut peak_cross_volume_staging_bytes = 0u64;
                 let mut destination_totals = BTreeMap::<String, (PathBuf, u64)>::new();
                 for entry_index in &shard.entries {
                     let name = shard
@@ -378,8 +389,23 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
                     }
                     let relative = safe_relative_archive_path(name)
                         .expect("validated archive index contains an unsafe entry path");
-                    let destination = shard.work.dest.join(relative);
+                    let normalized = crate::download::extractor::normalized_archive_name(name)
+                        .expect("validated archive index contains an unsafe entry name");
+                    let expected = shard
+                        .work
+                        .expected_files
+                        .get(&normalized.to_ascii_lowercase());
+                    let destination = expected.map_or_else(
+                        || shard.work.dest.join(relative),
+                        |entry| shard.work.dest.join(&entry.path),
+                    );
                     let destination_volume = volume_key(volumes, &destination);
+                    let direct = crate::task_pool::fs_ops::path_safety::archive_direct_destination(
+                        direct_write_root.filter(|root| shard.work.dest == *root),
+                        &normalized,
+                        expected,
+                    )
+                    .is_some();
                     let cross_volume = staging_volume != destination_volume;
                     accumulate_storage(
                         &mut destination_totals,
@@ -387,30 +413,36 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
                         shard.archive_index.entry_sizes[*entry_index],
                         volumes,
                     );
-                    if cross_volume {
-                        request.read_volumes.push(staging_volume.clone());
-                        request.read_volumes.push(destination_volume.clone());
-                        request.write_volumes.push(destination_volume.clone());
+                    if direct {
+                        request.write_volumes.push(destination_volume);
                     } else {
-                        request.metadata_volumes.push(destination_volume.clone());
+                        request.write_volumes.push(staging_volume.clone());
+                        if cross_volume {
+                            peak_cross_volume_staging_bytes = peak_cross_volume_staging_bytes
+                                .max(shard.archive_index.entry_sizes[*entry_index]);
+                            request.read_volumes.push(staging_volume.clone());
+                            request.read_volumes.push(destination_volume.clone());
+                            request.write_volumes.push(destination_volume.clone());
+                        } else {
+                            request.metadata_volumes.push(destination_volume.clone());
+                        }
+                        request
+                            .archive_commit_volumes
+                            .push((destination_volume, cross_volume));
                     }
-                    request
-                        .archive_commit_volumes
-                        .push((destination_volume, cross_volume));
                     request.mutation_paths.push(path_key(&destination));
                 }
-                if !destination_totals.contains_key(&staging_volume) {
-                    reserve_storage(
-                        &mut request,
-                        &shard.staging_dir,
-                        peak_staging_bytes,
-                        volumes,
-                    );
-                }
+                reserve_storage(
+                    &mut request,
+                    &shard.staging_dir,
+                    peak_cross_volume_staging_bytes,
+                    volumes,
+                );
                 for (_, (path, bytes)) in destination_totals {
                     reserve_storage(&mut request, &path, bytes, volumes);
                 }
             } else {
+                request.write_volumes.push(staging_volume);
                 let staged_bytes = shard.entries.iter().fold(0u64, |total, index| {
                     total.saturating_add(shard.archive_index.entry_sizes[*index])
                 });
@@ -1487,6 +1519,7 @@ mod tests {
                 prepared: PreparedHdiffPatchOutput::new(prepared_path, true),
             },
             &mut volumes,
+            None,
         );
 
         assert!(resources
@@ -1502,7 +1535,8 @@ mod tests {
             patch.plan().stage_root.clone(),
             "payload-volume".to_string(),
         );
-        let finish = task_resources_cached(&Task::CommitPatchDeferred { patch }, &mut volumes);
+        let finish =
+            task_resources_cached(&Task::CommitPatchDeferred { patch }, &mut volumes, None);
         assert!(finish
             .metadata_volumes
             .contains(&"payload-volume".to_string()));
@@ -1554,8 +1588,8 @@ mod tests {
             on_fail: None,
         };
 
-        let first_resources = task_resources_cached(&first, &mut cache);
-        let second_resources = task_resources_cached(&second, &mut cache);
+        let first_resources = task_resources_cached(&first, &mut cache, None);
+        let second_resources = task_resources_cached(&second, &mut cache, None);
 
         assert_eq!(first_resources.read_volumes, second_resources.read_volumes);
         assert_eq!(cache.stats(), (1, 1));
@@ -1567,9 +1601,9 @@ mod tests {
         let task = reuse_task(true);
         let mut cache = VolumeKeyCache::default();
 
-        let first = task_resources_cached(&task, &mut cache);
+        let first = task_resources_cached(&task, &mut cache, None);
         let cached_paths = cache.entries.len();
-        let second = task_resources_cached(&task, &mut cache);
+        let second = task_resources_cached(&task, &mut cache, None);
 
         assert!(cached_paths >= 2);
         assert_eq!(cache.entries.len(), cached_paths);

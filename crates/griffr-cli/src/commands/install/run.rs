@@ -339,7 +339,8 @@ pub(super) async fn install_hypergryph(
             .with_commit(commit_lane)
             .with_patch(patch_lane)
             .with_delete(delete_lane);
-        let result = task_pool.run_graph(graph.build_checked()?, task_progress)?;
+        let result =
+            task_pool.run_install_graph(graph.build_checked()?, task_progress, &install_path)?;
         progress_session.finish();
         progress.finish();
 

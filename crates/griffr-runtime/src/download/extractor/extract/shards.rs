@@ -226,6 +226,7 @@ impl MultiVolumeExtractor {
             expected_files,
             progress_buffer_bytes,
             progress_callback,
+            None,
             |_file_path, _normalized, _digest| Ok(()),
         )
     }
@@ -246,6 +247,7 @@ impl MultiVolumeExtractor {
         expected_files: &BTreeMap<String, GameFileEntry>,
         progress_buffer_bytes: usize,
         mut progress_callback: impl FnMut(u64),
+        direct_write_root: Option<&Path>,
         mut on_verified_file: impl FnMut(&Path, &str, Option<ArtifactDigest>) -> Result<()>,
     ) -> Result<()> {
         let mut archive = archive_index.archive.clone();
@@ -253,7 +255,22 @@ impl MultiVolumeExtractor {
         let mut pending_progress = 0u64;
         for index in entries {
             let mut file = open_archive_entry(&mut archive, *index, password)?;
-            let file_path = target_dir.join(safe_relative_archive_path(file.name())?);
+            let normalized = normalized_archive_name(file.name())?;
+            let expected = expected_files.get(&normalized.to_ascii_lowercase());
+            let direct_path = crate::task_pool::fs_ops::path_safety::archive_direct_destination(
+                direct_write_root,
+                &normalized,
+                expected,
+            );
+            let direct = direct_path.is_some();
+            let file_path =
+                direct_path.unwrap_or(target_dir.join(safe_relative_archive_path(file.name())?));
+            if direct {
+                crate::task_pool::fs_ops::path_safety::check_direct_path(
+                    direct_write_root.unwrap(),
+                    &file_path,
+                )?;
+            }
             if file.is_dir() {
                 std::fs::create_dir_all(&file_path).map_err(|source| Error::IoAt {
                     action: "create directory",
@@ -269,15 +286,33 @@ impl MultiVolumeExtractor {
                     source,
                 })?;
             }
-            let normalized = normalized_archive_name(file.name())?;
-            let expected = expected_files.get(&normalized.to_ascii_lowercase());
+            if direct {
+                match std::fs::remove_file(&file_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let mut created = false;
             let extraction_result = (|| -> Result<Option<ArtifactDigest>> {
-                let mut output =
-                    std::fs::File::create(&file_path).map_err(|source| Error::IoAt {
-                        action: "open file",
-                        path: file_path.clone(),
-                        source,
-                    })?;
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                if direct {
+                    options.create_new(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        options.share_mode(0);
+                    }
+                } else {
+                    options.create(true).truncate(true);
+                }
+                let mut output = options.open(&file_path).map_err(|source| Error::IoAt {
+                    action: "open file",
+                    path: file_path.clone(),
+                    source,
+                })?;
+                created = true;
                 preallocate_file(&output, &file_path, file.size())?;
                 let mut hasher = expected.map(|_| Md5::new());
                 let mut written = 0u64;
@@ -302,6 +337,9 @@ impl MultiVolumeExtractor {
                     path: file_path.clone(),
                     source,
                 })?;
+                if direct {
+                    output.sync_all()?;
+                }
                 drop(output);
 
                 if written != file.size() {
@@ -336,7 +374,9 @@ impl MultiVolumeExtractor {
             let digest = match extraction_result {
                 Ok(digest) => digest,
                 Err(error) => {
-                    let _ = std::fs::remove_file(&file_path);
+                    if created {
+                        let _ = std::fs::remove_file(&file_path);
+                    }
                     return Err(error);
                 }
             };

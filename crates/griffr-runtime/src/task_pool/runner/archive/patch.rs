@@ -142,8 +142,14 @@ pub(crate) fn run_apply_patch_entry(
     patch: Arc<PatchApplyWork>,
     entry_index: usize,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
-    match prepare_patch_entry(patch.plan(), entry_index, patch.verification_cache()) {
+    match prepare_patch_entry(
+        patch.plan(),
+        entry_index,
+        patch.verification_cache(),
+        direct_write_root,
+    ) {
         Ok(PatchEntryPreparation::Complete(proof)) => {
             finish_patch_entry(&patch, entry_index, proof, event_tx)
         }
@@ -366,7 +372,7 @@ mod tests {
         });
         let (tx, _rx) = flume::unbounded();
         let patch_for_graph = patch.clone();
-        let next = run_apply_patch_entry(patch.clone(), 0, &tx);
+        let next = run_apply_patch_entry(patch.clone(), 0, &tx, None);
         let TaskRun::Continue(crate::task_pool::types::Task::DecodeHdiffPatchEntry {
             patch,
             entry_index,
@@ -510,7 +516,7 @@ mod tests {
             prepared,
             checkpoint,
             ..
-        }) = super::run_apply_patch_entry(patch, 0, &tx)
+        }) = super::run_apply_patch_entry(patch, 0, &tx, None)
         else {
             panic!("expected preparation to yield to decode");
         };

@@ -8,6 +8,7 @@ use crate::{ArtifactDigest, ArtifactExpectation, ArtifactProof, ArtifactSource, 
 use griffr_hypergryph_api::protocol::{byte_range_from, RANGE_HEADER, USER_AGENT_HEADER};
 use tracing::debug;
 
+use super::fs_ops::path_safety::check_direct_path;
 use super::types::DownloadResumeState;
 
 const DEFAULT_DOWNLOAD_SEND_TIMEOUT_SECS: u64 = 60;
@@ -130,46 +131,6 @@ impl PrefixStamp {
             regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
         })
     }
-}
-
-fn reject_link(path: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    let linked = metadata.file_type().is_symlink();
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        linked || metadata.file_attributes() & 0x400 != 0
-    };
-    if linked {
-        return Err(Error::Message {
-            context: "Download error: ",
-            detail: format!("Refusing direct write through link {}", path.display()),
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn check_direct_path(root: &Path, dest: &Path) -> Result<()> {
-    let relative = dest.strip_prefix(root).map_err(|_| Error::Message {
-        context: "Download error: ",
-        detail: format!("Destination outside install root: {}", dest.display()),
-    })?;
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        if !matches!(component, std::path::Component::Normal(_)) {
-            return Err(Error::Message {
-                context: "Download error: ",
-                detail: format!("Invalid direct write path {}", dest.display()),
-            });
-        }
-        path.push(component);
-        reject_link(&path)?;
-    }
-    Ok(())
 }
 
 fn prepare_direct_download(
