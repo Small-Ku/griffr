@@ -158,6 +158,7 @@ fn do_download(
                     user_agent,
                     url,
                     dest,
+                    &make_partial_download_path(dest)?,
                     "test.bin",
                     &expected_hash,
                     expected_size,

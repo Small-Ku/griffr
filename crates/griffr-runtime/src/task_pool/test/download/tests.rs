@@ -536,3 +536,47 @@ fn repair_verification_retires_partial_but_read_only_verification_does_not() {
     );
     assert!(parts.iter().all(|part| !part.exists()));
 }
+
+#[test]
+fn direct_download_replaces_link_without_staging_or_mutating_source() {
+    use crate::task_pool::download::do_prepared_download;
+    use crate::task_pool::DownloadResumeState;
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("other-install.bin");
+    let dest = tmp.path().join("payload.bin");
+    std::fs::write(&source, b"old").unwrap();
+    std::fs::hard_link(&source, &dest).unwrap();
+    let payload = b"new-data";
+    let hash = crate::ContentHash::from(griffr_core::to_hex(&Md5::digest(payload)));
+    let (url, server) = download_test_server(vec![(
+        format!(
+            "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+",
+            payload.len()
+        ),
+        payload.to_vec(),
+    )]);
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let proof = runtime
+        .block_on(do_prepared_download(
+            "Griffr test",
+            &url,
+            &dest,
+            &dest,
+            "payload.bin",
+            &hash,
+            Some(payload.len() as u64),
+            DownloadResumeState::new(0, hash.hasher()),
+            DEFAULT_PROGRESS_BUFFER_BYTES,
+            None::<fn(crate::task_pool::download::DownloadProgress)>,
+        ))
+        .unwrap();
+    server.join().unwrap();
+    assert!(proof.is_current());
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(std::fs::read(&source).unwrap(), b"old");
+    assert!(!make_partial_download_path(&dest).unwrap().exists());
+}

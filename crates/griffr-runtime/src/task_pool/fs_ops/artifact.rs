@@ -128,6 +128,11 @@ pub(crate) fn commit_observed_artifact(
     if !expectation.accepts_digest(digest) {
         return Err(digest_error(expectation, digest, "Integrity error: "));
     }
+    // Directly materialized payloads already occupy their final path.
+    // The observed digest and resulting proof are identical to staged writes.
+    if source_path == destination {
+        return proof_from_digest(destination, expectation, source, digest);
+    }
     #[cfg(test)]
     crate::test_checkpoint::hit("artifact.before_replace");
     let _ = move_path_replace_cross_volume_observed(source_path, destination, digest)?;

@@ -126,10 +126,15 @@ pub(super) async fn run_transfer_download(
         expected_size.unwrap_or(0),
         false,
     ));
+    let write_path = match super::super::fs_ops::make_partial_download_path(&dest) {
+        Ok(path) => path,
+        Err(error) => return TaskRun::failed(error.to_string()),
+    };
     let result = super::super::download::do_prepared_download(
         user_agent,
         &url,
         &dest,
+        &write_path,
         &logical_path,
         &expected_hash,
         expected_size,

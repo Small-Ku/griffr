@@ -149,6 +149,7 @@ pub(crate) async fn do_prepared_download(
     user_agent: &str,
     url: &str,
     dest: &Path,
+    write_path: &Path,
     logical_path: &str,
     expected_hash: &ContentHash,
     expected_size: Option<u64>,
@@ -157,8 +158,17 @@ pub(crate) async fn do_prepared_download(
     on_progress: Option<impl Fn(DownloadProgress) + Send + 'static>,
 ) -> Result<ArtifactProof> {
     let (send_timeout, body_timeout) = download_timeouts();
-    let part_path = super::fs_ops::make_partial_download_path(dest)?;
+    let part_path = write_path.to_path_buf();
+    let direct = write_path == dest;
     let resume_offset = resume.offset;
+    // Direct output currently requires an exclusively owned, fresh write.
+    // Never append to an existing destination inode without ownership proof.
+    if direct && resume_offset != 0 {
+        return Err(Error::Message {
+            context: "Download error: ",
+            detail: "Direct resume requires exclusive destination ownership".into(),
+        });
+    }
     let prepared_hasher = resume.take_hasher();
     let url_owned = url.to_string();
     let user_agent_owned = user_agent.to_string();
@@ -262,10 +272,25 @@ pub(crate) async fn do_prepared_download(
             );
         }
         let mut open_options = compio::fs::OpenOptions::new();
-        open_options
-            .create(true)
-            .write(true)
-            .truncate(!resume_effective);
+        open_options.write(true);
+        if direct {
+            // This caller owns the destination. Unlink, never truncate a
+            // possibly shared old inode; create_new rejects a competing path.
+            match compio::fs::remove_file(&part_path_for_write).await {
+                Ok(()) => {}
+                Err(source) if source.kind() == ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::IoAt {
+                        action: "remove file",
+                        path: part_path_for_write.clone(),
+                        source,
+                    })
+                }
+            }
+            open_options.create_new(true);
+        } else {
+            open_options.create(true).truncate(!resume_effective);
+        }
         let out = open_options
             .open(&part_path_for_write)
             .await
@@ -393,7 +418,7 @@ pub(crate) async fn do_prepared_download(
 /// MD5, then remove the committed file immediately.
 ///
 /// This is intentionally a small, opt-in live-test primitive. It proves CDN
-/// transfer and atomic commit behavior without pretending to be a retained
+/// transfer and direct materialization without pretending to be a retained
 /// install tree: callers must use a dedicated temporary root and must perform
 /// any install, verify, repair, or hardlink assertions separately.
 pub async fn download_and_discard(
@@ -414,11 +439,11 @@ pub async fn download_and_discard(
         })?;
 
     let destination = work_root.join("payload.bin");
-    let partial = super::fs_ops::make_partial_download_path(&destination)?;
     let started = Instant::now();
     let result = do_prepared_download(
         user_agent,
         url,
+        &destination,
         &destination,
         logical_path,
         &ContentHash::md5(expected_md5)?,
@@ -429,10 +454,8 @@ pub async fn download_and_discard(
     )
     .await;
 
-    // A soak run must not accumulate either committed payloads or partial
-    // downloads, including after a failed checksum or connection.
+    // A soak run must not accumulate payloads, including failed transfers.
     let _ = compio::fs::remove_file(&destination).await;
-    let _ = compio::fs::remove_file(&partial).await;
 
     let proof = result?;
     Ok(StreamingDownloadReport {
