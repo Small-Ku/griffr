@@ -337,6 +337,7 @@ mod tests {
             PatchApplyOptions::default(),
             Arc::new(std::collections::BTreeMap::new()),
             Arc::new(std::collections::BTreeSet::new()),
+            crate::task_pool::ArchiveAction::Extract,
         )
         .unwrap();
         let (event_tx, _event_rx) = flume::unbounded();

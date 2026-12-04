@@ -9,7 +9,8 @@ use crate::error::{Error, Result};
 use crate::task_pool::fs_ops::{commit_partial_download, make_partial_download_path};
 use crate::task_pool::graph::TaskRun;
 use crate::task_pool::types::{
-    ArchivePart, ArchiveRepairSession, ArchiveRetention, ArchiveSource, ArchiveWork, Task,
+    ArchiveAction, ArchivePart, ArchiveRepairSession, ArchiveRetention, ArchiveSource, ArchiveWork,
+    Task,
 };
 use crate::task_pool::verify;
 use crate::PatchApplyOptions;
@@ -17,6 +18,7 @@ use griffr_hypergryph_api::GameFileEntry;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_open_archive(
+    action: ArchiveAction,
     base_name: String,
     source: ArchiveSource,
     dest: PathBuf,
@@ -28,6 +30,7 @@ pub(crate) fn run_open_archive(
 ) -> TaskRun {
     let result = match source {
         ArchiveSource::Remote(parts) => prepare_remote_archive_work(
+            action,
             base_name,
             parts,
             dest,
@@ -56,6 +59,7 @@ pub(crate) fn run_open_archive(
                         patch_options,
                         expected_files,
                         excluded_commit_paths,
+                        action,
                     )
                 })
             }
@@ -73,6 +77,7 @@ pub(crate) fn run_open_archive(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_remote_archive_work(
+    action: ArchiveAction,
     base_name: String,
     parts: Vec<ArchivePart>,
     dest: PathBuf,
@@ -83,12 +88,25 @@ pub(crate) fn prepare_remote_archive_work(
     excluded_commit_paths: Arc<std::collections::BTreeSet<String>>,
 ) -> Result<Arc<ArchiveWork>> {
     let parts = sorted_remote_parts(parts)?;
-    prepare_trusted_archive_files(&parts)?;
-    let cache_dir = remote_cache_dir(&base_name, &parts, &dest);
+    let mut cache_dir = remote_cache_dir(&base_name, &parts, &dest);
+    if action == ArchiveAction::ReadDeleteList {
+        // Control reads do not scan or modify retained archive volumes.
+        cache_dir = cache_dir.join("delete-list");
+    } else {
+        prepare_trusted_archive_files(&parts)?;
+    }
     let layout = MultiVolumeLayout::from_remote(
         parts
             .iter()
-            .map(|part| (part.dest.clone(), part.url.clone(), part.expected_size))
+            .enumerate()
+            .map(|(index, part)| {
+                let path = if action == ArchiveAction::ReadDeleteList {
+                    cache_dir.join(format!("volume-{index:04}.full"))
+                } else {
+                    part.dest.clone()
+                };
+                (path, part.url.clone(), part.expected_size)
+            })
             .collect(),
         cache_dir,
     )?;
@@ -103,6 +121,7 @@ pub(crate) fn prepare_remote_archive_work(
         patch_options,
         expected_files,
         excluded_commit_paths,
+        action,
     )
 }
 

@@ -1,7 +1,13 @@
 use super::*;
+use std::sync::atomic::AtomicU64;
 fn start_test_http_channel(
     routes: HashMap<String, Vec<u8>>,
-) -> (String, Arc<Mutex<HashMap<String, usize>>>, Arc<AtomicBool>) {
+) -> (
+    String,
+    Arc<Mutex<HashMap<String, usize>>>,
+    Arc<AtomicBool>,
+    Arc<AtomicU64>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test channel");
     listener
         .set_nonblocking(true)
@@ -9,6 +15,8 @@ fn start_test_http_channel(
     let addr = listener.local_addr().expect("channel addr");
     let hits = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let bytes = Arc::new(AtomicU64::new(0));
+    let bytes_thread = Arc::clone(&bytes);
     let hits_thread = Arc::clone(&hits);
     let stop_thread = Arc::clone(&stop);
 
@@ -59,14 +67,19 @@ fn start_test_http_channel(
                                 response_body.len(), start, end, body.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(response_body);
+                            if stream.write_all(response_body).is_ok() {
+                                bytes_thread
+                                    .fetch_add(response_body.len() as u64, Ordering::Relaxed);
+                            }
                         } else {
                             let header = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(body);
+                            if stream.write_all(body).is_ok() {
+                                bytes_thread.fetch_add(body.len() as u64, Ordering::Relaxed);
+                            }
                         }
                     } else {
                         let body = b"not found";
@@ -86,7 +99,7 @@ fn start_test_http_channel(
         }
     });
 
-    (format!("http://{}", addr), hits, stop)
+    (format!("http://{}", addr), hits, stop, bytes)
 }
 
 #[compio::test]
@@ -126,7 +139,7 @@ async fn download_and_extract_archives_recovers_partial_part_on_rerun() {
     let mut routes = HashMap::new();
     routes.insert(format!("/{}", part1_name), part1.clone());
     routes.insert(format!("/{}", part2_name), part2.clone());
-    let (base_url, hits, stop) = start_test_http_channel(routes);
+    let (base_url, hits, stop, _bytes) = start_test_http_channel(routes);
 
     let archives = vec![
         PackFile {
@@ -213,7 +226,7 @@ async fn download_and_extract_archives_applies_delete_files_manifest() {
     let part_name = "bundle.zip.001";
     let mut routes = HashMap::new();
     routes.insert(format!("/{}", part_name), zip_bytes.clone());
-    let (base_url, _hits, stop) = start_test_http_channel(routes);
+    let (base_url, _hits, stop, _bytes) = start_test_http_channel(routes);
 
     let archives = vec![PackFile {
         url: format!("{}/{}", base_url, part_name),
@@ -258,4 +271,254 @@ async fn download_and_extract_archives_applies_delete_files_manifest() {
         .join("Endfield_Data/Plugins/x86_64/libHAPI.dll")
         .exists());
     assert!(!install_path.join("delete_files.txt").exists());
+}
+
+#[test]
+fn patch_delete_list_reads_only_control_ranges() {
+    let temp = tempdir().unwrap();
+    let install = temp.path().join("install");
+    let cache = griffr_runtime::griffr_archives_path(&install);
+    std::fs::create_dir_all(&cache).unwrap();
+    let part_name = "patch.zip.001";
+    // A control read must not verify, overwrite or remove a retained volume.
+    std::fs::write(cache.join(part_name), b"retained volume").unwrap();
+    std::fs::write(install.join("old.bin"), b"old").unwrap();
+    for with_list in [true, false] {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+        if with_list {
+            zip.start_file("delete_files.txt", stored).unwrap();
+            zip.write_all(b"old.bin\n").unwrap();
+        }
+        // Invalid patch.json proves the reader does not parse patch payload controls.
+        zip.start_file("patch.json", stored).unwrap();
+        zip.write_all(b"not a patch manifest").unwrap();
+        zip.start_file("payload.bin", stored).unwrap();
+        zip.write_all(&vec![7u8; 4 * 1024 * 1024]).unwrap();
+        let archive = zip.finish().unwrap().into_inner();
+        let size = archive.len().to_string();
+        let hash = griffr_core::to_hex(&md5::Md5::digest(&archive));
+        let (base, _, stop, served) =
+            start_test_http_channel(HashMap::from([(format!("/{part_name}"), archive)]));
+        let url = format!("{base}/{part_name}");
+        let patch = PatchInfo {
+            url: url.clone(),
+            md5: hash.clone(),
+            file_id: "fixture".into(),
+            cd_key: None,
+            patches: vec![PackFile {
+                url,
+                md5: hash,
+                package_size: size.clone(),
+            }],
+            total_size: size.clone(),
+            package_size: size,
+        };
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        let paths = read_patch_delete_paths(&patch, &install, &mut runner);
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            paths.unwrap(),
+            if with_list {
+                vec![std::path::PathBuf::from("old.bin")]
+            } else {
+                Vec::new()
+            }
+        );
+        let bytes = served.load(Ordering::Relaxed);
+        assert!(bytes < 512 * 1024, "unexpected control transfer {bytes}");
+        eprintln!("DELETE_LIST_RANGE has_list={with_list} transfer={bytes}");
+        assert_eq!(
+            std::fs::read(cache.join(part_name)).unwrap(),
+            b"retained volume"
+        );
+        assert!(install.join("old.bin").exists());
+        assert!(!install.join("payload.bin").exists());
+        assert!(!install.join("patch.json").exists());
+    }
+}
+
+#[test]
+fn missing_persistent_copy_source_falls_back_to_network() {
+    use griffr_runtime::task_pool::{
+        FileEnsureTask, Task, TaskOutcome, TaskProgress, TransferClass,
+    };
+
+    let tmp = tempdir().unwrap();
+    let bytes = b"persistent-resource";
+    let (url, hits, stop, served) = start_test_http_channel(HashMap::from([(
+        "/resource.bin".to_string(),
+        bytes.to_vec(),
+    )]));
+    let dest = tmp.path().join("Persistent/VFS/resource.bin");
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    let result = runner
+        .run_batch(
+            vec![Task::ensure_file(FileEnsureTask {
+                dest: dest.clone(),
+                logical_path: "VFS/resource.bin".into(),
+                expected_hash: griffr_runtime::ContentHash::from(griffr_core::to_hex(
+                    &md5::Md5::digest(bytes),
+                )),
+                expected_size: bytes.len() as u64,
+                source_candidates: vec![tmp.path().join("StreamingAssets/VFS/resource.bin")],
+                download_url: Some(format!("{url}/resource.bin")),
+                allow_copy_fallback: true,
+                copy_only: true,
+                prefer_reuse: false,
+                retry_count: 0,
+                transfer_class: TransferClass::Vfs,
+                archive_repair: None,
+            })],
+            TaskProgress::new(griffr_runtime::ProgressSender::disabled()),
+        )
+        .unwrap();
+    stop.store(true, Ordering::Release);
+    assert_eq!(
+        result.metrics.graph.failed_nodes, 0,
+        "{:?}",
+        result.outcomes
+    );
+    assert_eq!(result.metrics.graph.cancelled_nodes, 0);
+    assert!(result
+        .outcomes
+        .iter()
+        .any(|event| matches!(event, TaskOutcome::Downloaded { .. })));
+    assert_eq!(std::fs::read(dest).unwrap(), bytes);
+    assert_eq!(hits.lock().unwrap().get("/resource.bin"), Some(&1));
+    assert_eq!(served.load(Ordering::Relaxed), bytes.len() as u64);
+}
+
+#[test]
+fn patch_range_transfer_tracks_remaining_payloads() {
+    use griffr_runtime::task_pool::{
+        ArchivePart, ArchiveRetention, ArchiveSource, Task, TaskOutcome, TaskProgress,
+    };
+
+    const FILES: usize = 64;
+    const SIZE: usize = 256 * 1024;
+    let tmp = tempdir().unwrap();
+    let archive_path = tmp.path().join("patch.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive_path).unwrap());
+    let stored = FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+    let mut files = Vec::new();
+    let mut payloads = Vec::new();
+    for index in 0..FILES {
+        let name = format!("VFS/{index:03}.bin");
+        let bytes = vec![index as u8; SIZE];
+        let md5 = griffr_core::to_hex(&md5::Md5::digest(&bytes));
+        files.push(serde_json::json!({
+            "name": name, "md5": md5, "size": SIZE,
+            "local_path": format!("files/{name}"),
+        }));
+        zip.start_file(format!("vfs_files/files/{name}"), stored)
+            .unwrap();
+        zip.write_all(&bytes).unwrap();
+        payloads.push((name, bytes));
+    }
+    zip.start_file("patch.json", stored).unwrap();
+    zip.write_all(
+        &serde_json::to_vec(&serde_json::json!({
+            "version":"2", "vfs_base_path":"", "files":files,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    zip.start_file("game_files", stored).unwrap();
+    zip.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+    zip.finish().unwrap();
+    let archive = std::fs::read(archive_path).unwrap();
+    let archive_size = archive.len() as u64;
+    let archive_md5 = griffr_core::to_hex(&md5::Md5::digest(&archive));
+    let (url, _hits, stop, served) =
+        start_test_http_channel(HashMap::from([("/patch.zip.001".to_string(), archive)]));
+
+    let mut full_transfer = None;
+    for (slots, present) in [(1, 0), (1, 48), (4, 0), (4, 48)] {
+        let root = tmp.path().join(format!("case-{slots}-{present}"));
+        let cache = griffr_runtime::griffr_archives_path(&root);
+        std::fs::create_dir_all(root.join("VFS")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(root.join("game_files"), b"committed baseline").unwrap();
+        for (name, bytes) in payloads.iter().take(present) {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let mut config = TaskPoolConfig {
+            cpu_slots: slots,
+            network_slots: slots,
+            ..Default::default()
+        };
+        config.fit_blocking_pool();
+        let mut runner = TaskPoolRunner::new(config).unwrap();
+        let before = served.load(Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        let result = runner
+            .run_batch(
+                vec![Task::OpenArchive {
+                    action: griffr_runtime::task_pool::ArchiveAction::Extract,
+                    base_name: "patch".into(),
+                    source: ArchiveSource::Remote(vec![ArchivePart {
+                        sequence: 1,
+                        url: format!("{url}/patch.zip.001"),
+                        dest: cache.join("patch.zip.001"),
+                        logical_path: "patch.zip.001".into(),
+                        expected_md5: archive_md5.clone(),
+                        expected_size: archive_size,
+                    }]),
+                    dest: root.clone(),
+                    retention: ArchiveRetention::Ephemeral,
+                    password: None,
+                    patch_options: Default::default(),
+                    expected_files: griffr_runtime::task_pool::archive_expected_files(Vec::new()),
+                    excluded_commit_paths: Arc::new(
+                        crate::commands::archive_graph::protected_archive_paths(),
+                    ),
+                }],
+                TaskProgress::new(griffr_runtime::ProgressSender::disabled()),
+            )
+            .unwrap();
+        let elapsed = start.elapsed();
+        let transfer = served.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            result.metrics.graph.failed_nodes, 0,
+            "{:?}",
+            result.outcomes
+        );
+        assert_eq!(result.metrics.graph.cancelled_nodes, 0);
+        let report = result
+            .outcomes
+            .iter()
+            .find_map(|event| match event {
+                TaskOutcome::ArchiveCheck { report, .. } => Some(report),
+                _ => None,
+            })
+            .expect("patch check");
+        assert_eq!(
+            report.planned_extract_bytes,
+            ((FILES - present) * SIZE) as u64
+        );
+        assert_eq!(
+            std::fs::read(root.join("game_files")).unwrap(),
+            b"committed baseline"
+        );
+        for (name, bytes) in &payloads {
+            assert_eq!(&std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+        }
+        let cap = &result.metrics.global_capacity;
+        assert!(cap.global_network_peak <= cap.network_capacity);
+        assert!(cap.global_cpu_peak <= cap.cpu_capacity);
+        eprintln!("PATCH_RANGE_ABLATION slots={slots} present={present}/{FILES} archive={archive_size} transfer={transfer} staged={} peak_install={} elapsed_ms={} nodes={} cpu_peak={} network_peak={}",
+            report.planned_extract_bytes, report.estimated_install_peak_bytes, elapsed.as_millis(),
+            result.metrics.graph.total_nodes, cap.global_cpu_peak, cap.global_network_peak);
+        if present == 0 {
+            full_transfer = Some(transfer);
+        } else {
+            assert!(
+                transfer < full_transfer.unwrap(),
+                "already-correct files must reduce transfer"
+            );
+        }
+    }
+    stop.store(true, Ordering::Release);
 }

@@ -9,6 +9,7 @@ pub(crate) use artifact::{
     commit_observed_artifact, commit_unchecked_artifact, commit_verified_artifact, verify_artifact,
     write_atomic_bytes,
 };
+pub use delete_manifest::apply_update_delete_paths;
 pub(crate) use delete_manifest::{apply_delete_files_manifest_async, parse_delete_files_manifest};
 pub(crate) use extract::{
     commit_deferred_paths, commit_file_job, create_extract_staging_dir, CommitFileJob,

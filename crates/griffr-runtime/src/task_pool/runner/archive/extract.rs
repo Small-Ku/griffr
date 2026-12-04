@@ -440,6 +440,7 @@ pub(crate) fn run_save_patch_plan(
         &work.patch_options,
         patch_check.verification_cache(),
         measured_relocation_bytes,
+        &work.excluded_commit_paths,
     );
     match result {
         Ok(patch_plan) => {
@@ -685,6 +686,11 @@ pub(crate) fn run_finish_archive(work: std::sync::Arc<ArchiveWork>) -> TaskRun {
         }
     };
     if let Some((plan, _report)) = prepared.patch_plan {
+        // All extraction shards have finished. The persisted patch plan now owns
+        // staging until apply succeeds or recovery explicitly discards it.
+        // Cancelling CleanPatchApply must not let ArchiveWork::drop delete
+        // payloads that independent apply nodes still need.
+        work.prepared.lock().unwrap().take();
         return super::patch::schedule_patch_apply(Some(work), PatchApplyWork::new(plan));
     }
     super::commit::finish_archive(work, prepared.staging_dir, prepared.deferred_commit_paths)

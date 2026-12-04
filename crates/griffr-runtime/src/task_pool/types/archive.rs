@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::task_pool::graph::TaskDependencyToken;
 use crate::task_pool::verify::VerifiedArtifactCache;
 
-use super::tasks::{ArchivePart, ArchiveRetention};
+use super::tasks::{ArchiveAction, ArchivePart, ArchiveRetention};
 
 const ITEM_PROGRESS_BATCH: usize = 32;
 
@@ -389,7 +389,7 @@ pub struct ArchiveFileRepairTask {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ArchiveWorkPurpose {
-    Install,
+    Install(ArchiveAction),
     Repair {
         session: Weak<ArchiveRepairSession>,
         group_index: usize,
@@ -429,6 +429,7 @@ impl ArchiveWork {
         patch_options: PatchApplyOptions,
         expected_files: Arc<BTreeMap<String, GameFileEntry>>,
         excluded_commit_paths: Arc<std::collections::BTreeSet<String>>,
+        action: ArchiveAction,
     ) -> Result<Arc<Self>> {
         Self::new_with_purpose(
             base_name,
@@ -441,7 +442,7 @@ impl ArchiveWork {
             patch_options,
             expected_files,
             excluded_commit_paths,
-            ArchiveWorkPurpose::Install,
+            ArchiveWorkPurpose::Install(action),
         )
     }
 
@@ -550,9 +551,16 @@ impl ArchiveWork {
         }))
     }
 
+    pub(crate) fn reads_delete_list(&self) -> bool {
+        matches!(
+            self.purpose,
+            ArchiveWorkPurpose::Install(ArchiveAction::ReadDeleteList)
+        )
+    }
+
     pub(crate) fn repair_target(&self) -> Option<(Weak<ArchiveRepairSession>, usize)> {
         match &self.purpose {
-            ArchiveWorkPurpose::Install => None,
+            ArchiveWorkPurpose::Install(_) => None,
             ArchiveWorkPurpose::Repair {
                 session,
                 group_index,
@@ -676,7 +684,7 @@ impl Drop for ArchiveWork {
                 }
             }
         }
-        if self.cache_invalid.load(Ordering::Acquire) {
+        if self.reads_delete_list() || self.cache_invalid.load(Ordering::Acquire) {
             self.layout.cleanup_cache();
         }
     }

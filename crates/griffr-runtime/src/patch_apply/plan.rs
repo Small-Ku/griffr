@@ -13,6 +13,10 @@ use super::PATCH_PLAN_NAME;
 pub struct PatchApplyOptions {
     pub work_dir: Option<PathBuf>,
     pub external_asset_root: Option<PathBuf>,
+    /// Install-relative paths with an independent authoritative content closure.
+    /// Only the outer update command may supply this transient delegation.
+    #[serde(skip)]
+    pub closure_paths: BTreeSet<String>,
 }
 
 impl PatchApplyOptions {
@@ -104,6 +108,7 @@ impl PatchApplyOptions {
         Ok(Self {
             work_dir,
             external_asset_root,
+            closure_paths: self.closure_paths.clone(),
         })
     }
 }
@@ -143,6 +148,75 @@ pub struct PatchPlan {
     pub entries: Vec<PlannedPatchEntry>,
     pub delete_paths: Vec<PathBuf>,
     pub deferred_paths: Vec<PathBuf>,
+}
+
+// Only the manifest base may be empty: its wire meaning is the install root.
+pub(super) fn resolve_patch_base_path(
+    raw: &str,
+    external_asset_root: Option<&Path>,
+) -> Result<PathBuf> {
+    if !raw.is_empty() {
+        return parse_safe_relative_path("patch.json vfs_base_path", raw);
+    }
+    if external_asset_root.is_some() {
+        return Err(Error::Message {
+            context: "Configuration error: ",
+            detail: "An install-root patch cannot relocate the entire install as external assets"
+                .into(),
+        });
+    }
+    Ok(PathBuf::new())
+}
+
+fn validate_root_patch_relative(label: &str, relative: &Path) -> Result<()> {
+    let first = relative
+        .components()
+        .next()
+        .ok_or_else(|| Error::Message {
+            context: "Invalid path: ",
+            detail: format!("{label} contains an empty path"),
+        })?
+        .as_os_str()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if is_griffr_private_path(relative)
+        || crate::is_launcher_metadata_path(&first)
+        || matches!(
+            first.as_str(),
+            crate::PATCH_MANIFEST_NAME
+                | crate::DELETE_FILES_MANIFEST_NAME
+                | crate::PATCH_STAGE_DIR
+                | super::ASSET_STORAGE_METADATA_NAME
+                | super::ASSET_STORAGE_OWNER_NAME
+        )
+        || relative.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .ends_with(['.', ' '])
+        })
+    {
+        return Err(Error::Message {
+            context: "Invalid path: ",
+            detail: format!(
+                "{label} overlaps a reserved install-root path or uses an ambiguous path: {}",
+                relative.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn parse_patch_entry_path(
+    label: &str,
+    raw: &str,
+    root_relative: bool,
+) -> Result<PathBuf> {
+    let relative = parse_safe_relative_path(label, raw)?;
+    if root_relative {
+        validate_root_patch_relative(label, &relative)?;
+    }
+    Ok(relative)
 }
 
 fn validate_plan_relative(label: &str, path: &Path) -> Result<()> {
@@ -202,7 +276,17 @@ impl PatchPlan {
                 ),
             });
         }
-        validate_plan_relative("patch plan vfs_base_path", &self.vfs_base_path)?;
+        let root_relative = self.vfs_base_path.as_os_str().is_empty();
+        if root_relative {
+            if self.vfs_destination != self.install_root {
+                return Err(Error::Message {
+                    context: "Configuration error: ",
+                    detail: "An install-root patch cannot relocate the entire install as external assets".into(),
+                });
+            }
+        } else {
+            validate_plan_relative("patch plan vfs_base_path", &self.vfs_base_path)?;
+        }
         if is_griffr_private_path(&self.vfs_base_path) {
             return Err(Error::Message {
                 context: "Configuration error: ",
@@ -213,6 +297,7 @@ impl PatchPlan {
         if [logical_vfs_root.as_path(), self.vfs_destination.as_path()]
             .iter()
             .any(|path| path.starts_with(&self.stage_root) || self.stage_root.starts_with(path))
+            && !(root_relative && self.is_extracted_manifest())
         {
             return Err(Error::Message {
                 context: "Configuration error: ",
@@ -224,6 +309,9 @@ impl PatchPlan {
         for entry in &self.entries {
             let relative = Path::new(&entry.name);
             validate_plan_relative("patch plan entry name", relative)?;
+            if root_relative {
+                validate_root_patch_relative("patch plan entry name", relative)?;
+            }
             if entry.expected_md5.trim().is_empty() {
                 return Err(Error::Message {
                     context: "Configuration error: ",
@@ -266,9 +354,10 @@ impl PatchPlan {
                         base.strip_prefix(&self.vfs_destination)
                             .ok()
                             .and_then(|suffix| {
-                                parse_safe_relative_path(
+                                parse_patch_entry_path(
                                     "patch plan base",
                                     &suffix.to_string_lossy(),
+                                    root_relative,
                                 )
                                 .ok()
                                 .filter(|relative| relative == suffix)
@@ -310,6 +399,9 @@ impl PatchPlan {
         let mut delete_paths = BTreeSet::new();
         for relative in &self.delete_paths {
             validate_plan_relative("patch plan delete path", relative)?;
+            if root_relative {
+                validate_root_patch_relative("patch plan delete path", relative)?;
+            }
             if is_griffr_private_path(relative) {
                 return Err(Error::Message {
                     context: "Configuration error: ",
@@ -369,12 +461,77 @@ pub struct PatchCheckReport {
     pub available_vfs_bytes: Option<u64>,
     pub available_work_bytes: Option<u64>,
     pub patch_entries: usize,
+    #[serde(default)]
+    pub delegated_entries: Vec<String>,
     pub delete_entries: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_relative_patch_base_and_targets_are_distinct() {
+        assert_eq!(resolve_patch_base_path("", None).unwrap(), PathBuf::new());
+        assert!(resolve_patch_base_path("", Some(Path::new("external"))).is_err());
+        for invalid in [" ", "/", "..", "../outside", "C:/outside"] {
+            assert!(resolve_patch_base_path(invalid, None).is_err(), "{invalid}");
+        }
+        for invalid in [
+            "",
+            "../outside",
+            ".GRIFFR/state.json",
+            ".griffr./state.json",
+            "vfs_files/payload",
+            "config.ini",
+            "PATCH.JSON",
+            ".griffr-storage.json",
+        ] {
+            assert!(
+                parse_patch_entry_path("entry", invalid, true).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(
+            parse_patch_entry_path("entry", "Arknights_Data/StreamingAssets/AB/test.ab", true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn root_relative_patch_plan_preserves_staging_and_storage_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_root = temp.path().join("install");
+        let mut plan = PatchPlan {
+            schema_version: PatchPlan::SCHEMA_VERSION,
+            install_root: install_root.clone(),
+            stage_root: temp.path().join("stage"),
+            vfs_base_path: PathBuf::new(),
+            vfs_destination: install_root.clone(),
+            work_dir: None,
+            entries: vec![PlannedPatchEntry {
+                name: "data/entry.bin".into(),
+                destination: install_root.join("data/entry.bin"),
+                expected_md5: "0".repeat(32),
+                expected_size: 1,
+                source: PlannedPatchSource::AlreadyPresent,
+            }],
+            delete_paths: Vec::new(),
+            deferred_paths: vec![PathBuf::from("config.ini")],
+        };
+        plan.validate().unwrap();
+        plan.stage_root = install_root.join(crate::PATCH_STAGE_DIR);
+        plan.validate().unwrap();
+        plan.stage_root = install_root.join("unrelated");
+        assert!(plan.validate().is_err());
+        plan.stage_root = temp.path().join("stage");
+        plan.vfs_destination = temp.path().join("external");
+        assert!(plan.validate().is_err());
+        plan.vfs_destination = install_root.clone();
+        plan.entries[0].name = ".GRIFFR/state.json".into();
+        plan.entries[0].destination = install_root.join(".GRIFFR/state.json");
+        assert!(plan.validate().is_err());
+    }
 
     #[test]
     fn persisted_paths_reject_rooted_payloads_and_controls() {

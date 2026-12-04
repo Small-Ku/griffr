@@ -8,9 +8,8 @@ use griffr_hypergryph_api::types::GetLatestGameResponse;
 use griffr_hypergryph_api::InstallTarget;
 use griffr_runtime::task_pool::{archive_expected_files, TaskPoolRunner};
 use griffr_runtime::{
-    estimate_manifest_delta, finish_install_change, is_launcher_metadata_path,
-    is_resource_baseline_path, patch_group_beats_manifest_sources, plan_vfs_tasks,
-    read_install_change, read_local_game_files, resolve_staged_patch_recovery_dir,
+    estimate_content_delta, finish_install_change, patch_group_beats_manifest_sources,
+    plan_vfs_tasks, read_install_change, read_local_game_files, resolve_staged_patch_recovery_dir,
     select_archive_package, start_install_change, streaming_assets_path, ArchivePackageKind,
     ContentPlan, GameManifestSnapshot, InstallChangeKind, InstallChangeSource, InstallChangeStart,
     InstallChangeState, IntegritySelection, VfsFilePlanOptions, VfsTaskPlan,
@@ -90,8 +89,12 @@ pub(super) async fn update_internal(
                     ));
                     return Ok(());
                 }
-                crate::commands::predownload::resume(local.install_path.clone(), opts.clone())
-                    .await?;
+                crate::commands::predownload::resume_with_pool(
+                    local.install_path.clone(),
+                    opts.clone(),
+                    task_pool_runner,
+                )
+                .await?;
                 local = detect_local_install(&path).await?;
                 resumed_pending_patch = true;
             }
@@ -246,12 +249,12 @@ pub(super) async fn update_internal(
     }
 
     if let Some(state) = pending_change.as_ref().filter(|state| {
-        state.target_version == current_version
-            && matches!(
-                state.kind,
-                InstallChangeKind::Install | InstallChangeKind::Update
-            )
-            && (current_version == version_info.version || !version_info.has_update())
+        matches!(
+            state.kind,
+            InstallChangeKind::Install | InstallChangeKind::Update
+        ) && ((state.target_version == current_version
+            && (current_version == version_info.version || !version_info.has_update()))
+            || (resumed_pending_patch && state.target_version == version_info.version))
     }) {
         if opts.is_dry_run() {
             opts.dry_run(format!(
@@ -379,24 +382,37 @@ pub(super) async fn update_internal(
         && !require_staged_predownload
         && !force_full_archive
         && !use_predownload;
-    let manifest_delta = current_manifest.as_deref().map(|current| {
-        let current_core = current
-            .iter()
-            .filter(|entry| {
-                !is_launcher_metadata_path(&entry.path) && !is_resource_baseline_path(&entry.path)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let target_core = manifest_snapshot
-            .entries
-            .iter()
-            .filter(|entry| {
-                !is_launcher_metadata_path(&entry.path) && !is_resource_baseline_path(&entry.path)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        estimate_manifest_delta(&current_core, &target_core)
-    });
+    let manifest_delta = if let Some(current) = current_manifest.as_deref() {
+        let (current_resources, target_resources) = if vfs_plan.identity.is_some() {
+            let prefix = vfs_plan
+                .streaming_assets_root
+                .strip_prefix(&local.install_path)
+                .context("Resource baseline is outside the installation")?;
+            let expand = |files: &[griffr_runtime::ManagedResourceFile]| {
+                files
+                    .iter()
+                    .map(|file| griffr_hypergryph_api::GameFileEntry {
+                        path: prefix.join(&file.path).to_string_lossy().replace('\\', "/"),
+                        md5: file.md5.clone(),
+                        size: file.size,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let previous =
+                griffr_runtime::read_resource_baseline_files(&local.install_path).await?;
+            (expand(&previous), expand(&vfs_plan.managed_files))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Some(estimate_content_delta(
+            current,
+            &current_resources,
+            &manifest_snapshot.entries,
+            &target_resources,
+        ))
+    } else {
+        None
+    };
     let patch_group_selected = manifest_eligible
         && manifest_delta.is_some_and(|delta| {
             patch_group_beats_manifest_sources(
@@ -564,8 +580,17 @@ pub(super) async fn update_internal(
     )
     .context("Failed to build the update content plan")?;
 
+    let mut patch_options = patch_options;
     if !use_manifest_update && package_kind == ArchivePackageKind::Patch {
         validate_patch_target(&install_target.exe_name, &local.install_path).await?;
+        if !opts.skip_verify {
+            patch_options.closure_paths = content_plan
+                .planned_files()
+                .filter(|file| file.domain != griffr_runtime::ContentDomain::LauncherMetadata)
+                .filter_map(|file| file.physical_path.strip_prefix(&local.install_path).ok())
+                .map(|relative| griffr_runtime::normalize_logical_path(&relative.to_string_lossy()))
+                .collect();
+        }
     }
 
     match start_install_change(&local.install_path, &change_state)? {
@@ -582,6 +607,25 @@ pub(super) async fn update_internal(
         )),
     }
 
+    // Delete intent belongs to the compatible official patch even when its
+    // payload loses the delivery comparison. The patch apply route itself
+    // retains ownership of deletes and releases bases after their consumers.
+    if (use_manifest_update || package_kind == ArchivePackageKind::Full)
+        && version_info.request_version == package_request_version
+    {
+        if let Some(patch) = version_info
+            .patch
+            .as_ref()
+            .filter(|patch| !patch.patches.is_empty())
+        {
+            let deletes = read_patch_delete_paths(patch, &local.install_path, task_pool_runner)?;
+            let count =
+                griffr_runtime::task_pool::apply_update_delete_paths(&content_plan, deletes)
+                    .await?;
+            opts.verbose(format!("Applied {count} official delete paths"));
+        }
+    }
+
     let mut archive_result = ArchiveRunResult::default();
     if use_manifest_update {
         ui::print_phase("Applying target-manifest update");
@@ -592,7 +636,7 @@ pub(super) async fn update_internal(
             &reuse_roots,
             current_manifest
                 .as_deref()
-                .expect("manifest update requires a local manifest"),
+                .filter(|_| pending_change.is_none()),
             force_copy,
             &opts,
             task_pool_runner,
@@ -623,7 +667,7 @@ pub(super) async fn update_internal(
                         },
                         &patch_options,
                         expected_archive_files.clone(),
-                        std::mem::take(&mut vfs_plan.tasks),
+                        Vec::new(),
                         &vfs_plan.claims,
                         false,
                         &opts,
@@ -639,7 +683,7 @@ pub(super) async fn update_internal(
                         patch_password,
                         &patch_options,
                         expected_archive_files.clone(),
-                        std::mem::take(&mut vfs_plan.tasks),
+                        Vec::new(),
                         &vfs_plan.claims,
                         false,
                         &opts,
@@ -674,7 +718,9 @@ pub(super) async fn update_internal(
 
     let verification_selection = if use_manifest_update {
         IntegritySelection::Paths(Vec::new())
-    } else if package_kind == ArchivePackageKind::Full {
+    } else if package_kind == ArchivePackageKind::Full || pending_change.is_some() {
+        // A resumed transaction may contain changes from an earlier invocation
+        // that are not in this batch's changed paths or artifact proofs.
         // Full-package extraction verifies and commits every archive entry as it
         // is written. The manifest closure still checks paths that were absent
         // from the archive or owned by independent file tasks, while cached

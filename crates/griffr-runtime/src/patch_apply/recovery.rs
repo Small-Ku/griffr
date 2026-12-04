@@ -9,6 +9,7 @@ use crate::{
 };
 use griffr_hypergryph_api::{ResourcePatch, ResourcePatchEntry};
 
+use super::plan::{parse_patch_entry_path, resolve_patch_base_path};
 use super::{
     read_patch_plan, read_predownload_stage_metadata, PlannedPatchSource, PATCH_DEFERRED_DIR,
     PATCH_PLAN_NAME, PREDOWNLOAD_STAGE_METADATA_NAME,
@@ -48,7 +49,11 @@ fn entry_is_recoverable(
     dest_root: &Path,
     entry: &ResourcePatchEntry,
 ) -> Result<bool> {
-    let relative = parse_safe_relative_path("patch.json file name", &entry.name)?;
+    let relative = parse_patch_entry_path(
+        "patch.json file name",
+        &entry.name,
+        dest_root == install_root,
+    )?;
     let destination = dest_root.join(&relative);
     let logical = relative.to_string_lossy().replace('\\', "/");
     if build_issue(&destination, &logical, &entry.md5, Some(entry.size)).is_none() {
@@ -65,8 +70,11 @@ fn entry_is_recoverable(
         .is_file());
     }
     for diff in &entry.patch {
-        let base_relative =
-            parse_safe_relative_path("patch.json base_file", diff.effective_base_file())?;
+        let base_relative = parse_patch_entry_path(
+            "patch.json base_file",
+            diff.effective_base_file(),
+            dest_root == install_root,
+        )?;
         let base_path = dest_root.join(&base_relative);
         let base_logical = base_relative.to_string_lossy().replace('\\', "/");
         let patch_path = resolve_stage_payload(
@@ -224,7 +232,7 @@ pub fn get_patch_recovery_state(
                     source,
                 }
             })?)?;
-        let base = parse_safe_relative_path("patch.json vfs_base_path", &manifest.vfs_base_path)?;
+        let base = resolve_patch_base_path(&manifest.vfs_base_path, None)?;
         let dest_root = install_root.join(base);
         let mut missing = Vec::new();
         for entry in &manifest.files {

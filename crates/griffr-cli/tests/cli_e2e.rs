@@ -810,6 +810,74 @@ fn every_command_surface_has_a_working_help_contract() {
 }
 
 #[test]
+fn manifest_update_uses_official_deletes_without_inferring_obsolete_files() {
+    let temp = TempDir::new().unwrap();
+    for with_list in [true, false] {
+        let mut v1 = ReleaseFixture::new(temp.path(), "1.0.0", "deletev1", "delete-v1.zip", b"old");
+        let mut v2 = ReleaseFixture::new(temp.path(), "1.1.0", "deletev2", "delete-v2.zip", b"new");
+        for name in ["listed.bin", "unlisted.bin"] {
+            v1.files.insert(name.into(), b"old".to_vec());
+        }
+        let manifest = v1
+            .files
+            .iter()
+            .map(|(path, bytes)| {
+                json!({"path":path,"md5":md5_hex(bytes),"size":bytes.len()}).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        v1.game_files = encrypt_game_files(manifest.as_bytes()).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (path, bytes) in &v2.files {
+            zip.start_file(path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        if with_list {
+            zip.start_file("delete_files.txt", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"listed.bin\n").unwrap();
+        }
+        zip.finish()
+            .map(|file| v2.archive = file.into_inner())
+            .unwrap();
+        let server = FixtureServer::start(v1.clone(), v2.clone(), ResourceFixture::new());
+        let install = temp.path().join(if with_list {
+            "with-list"
+        } else {
+            "without-list"
+        });
+        for (path, bytes) in &v1.files {
+            let dest = install.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(dest, bytes).unwrap();
+        }
+        fs::write(install.join("game_files"), &v1.game_files).unwrap();
+        fs::write(install.join("config.ini"), &v1.config_ini).unwrap();
+        fs::write(install.join("user.bin"), b"keep").unwrap();
+        // Old hash mismatch does not override the official delete intent.
+        fs::write(install.join("listed.bin"), b"modified").unwrap();
+        server.select_v2();
+        let mut update = args(&[
+            "--verbose",
+            "update",
+            "--resources",
+            "package-only",
+            "--gateway",
+            &server.base,
+        ]);
+        push_path(&mut update, "--path", &install);
+        let output = command(update);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Using target-manifest update"));
+        assert_eq!(fs::read(install.join("core.bin")).unwrap(), b"new");
+        assert_eq!(install.join("listed.bin").exists(), !with_list);
+        assert_eq!(fs::read(install.join("unlisted.bin")).unwrap(), b"old");
+        assert_eq!(fs::read(install.join("user.bin")).unwrap(), b"keep");
+        assert!(!install.join("delete_files.txt").exists());
+    }
+}
+
+#[test]
 fn local_launcher_service_drives_install_repair_stage_update_and_uninstall() {
     let temp = TempDir::new().expect("test tempdir");
     let v1 = ReleaseFixture::new(
@@ -1402,4 +1470,57 @@ fn resource_index_cipher_fixture_round_trips() {
         .as_bytes(),
         plaintext
     );
+}
+
+#[test]
+fn persistent_resource_sync_on_installed_fixture() {
+    let temp = TempDir::new().unwrap();
+    let v1 = ReleaseFixture::new(temp.path(), "1.0.0", "e2ev1", "v1.zip", b"old");
+    let v2 = ReleaseFixture::new(temp.path(), "1.1.0", "e2ev2", "v2.zip", b"new");
+    let resources = ResourceFixture::new();
+    let server = FixtureServer::start(v1, v2.clone(), resources.clone());
+    server.select_v2();
+    for mode in ["--verbose", "--quiet"] {
+        let install = temp.path().join(mode.trim_start_matches('-'));
+        fs::create_dir_all(&install).unwrap();
+        for (path, bytes) in &v2.files {
+            let dest = install.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(dest, bytes).unwrap();
+        }
+        fs::write(install.join("config.ini"), &v2.config_ini).unwrap();
+        fs::write(install.join("game_files"), &v2.game_files).unwrap();
+        eprintln!("PERSISTENT_FIXTURE mode={mode} start");
+        let status = Command::new(griffr_exe())
+            .args([
+                mode,
+                "resources",
+                "sync",
+                "--allow-download",
+                "--file-set",
+                "initial",
+                "--gateway",
+                &server.base,
+            ])
+            .arg("--path")
+            .arg(&install)
+            .env("NO_COLOR", "1")
+            .env(
+                "RUST_LOG",
+                "warn,griffr=debug,griffr_runtime=debug,griffr_hypergryph_api=debug",
+            )
+            .status()
+            .unwrap();
+        assert!(status.success(), "resources sync {mode}: {status}");
+        assert_eq!(
+            fs::read(
+                install
+                    .join("Endfield_Data/Persistent")
+                    .join(resources.file_name)
+            )
+            .unwrap(),
+            resources.file
+        );
+        eprintln!("PERSISTENT_FIXTURE mode={mode} passed");
+    }
 }

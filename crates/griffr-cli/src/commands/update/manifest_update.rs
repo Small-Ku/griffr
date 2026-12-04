@@ -5,20 +5,20 @@ use griffr_hypergryph_api::types::{GameFileEntry, GetLatestGameResponse};
 use griffr_runtime::task_pool::TaskPoolRunner;
 use griffr_runtime::{
     ensure_manifest_delta_with_pool, is_launcher_metadata_path, is_resource_baseline_path,
-    remove_blocking_obsolete_game_files, remove_obsolete_game_files, ContentPlan,
-    FileMaterializationConfig, LocalInstall, ProgressLane,
+    ContentPlan, FileMaterializationConfig, LocalInstall, ProgressLane,
 };
 
 use crate::progress::CountAndByteProgress;
 use crate::ui;
 use crate::GlobalOptions;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn update_via_manifest(
     local: &LocalInstall,
     version_info: &GetLatestGameResponse,
     content_plan: &ContentPlan,
     source_roots: &[PathBuf],
-    current_manifest: &[GameFileEntry],
+    committed_baseline: Option<&[GameFileEntry]>,
     force_copy: bool,
     opts: &GlobalOptions,
     task_pool_runner: &mut TaskPoolRunner,
@@ -28,25 +28,19 @@ pub(super) async fn update_via_manifest(
         .as_ref()
         .context("No full package information available for manifest update")?;
     let target_manifest = content_plan.core_game_entries();
-    let current_manifest = current_manifest
-        .iter()
-        .filter(|entry| {
-            !is_launcher_metadata_path(&entry.path) && !is_resource_baseline_path(&entry.path)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let committed_baseline = committed_baseline.map(|entries| {
+        entries
+            .iter()
+            .filter(|entry| {
+                !is_launcher_metadata_path(&entry.path) && !is_resource_baseline_path(&entry.path)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    });
     opts.verbose(format!(
         "Applying manifest update with {} compatible reuse source(s)",
         source_roots.len()
     ));
-    let early_cleanup = remove_blocking_obsolete_game_files(
-        &local.install_path,
-        &current_manifest,
-        &target_manifest,
-        task_pool_runner,
-    )
-    .await
-    .context("Failed to prepare file/directory transitions for manifest update")?;
 
     let ensure_progress = CountAndByteProgress::new(
         "update.ensure_files",
@@ -60,7 +54,7 @@ pub(super) async fn update_via_manifest(
     let ensured = ensure_manifest_delta_with_pool(
         &local.install_path,
         &pkg.file_path,
-        &current_manifest,
+        committed_baseline.as_deref(),
         &target_manifest,
         &FileMaterializationConfig {
             allow_copy_fallback: force_copy,
@@ -87,20 +81,5 @@ pub(super) async fn update_via_manifest(
         );
     }
 
-    let cleanup = remove_obsolete_game_files(
-        &local.install_path,
-        &current_manifest,
-        &target_manifest,
-        task_pool_runner,
-    )
-    .await
-    .context("Failed to remove files absent from the target manifest")?;
-    ui::print_info(format!(
-        "Obsolete launcher-owned files: removed={} retained_modified={}",
-        early_cleanup
-            .removed_files
-            .saturating_add(cleanup.removed_files),
-        cleanup.retained_modified_files
-    ));
     Ok(())
 }

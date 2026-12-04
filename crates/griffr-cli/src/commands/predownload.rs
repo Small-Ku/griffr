@@ -281,6 +281,15 @@ pub async fn fetch(
 }
 
 pub async fn resume(path: PathBuf, opts: GlobalOptions) -> Result<()> {
+    let mut runner = TaskPoolRunner::new(opts.task_pool_config())?;
+    resume_with_pool(path, opts, &mut runner).await
+}
+
+pub(super) async fn resume_with_pool(
+    path: PathBuf,
+    opts: GlobalOptions,
+    task_pool_runner: &mut TaskPoolRunner,
+) -> Result<()> {
     let local = detect_local_install(&path).await?;
     let game_id = local.require_known_game()?;
     let region_id = local.require_known_region()?;
@@ -340,8 +349,6 @@ pub async fn resume(path: PathBuf, opts: GlobalOptions) -> Result<()> {
         install_root.display()
     ));
 
-    let task_pool_cfg = opts.task_pool_config();
-    let mut task_pool_runner = TaskPoolRunner::new(task_pool_cfg)?;
     let progress = ArchiveProgress::new("predownload.resume", opts.verbose);
     let verify_lane = ProgressLane::ARCHIVE_VERIFY;
     let download_lane = ProgressLane::ARCHIVE_DOWNLOAD;
@@ -365,6 +372,11 @@ pub async fn resume(path: PathBuf, opts: GlobalOptions) -> Result<()> {
     progress_session.finish();
     progress.finish();
 
+    let failed_graph_nodes = result
+        .metrics
+        .graph
+        .failed_nodes
+        .saturating_add(result.metrics.graph.cancelled_nodes);
     let failures = result
         .outcomes
         .into_iter()
@@ -381,8 +393,14 @@ pub async fn resume(path: PathBuf, opts: GlobalOptions) -> Result<()> {
         );
     }
 
+    if failed_graph_nodes > 0 {
+        anyhow::bail!(
+            "Local patch resume has {failed_graph_nodes} failed or cancelled graph node(s)"
+        );
+    }
+
     ui::print_success(
-        "Local extracted patch state resumed; run update or verify --repair to finish the target check",
+        "Local extracted patch state resumed; target integrity still needs verification",
     );
     Ok(())
 }

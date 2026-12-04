@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -31,6 +31,7 @@ fn collect_archive_result(
     outcomes: Vec<TaskOutcome>,
     expected_files: &BTreeMap<String, GameFileEntry>,
     failure_label: &str,
+    failed_graph_nodes: usize,
 ) -> Result<ArchiveRunResult> {
     let mut modified_paths = BTreeSet::new();
     let mut verified_paths = BTreeMap::<String, ArtifactProof>::new();
@@ -39,6 +40,9 @@ fn collect_archive_result(
         match event {
             TaskOutcome::Changed { path } => {
                 modified_paths.insert(path);
+            }
+            TaskOutcome::ArchiveCheck { report, .. } => {
+                modified_paths.extend(report.delegated_entries);
             }
             TaskOutcome::Committed { proof }
                 if expected_files.contains_key(
@@ -61,10 +65,61 @@ fn collect_archive_result(
             failures.join(", ")
         );
     }
+    if failed_graph_nodes > 0 {
+        anyhow::bail!("{failure_label} has {failed_graph_nodes} failed or cancelled graph node(s)");
+    }
     Ok(ArchiveRunResult {
         modified_paths: modified_paths.into_iter().collect(),
         verified_paths: verified_paths.into_values().collect(),
     })
+}
+
+/// Read the compatible patch's delete list without selecting its payload.
+pub(super) fn read_patch_delete_paths(
+    patch: &griffr_hypergryph_api::types::PatchInfo,
+    install_path: &Path,
+    task_pool_runner: &mut TaskPoolRunner,
+) -> Result<Vec<PathBuf>> {
+    let groups = plan_archive_groups(&patch.patches, &griffr_archives_path(install_path))?;
+    let expected = groups.len();
+    let tasks = groups
+        .into_iter()
+        .map(|group| Task::OpenArchive {
+            action: griffr_runtime::task_pool::ArchiveAction::ReadDeleteList,
+            base_name: group.base_name,
+            source: ArchiveSource::Remote(group.parts),
+            dest: install_path.to_path_buf(),
+            retention: ArchiveRetention::Ephemeral,
+            password: patch.cd_key.clone(),
+            patch_options: Default::default(),
+            expected_files: Default::default(),
+            excluded_commit_paths: Default::default(),
+        })
+        .collect();
+    let result = task_pool_runner.run_batch(tasks, TaskProgress::disabled())?;
+    let mut paths = Vec::new();
+    let mut lists = 0;
+    for outcome in result.outcomes {
+        match outcome {
+            TaskOutcome::ArchiveDeletes { paths: list } => {
+                paths.extend(list);
+                lists += 1;
+            }
+            TaskOutcome::Failed { path, reason } => {
+                anyhow::bail!("Failed to read official delete list for {path}: {reason}");
+            }
+            _ => {}
+        }
+    }
+    if result.metrics.graph.failed_nodes != 0
+        || result.metrics.graph.cancelled_nodes != 0
+        || lists != expected
+    {
+        anyhow::bail!(
+            "Official delete list read did not finish ({lists}/{expected} archive groups)"
+        );
+    }
+    Ok(paths)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -132,6 +187,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
                 .collect::<Vec<_>>();
             archive_nodes.push(graph.add_task(
                 Task::OpenArchive {
+                    action: griffr_runtime::task_pool::ArchiveAction::Extract,
                     base_name: group.base_name.clone(),
                     source: ArchiveSource::Local(
                         group.parts.iter().map(|part| part.dest.clone()).collect(),
@@ -208,16 +264,11 @@ pub(super) async fn download_and_extract_archives_from_dir(
             .graph
             .failed_nodes
             .saturating_add(result.metrics.graph.cancelled_nodes);
-        if failed_graph_nodes > 0 {
-            anyhow::bail!(
-                "Predownload archive DAG has {} failed or cancelled graph node(s)",
-                failed_graph_nodes
-            );
-        }
         return collect_archive_result(
             result.outcomes,
             expected_files.as_ref(),
             "Predownload archive DAG",
+            failed_graph_nodes,
         );
     }
 
@@ -242,6 +293,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
     for group in archive_groups {
         opts.verbose(format!("queued archive state-machine {}", group.base_name));
         archive_nodes.push(graph.add_root(Task::OpenArchive {
+            action: griffr_runtime::task_pool::ArchiveAction::Extract,
             base_name: group.base_name,
             source: ArchiveSource::Remote(group.parts),
             dest: install_path.to_path_buf(),
@@ -314,16 +366,11 @@ pub(super) async fn download_and_extract_archives_from_dir(
         .graph
         .failed_nodes
         .saturating_add(result.metrics.graph.cancelled_nodes);
-    if failed_graph_nodes > 0 {
-        anyhow::bail!(
-            "Update archive work has {} failed or cancelled graph node(s)",
-            failed_graph_nodes
-        );
-    }
     collect_archive_result(
         result.outcomes,
         expected_files.as_ref(),
         "Update archive work",
+        failed_graph_nodes,
     )
 }
 
@@ -371,5 +418,57 @@ pub(super) async fn validate_patch_target(exe_name: &Path, install_path: &Path) 
         }
         Err(error) => Err(error)
             .with_context(|| format!("Failed to stat patch target {}", expected_exe.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_result_includes_delegated_paths_in_integrity_selection() {
+        let report = griffr_runtime::PatchCheckReport {
+            archive_uncompressed_bytes: 0,
+            planned_extract_bytes: 0,
+            estimated_final_growth_bytes: 0,
+            estimated_install_peak_bytes: 0,
+            estimated_vfs_peak_bytes: 0,
+            estimated_work_bytes: 0,
+            available_install_bytes: None,
+            available_vfs_bytes: None,
+            available_work_bytes: None,
+            patch_entries: 1,
+            delegated_entries: vec!["data/streamingassets/vfs/missing".into()],
+            delete_entries: 0,
+        };
+        let result = collect_archive_result(
+            vec![TaskOutcome::ArchiveCheck {
+                path: "patch".into(),
+                report,
+            }],
+            &BTreeMap::new(),
+            "update",
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.modified_paths, ["data/streamingassets/vfs/missing"]);
+    }
+
+    #[test]
+    fn archive_result_preserves_failure_reason() {
+        let failure = TaskOutcome::Failed {
+            path: "patch.zip".into(),
+            reason: "invalid manifest base".into(),
+        };
+        let error =
+            collect_archive_result(vec![failure], &BTreeMap::new(), "Update archive work", 1)
+                .unwrap_err();
+        assert!(error.to_string().contains("invalid manifest base"));
+        assert!(error.to_string().contains("patch.zip"));
+        let error = collect_archive_result(Vec::new(), &BTreeMap::new(), "Update archive work", 1)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("1 failed or cancelled graph node(s)"));
     }
 }

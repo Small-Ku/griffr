@@ -160,6 +160,7 @@ impl TaskProgressReducer {
             WorkerEvent::Retried { .. } => {}
             WorkerEvent::Outcome(
                 super::super::types::TaskOutcome::ArchiveCheck { .. }
+                | super::super::types::TaskOutcome::ArchiveDeletes { .. }
                 | super::super::types::TaskOutcome::Changed { .. }
                 | super::super::types::TaskOutcome::Failed { .. },
             ) => {}

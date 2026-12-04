@@ -277,6 +277,7 @@ pub(super) async fn install_hypergryph(
         let mut archive_nodes = Vec::with_capacity(archive_groups.len());
         for group in archive_groups {
             archive_nodes.push(graph.add_root(Task::OpenArchive {
+                action: griffr_runtime::task_pool::ArchiveAction::Extract,
                 base_name: group.base_name,
                 source: ArchiveSource::Remote(group.parts),
                 dest: install_path.clone(),

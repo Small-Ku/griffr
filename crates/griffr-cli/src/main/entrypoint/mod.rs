@@ -254,6 +254,7 @@ pub(crate) async fn run() -> Result<()> {
                 griffr_runtime::PatchApplyOptions {
                     work_dir,
                     external_asset_root,
+                    ..Default::default()
                 },
                 opts,
             )

@@ -67,6 +67,9 @@ impl WorkerEvent {
 
 #[derive(Debug, Clone)]
 pub enum TaskOutcome {
+    ArchiveDeletes {
+        paths: Vec<std::path::PathBuf>,
+    },
     ArchiveCheck {
         path: String,
         report: PatchCheckReport,

@@ -8,7 +8,7 @@ This document describes the forward-only patch step implemented in `griffr-runti
 
 A patch archive can contain standard replacements and a VFS payload (`patch.json`, `vfs_files/`, and `delete_files.txt`).
 
-*   **Normalization:** Path fields (`local_path`, `base_file_path`, `patch_path`) normalize to defaults if empty.
+*   **Normalization:** An empty vfs_base_path denotes the install root. It cannot select external asset relocation. Root-relative entries cannot use private state, launcher metadata, or patch control paths. Path fields (`local_path`, `base_file_path`, `patch_path`) normalize to defaults if empty.
 *   **Safety:** Paths containing drive prefixes, absolute indicators, or parent directory traversals (`..`) are rejected during deserialization.
 
 ---
@@ -25,7 +25,7 @@ A patch archive can contain standard replacements and a VFS payload (`patch.json
 
 Before mutating the installation:
 1.  Validates entry paths and checks for duplicates.
-2.  Probes final outputs and candidate HDiff bases, then selects exactly one source per entry.
+2.  Probes final outputs and candidate HDiff bases, then selects one source per deliverable entry. If an entry has no usable source, an update with final verification enabled may delegate its install-relative path to the authoritative ContentPlan. Standalone patch checks and apply without that authority fail for unavailable entries.
 3.  Builds a source-directed extraction set containing ordinary top-level files, deferred markers, and only the selected local/HDiff payloads.
 4.  Simulates disk space for that selected extraction set, patch output waves, staging, and deletions.
 5.  Saves the selected sources to `.griffr/patch/plan.json` before any archive entry changes the installation.
@@ -41,15 +41,17 @@ Rollbacks are not supported. The patch runs forward:
 
 1.  Write `.griffr/patch/plan.json`.
 2.  Extract only selected patch payloads to private staging. Validate selected HDiff headers and their old/new sizes before direct archive commits. Unused alternate diffs and payloads for already-valid outputs are skipped entirely.
-3.  Extract ordinary top-level files to private temporary paths, verify them, and commit each file immediately. Deferred markers such as `config.ini` remain private.
+3.  Extract ordinary top-level files to private temporary paths, verify them, and commit each file immediately. In a command-level update, the outer transaction excludes launcher metadata (config.ini, game_files, package_files) from the patch archive and owns their final synchronization. Otherwise deferred markers such as `config.ini` remain private.
 4.  Prepare VFS folder/links and move deferred markers to `.griffr/patch/deferred`.
 5.  Remove files marked for deletion unless they remain active patch bases.
-6.  Apply each patch entry as a DAG node. Local payloads are verified before destination replacement; HDiff outputs are generated to temporary paths, verified, and atomically renamed. Each entry returns an `ArtifactProof`; an already-correct output returns an `Existing` proof without reporting a mutation.
+6.  After extraction completes, the persisted patch plan owns staging until successful cleanup or explicit recovery discard; cancellation of an archive cleanup node cannot remove payloads still needed by independent entries. Apply each patch entry as a DAG node. Local payloads are verified before destination replacement; HDiff outputs are generated to temporary paths, verified, and atomically renamed. Each entry returns an `ArtifactProof`; an already-correct output returns an `Existing` proof without reporting a mutation.
 7.  Delete a base file after all of its consumer nodes finish.
 8.  Apply remaining deletes and clean the payload staging tree.
-9.  Atomically commit deferred markers and remove the private patch plan and deferred data.
+9.  Atomically commit deferred markers and remove the private patch plan and deferred data. Run the update resource ensure tasks after the patch finishes so they cannot replace a base that another HDiff still reads. Include delegated paths in the final integrity check; the resource index or target game manifest determines the required content. For a command-level update, launcher metadata remains owned by the outer integrity closure, with config.ini committed last. When a persisted patch is resumed successfully and the target release still matches, proceed to that closure without replaying the archive.
 
 ---
+
+When an applicable patch is not selected for payload delivery, the update reads only its official delete list through the archive range DAG. It checks paths against the target ContentPlan before materializing files, retains unlisted paths, and preserves new target descendants on replay. Without an applicable list, no obsolete paths are inferred from the old manifest. The control-only deletion route rejects linked paths instead of following external asset links.
 
 ## 5. Entry DAG
 

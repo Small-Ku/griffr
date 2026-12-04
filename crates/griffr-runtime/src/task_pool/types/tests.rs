@@ -360,6 +360,7 @@ fn archive_work_drop_removes_abandoned_staging() {
         crate::PatchApplyOptions::default(),
         std::sync::Arc::new(std::collections::BTreeMap::new()),
         std::sync::Arc::new(std::collections::BTreeSet::new()),
+        crate::task_pool::ArchiveAction::Extract,
     )
     .unwrap();
     *work.prepared.lock().unwrap() = Some(PreparedArchive {
@@ -396,6 +397,7 @@ fn retained_remote_archive_requires_one_descriptor_per_volume() {
         crate::PatchApplyOptions::default(),
         std::sync::Arc::new(std::collections::BTreeMap::new()),
         std::sync::Arc::new(std::collections::BTreeSet::new()),
+        crate::task_pool::ArchiveAction::Extract,
     )
     .unwrap_err();
 

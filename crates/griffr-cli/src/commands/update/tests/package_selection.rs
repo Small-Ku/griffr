@@ -128,7 +128,7 @@ fn dry_run_plan_reports_manifest_reuse_without_archive_selection() {
     assert!(!lines.iter().any(|line| line.contains("archive parts")));
     assert!(lines
         .iter()
-        .any(|line| line.contains("previous-manifest-owned files")));
+        .any(|line| line.contains("read the compatible patch delete list")));
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub mod workload;
 
 pub use archive_plan::{plan_archive_groups, ArchiveGroup};
 pub use download::{download_and_discard, StreamingDownloadReport};
+pub use fs_ops::apply_update_delete_paths;
 pub use graph::{NodeId, NodeState, TaskGraph, TaskGraphBuilder, TaskGraphSummary};
 pub use scheduler::{
     run_task_graph, run_task_graph_with_progress, run_tasks, run_tasks_with_progress,
@@ -21,7 +22,7 @@ pub fn storage_volume_key(path: impl AsRef<std::path::Path>) -> String {
     fs_ops::storage_volume_group_key(path.as_ref())
 }
 pub use types::{
-    archive_expected_files, AdmissionBlockReason, ArchivePart, ArchiveRangePriority,
+    archive_expected_files, AdmissionBlockReason, ArchiveAction, ArchivePart, ArchiveRangePriority,
     ArchiveRetention, ArchiveSource, DownloadResumeState, FileEnsureTask, FinalFileRef,
     GlobalCapacityMetrics, ResourceOccupancy, ResourceOccupancyAction, SchedulerCompletion,
     SchedulerDecision, SchedulerNetworkClass, SchedulerResourceDemand, SchedulerRunClass,

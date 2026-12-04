@@ -26,9 +26,3 @@ pub struct FileEnsureSummary {
     pub issues: Vec<FileIssue>,
     pub verified_artifacts: Vec<ArtifactProof>,
 }
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ObsoleteFileCleanupSummary {
-    pub removed_files: usize,
-    pub retained_modified_files: usize,
-}

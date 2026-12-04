@@ -216,7 +216,17 @@ pub(crate) fn run_read_archive_index(
     }
     let extractor = MultiVolumeExtractor::from_layout(work.layout.clone());
     match extractor.read_archive_index(&directory) {
-        Ok(archive_index) => {
+        Ok(mut archive_index) => {
+            if work.reads_delete_list() {
+                // Fetch only the delete list, not patch.json or game payloads.
+                let delete_index = archive_index
+                    .entry_indices
+                    .get(crate::DELETE_FILES_MANIFEST_NAME)
+                    .copied();
+                archive_index
+                    .control_indices
+                    .retain(|index| Some(*index) == delete_index);
+            }
             let archive_index = Arc::new(archive_index);
             if work.repair_target().is_some() {
                 return match super::repair::finish_archive_repair_index(work.clone(), archive_index)
@@ -247,6 +257,19 @@ pub(crate) fn run_read_archive_controls(
 ) -> TaskRun {
     let extractor = MultiVolumeExtractor::from_layout(work.layout.clone());
     match extractor.read_control_payloads(&archive_index, work.password.as_deref()) {
+        Ok(archive_index) if work.reads_delete_list() => {
+            match crate::task_pool::fs_ops::parse_delete_files_manifest(
+                archive_index.delete_manifest.as_deref().unwrap_or_default(),
+            ) {
+                Ok(paths) => {
+                    let _ = event_tx.send(WorkerEvent::Outcome(
+                        crate::task_pool::TaskOutcome::ArchiveDeletes { paths },
+                    ));
+                    TaskRun::succeeded()
+                }
+                Err(error) => fail_archive_work(&work, error),
+            }
+        }
         Ok(archive_index) => super::extract::run_plan_archive_extraction(
             work,
             Arc::new(archive_index),

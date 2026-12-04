@@ -26,7 +26,7 @@ This design uses six code stages followed by packaging metadata.
 ## 4. Peak Space and Forward Commit
 
 - Patch plans calculate per-volume peak space for selected local and HDiff payloads before extraction starts.
-- Full archives omit VFS and launcher metadata paths from extraction plans, ensuring single-writer ownership.
+- Full archives omit VFS paths owned by independent file tasks. Both full and patch archives omit transaction-owned launcher metadata, ensuring single-writer ownership.
 - Extraction shards verify and commit files inline, releasing staging space immediately without holding a full second installation.
 - Deferred controls (`delete_files.txt`) remain private until all payload shards succeed, when `FinishArchive` publishes them.
 - Successful destination checks pass to fallback integrity passes to skip re-verifying proven manifest entries.
@@ -68,6 +68,7 @@ This design uses six code stages followed by packaging metadata.
 - Ordinary updates compare the locally committed `game_files` manifest with the target manifest before scheduling destination checks.
 - Entries whose normalized path, expected MD5, and expected size are unchanged use a metadata-only existence/size check. They are not re-read solely to prove the same content expectation again.
 - New entries and entries whose expected MD5 or size changed retain the strong MD5 destination check and the same verified repair/materialization fallback.
+- The optional committed baseline is supplied only for a normal update. If an install change was already pending when update started, the locally stored manifest is not a trusted committed baseline. Manifest-driven recovery uses strong destination checks for every core entry; archive-driven recovery checks the full game-file closure using current-batch artifact proofs where available.
 - Explicit `verify` and repair paths remain full integrity audits; this optimization is scoped to normal updates whose old and target canonical manifests agree about an entry.
 - The split mirrors the observed YoStar launcher behavior documented in [`API_YOSTAR.md`](API_YOSTAR.md): normal updates trust unchanged manifest identity plus file metadata, while full repair hashes every desired file. Griffr remains stricter for newly produced content by hashing it before atomic commit.
 
@@ -82,8 +83,9 @@ This design uses six code stages followed by packaging metadata.
 ## 10. Patch Archives as Group Delivery Candidates
 
 - `Patch` and `Full` are archive package kinds, not update identities. A normal update remains defined by the old and target manifests.
-- A compatible official patch can compete as one group-level delivery candidate when no reuse source is available. Its declared transfer bytes are compared with the changed-file direct-transfer upper bound and the declared full-package transfer.
+- A compatible official patch can compete as one group-level delivery candidate when no reuse source is available. Compare its declared compressed part bytes with the changed-file direct-transfer upper bound and the declared full-package transfer. The estimate combines game manifests with committed and target resource claims. Resource claims override package claims at the same logical path, which is counted once.
 - If the patch does not beat those bounds, the manifest route stays active and its per-file planner may independently choose reuse, ZIP ranges, or direct files.
+- For Hypergryph updates, deletion intent comes from the applicable official patch delete_files.txt, not the difference between game manifests. Manifest and full-package delivery read this control entry through the existing archive range DAG before materialization, without selecting the patch payload. When no applicable list exists, extra paths remain. Required outputs, launcher metadata and private state are protected; unresolved file/directory conflicts fail rather than recursively removing unlisted contents. Patch apply retains its existing base-consumer deletion dependencies.
 - Explicit `--full-package`, staged predownload application, and archive-only fallback still select an archive package directly because those workflows explicitly require archive semantics.
 - This keeps `pre_patch` useful for preloading while avoiding the previous `patch exists => patch pipeline` rule for ordinary updates.
 

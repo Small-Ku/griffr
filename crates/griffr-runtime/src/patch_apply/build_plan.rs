@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::download::extractor::ArchiveIndex;
@@ -12,6 +12,7 @@ use crate::{
     PATCH_MANIFEST_NAME, PATCH_STAGE_DIR,
 };
 
+use super::plan::{parse_patch_entry_path, resolve_patch_base_path};
 use super::{
     available_space, read_asset_storage_layout, space_use::simulate_space_peaks, PatchApplyOptions,
     PatchCheckReport, PatchPlan, PlannedPatchEntry, PlannedPatchSource,
@@ -196,13 +197,16 @@ fn build_patch_plan(
     archive_index: &ArchiveIndex,
     options: &PatchApplyOptions,
 ) -> Result<(PatchPlan, PatchCheckReport)> {
+    let mut strict_options = options.clone();
+    strict_options.closure_paths.clear();
     build_patch_plan_with_probe_cache(
         install_root,
         stage_root,
         archive_index,
-        options,
+        &strict_options,
         &VerifiedArtifactCache::default(),
         None,
+        &BTreeSet::new(),
     )
 }
 
@@ -232,8 +236,10 @@ pub(crate) fn plan_patch_probes(
             context: "VFS error: ",
             detail: format!("Patch archive is missing {PATCH_MANIFEST_NAME}"),
         })?;
-    let vfs_base_path =
-        parse_safe_relative_path("patch.json vfs_base_path", manifest.vfs_base_path.trim())?;
+    let vfs_base_path = resolve_patch_base_path(
+        &manifest.vfs_base_path,
+        options.external_asset_root.as_deref(),
+    )?;
     let logical_vfs_destination = install_root.join(&vfs_base_path);
     let vfs_destination = options
         .external_asset_root
@@ -242,7 +248,11 @@ pub(crate) fn plan_patch_probes(
 
     let mut artifacts = BTreeSet::new();
     for entry in &manifest.files {
-        let relative = parse_safe_relative_path("patch.json file name", &entry.name)?;
+        let relative = parse_patch_entry_path(
+            "patch.json file name",
+            &entry.name,
+            manifest.vfs_base_path.is_empty(),
+        )?;
         let existing_path = if options.external_asset_root.is_some() {
             logical_vfs_destination.join(&relative)
         } else {
@@ -256,8 +266,11 @@ pub(crate) fn plan_patch_probes(
         });
         if entry.effective_local_path().is_none() {
             for diff in &entry.patch {
-                let base_relative =
-                    parse_safe_relative_path("patch.json base_file", diff.effective_base_file())?;
+                let base_relative = parse_patch_entry_path(
+                    "patch.json base_file",
+                    diff.effective_base_file(),
+                    manifest.vfs_base_path.is_empty(),
+                )?;
                 artifacts.insert(PatchArtifactProbe {
                     path: logical_vfs_destination.join(&base_relative),
                     logical_path: base_relative.to_string_lossy().replace('\\', "/"),
@@ -284,6 +297,7 @@ pub(crate) fn build_patch_plan_with_probe_cache(
     options: &PatchApplyOptions,
     verification_cache: &VerifiedArtifactCache,
     measured_relocation_bytes: Option<u64>,
+    excluded_commit_paths: &BTreeSet<String>,
 ) -> Result<(PatchPlan, PatchCheckReport)> {
     let mut options = options.resolved_for_install(install_root)?;
     if let Some(storage_layout) = read_asset_storage_layout(install_root)? {
@@ -306,8 +320,10 @@ pub(crate) fn build_patch_plan_with_probe_cache(
             context: "VFS error: ",
             detail: format!("Patch archive is missing {PATCH_MANIFEST_NAME}"),
         })?;
-    let vfs_base_path =
-        parse_safe_relative_path("patch.json vfs_base_path", manifest.vfs_base_path.trim())?;
+    let vfs_base_path = resolve_patch_base_path(
+        &manifest.vfs_base_path,
+        options.external_asset_root.as_deref(),
+    )?;
     let logical_vfs_destination = install_root.join(&vfs_base_path);
     let vfs_destination = options
         .external_asset_root
@@ -338,9 +354,23 @@ pub(crate) fn build_patch_plan_with_probe_cache(
         }
     }
     let delete_paths =
-        parse_delete_files_manifest(archive_index.delete_manifest.as_deref().unwrap_or_default())?;
+        parse_delete_files_manifest(archive_index.delete_manifest.as_deref().unwrap_or_default())?
+            .into_iter()
+            .filter(|relative| {
+                !excluded_commit_paths
+                    .contains(&normalized_archive_path(relative).to_ascii_lowercase())
+            })
+            .collect::<Vec<_>>();
     let delete_set = delete_paths.iter().cloned().collect::<BTreeSet<_>>();
-    let archive_entries = &archive_index.entries;
+    // Use the actual extraction set for deferred commits and capacity estimates.
+    // Excluded paths belong to the outer transaction, not the patch plan.
+    let selected_archive_entries = archive_index
+        .entries
+        .iter()
+        .filter(|(name, _)| !excluded_commit_paths.contains(&name.to_ascii_lowercase()))
+        .map(|(name, size)| (name.clone(), *size))
+        .collect::<BTreeMap<_, _>>();
+    let archive_entries = &selected_archive_entries;
     let top_level_growth = archive_entries
         .iter()
         .filter_map(|(name, size)| {
@@ -352,11 +382,13 @@ pub(crate) fn build_patch_plan_with_probe_cache(
             Some(size.saturating_sub(existing))
         })
         .sum::<u64>();
-    let (entries, final_delta) = select_patch_entries(
+    let (entries, final_delta, delegated_entries) = select_patch_entries(
         manifest,
         &logical_vfs_destination,
         &vfs_destination,
         verification_cache,
+        &vfs_base_path,
+        &options.closure_paths,
         |path| archive_entries.contains_key(&normalized_archive_path(path)),
         |path| path,
     )?;
@@ -364,14 +396,19 @@ pub(crate) fn build_patch_plan_with_probe_cache(
     let logical_outputs = entries
         .iter()
         .map(|entry| {
-            install_root
-                .join(&vfs_base_path)
-                .join(Path::new(&entry.name))
+            crate::normalize_logical_path(&normalized_archive_path(
+                &vfs_base_path.join(&entry.name),
+            ))
         })
+        .chain(delegated_entries.iter().cloned())
         .collect::<BTreeSet<_>>();
     let conflicting_deletes = delete_paths
         .iter()
-        .filter(|relative| logical_outputs.contains(&install_root.join(relative)))
+        .filter(|relative| {
+            logical_outputs.contains(&crate::normalize_logical_path(&normalized_archive_path(
+                relative,
+            )))
+        })
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>();
     if !conflicting_deletes.is_empty() {
@@ -470,6 +507,7 @@ pub(crate) fn build_patch_plan_with_probe_cache(
         available_vfs_bytes,
         available_work_bytes,
         patch_entries: plan.entries.len(),
+        delegated_entries,
         delete_entries: plan.delete_paths.len(),
     };
     Ok((plan, report))
@@ -480,22 +518,33 @@ fn select_patch_entries(
     logical_vfs_destination: &Path,
     vfs_destination: &Path,
     verification_cache: &VerifiedArtifactCache,
+    vfs_base_path: &Path,
+    closure_paths: &BTreeSet<String>,
     payload_exists: impl Fn(&Path) -> bool,
     payload_relative: impl Fn(PathBuf) -> PathBuf,
-) -> Result<(Vec<PlannedPatchEntry>, i128)> {
+) -> Result<(Vec<PlannedPatchEntry>, i128, Vec<String>)> {
     let mut entries = Vec::with_capacity(manifest.files.len());
     let mut missing = Vec::new();
+    let mut delegated = Vec::new();
     let mut final_delta: i128 = 0;
 
     for entry in &manifest.files {
-        let relative = parse_safe_relative_path("patch.json file name", &entry.name)?;
+        let relative = parse_patch_entry_path(
+            "patch.json file name",
+            &entry.name,
+            manifest.vfs_base_path.is_empty(),
+        )?;
         let destination = vfs_destination.join(&relative);
         let logical_destination = logical_vfs_destination.join(&relative);
         let logical = relative.to_string_lossy().replace('\\', "/");
         let existing_path = &logical_destination;
         let existing_size = metadata_len(existing_path);
-        final_delta += i128::from(entry.size) - i128::from(existing_size);
-
+        let closure_path =
+            crate::normalize_logical_path(&normalized_archive_path(&vfs_base_path.join(&relative)));
+        // Delegation does not make an archive source valid. It only allows
+        // an unavailable source to be omitted when the outer transaction
+        // owns a separate, authoritative repair/verification path.
+        let can_delegate = closure_paths.contains(&closure_path);
         let source = if verification_cache
             .build_issue(existing_path, &logical, &entry.md5, Some(entry.size))
             .is_none()
@@ -504,6 +553,10 @@ fn select_patch_entries(
         } else if let Some(local_path) = entry.effective_local_path() {
             let archive_path = archive_payload_path(PATCH_FILES_STAGE_DIR, local_path)?;
             if !payload_exists(&archive_path) {
+                if can_delegate {
+                    delegated.push(closure_path.clone());
+                    continue;
+                }
                 missing.push(format!(
                     "{} (missing local payload {})",
                     entry.name,
@@ -518,8 +571,11 @@ fn select_patch_entries(
             let mut selected = None;
             let mut failures = Vec::new();
             for diff in &entry.patch {
-                let base_relative =
-                    parse_safe_relative_path("patch.json base_file", diff.effective_base_file())?;
+                let base_relative = parse_patch_entry_path(
+                    "patch.json base_file",
+                    diff.effective_base_file(),
+                    manifest.vfs_base_path.is_empty(),
+                )?;
                 let verified_base = logical_vfs_destination.join(&base_relative);
                 let planned_base = vfs_destination.join(&base_relative);
                 let base_logical = base_relative.to_string_lossy().replace('\\', "/");
@@ -552,6 +608,10 @@ fn select_patch_entries(
             match selected {
                 Some(source) => source,
                 None => {
+                    if can_delegate {
+                        delegated.push(closure_path.clone());
+                        continue;
+                    }
                     missing.push(format!(
                         "{} ({})",
                         entry.name,
@@ -565,6 +625,7 @@ fn select_patch_entries(
                 }
             }
         };
+        final_delta += i128::from(entry.size) - i128::from(existing_size);
         entries.push(PlannedPatchEntry {
             name: logical,
             destination,
@@ -584,7 +645,7 @@ fn select_patch_entries(
         });
     }
 
-    Ok((entries, final_delta))
+    Ok((entries, final_delta, delegated))
 }
 
 pub(crate) fn plan_extracted_patch(install_root: &Path) -> Result<Option<PatchPlan>> {
@@ -603,14 +664,15 @@ pub(crate) fn plan_extracted_patch(install_root: &Path) -> Result<Option<PatchPl
             })
         }
     };
-    let vfs_base_path =
-        parse_safe_relative_path("patch.json vfs_base_path", manifest.vfs_base_path.trim())?;
+    let vfs_base_path = resolve_patch_base_path(&manifest.vfs_base_path, None)?;
     let vfs_destination = install_root.join(&vfs_base_path);
-    let (entries, _) = select_patch_entries(
+    let (entries, _, _) = select_patch_entries(
         &manifest,
         &vfs_destination,
         &vfs_destination,
         &VerifiedArtifactCache::default(),
+        &vfs_base_path,
+        &BTreeSet::new(),
         |path| install_root.join(path).is_file(),
         |path| {
             path.strip_prefix(PATCH_STAGE_DIR)

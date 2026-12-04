@@ -46,6 +46,29 @@ pub fn estimate_manifest_delta(
         })
 }
 
+/// Compare the effective content identities, with resource-index claims
+/// overriding the package manifest at the same logical path.
+pub fn estimate_content_delta(
+    current: &[GameFileEntry],
+    current_resources: &[GameFileEntry],
+    target: &[GameFileEntry],
+    target_resources: &[GameFileEntry],
+) -> ManifestDeltaEstimate {
+    fn effective(game: &[GameFileEntry], resources: &[GameFileEntry]) -> Vec<GameFileEntry> {
+        let mut entries = std::collections::BTreeMap::new();
+        for entry in game.iter().chain(resources) {
+            if !crate::is_launcher_metadata_path(&entry.path) {
+                entries.insert(crate::normalize_logical_path(&entry.path), entry.clone());
+            }
+        }
+        entries.into_values().collect()
+    }
+    estimate_manifest_delta(
+        &effective(current, current_resources),
+        &effective(target, target_resources),
+    )
+}
+
 /// Treats the official patch as one group-level delivery candidate. It wins
 /// only when no zero-network reuse provider is present and its declared
 /// transfer is smaller than both the raw changed-file transfer and a full
@@ -395,6 +418,39 @@ mod tests {
             ManifestDeltaEstimate {
                 changed_files: 2,
                 direct_bytes: 250,
+            }
+        );
+    }
+
+    #[test]
+    fn resource_identity_delta_counts_authoritative_claims_once() {
+        let old_game = vec![
+            game_file("data/StreamingAssets/VFS/a", "aa", 100),
+            game_file("core", "aa", 1),
+        ];
+        let old_resource = vec![game_file("data/StreamingAssets/VFS/a", "bb", 100)];
+        let target_game = vec![
+            game_file("DATA/StreamingAssets/VFS/a", "aa", 100),
+            game_file("data/StreamingAssets/VFS/b", "cc", 300),
+            game_file("core", "cc", 2),
+        ];
+        let target_resource = vec![
+            game_file("data/StreamingAssets/VFS/a", "cc", 120),
+            game_file("data/StreamingAssets/VFS/b", "dd", 400),
+            game_file("data/StreamingAssets/VFS/c", "ee", 500),
+        ];
+        assert_eq!(
+            estimate_content_delta(&old_game, &old_resource, &target_game, &target_resource),
+            ManifestDeltaEstimate {
+                changed_files: 4,
+                direct_bytes: 1022
+            }
+        );
+        assert_eq!(
+            estimate_content_delta(&old_game, &[], &target_game, &[]),
+            ManifestDeltaEstimate {
+                changed_files: 2,
+                direct_bytes: 302
             }
         );
     }

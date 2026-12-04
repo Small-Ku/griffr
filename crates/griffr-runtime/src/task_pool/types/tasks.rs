@@ -544,9 +544,16 @@ pub enum ArchiveSource {
     Local(Vec<PathBuf>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveAction {
+    Extract,
+    ReadDeleteList,
+}
+
 #[derive(Debug, Clone)]
 pub enum Task {
     OpenArchive {
+        action: ArchiveAction,
         base_name: String,
         source: ArchiveSource,
         dest: PathBuf,

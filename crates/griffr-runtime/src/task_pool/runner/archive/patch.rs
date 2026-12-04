@@ -293,7 +293,6 @@ pub(crate) fn run_clean_patch_apply(
     let Some(archive) = archive else {
         return TaskRun::succeeded();
     };
-    archive.prepared.lock().unwrap().take();
     let mut expansion = GraphExpansion::new();
     match expansion.add_root_with_tokens(
         Task::CleanupArchive {

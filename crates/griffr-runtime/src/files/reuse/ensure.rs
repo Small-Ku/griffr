@@ -96,17 +96,19 @@ pub async fn ensure_game_files_from_manifest_with_pool(
 }
 
 /// Normal-update ensure path. Entries whose expected MD5 and size are
-/// unchanged from the locally committed manifest receive an existence/size
-/// check only; changed/new entries retain the strong destination hash check.
+/// unchanged from a trusted, committed baseline receive an existence/size
+/// check only. Without a trusted baseline (for example after interruption),
+/// every destination receives the strong check.
 pub async fn ensure_manifest_delta_with_pool(
     install_path: &Path,
     file_path: &str,
-    current_manifest: &[GameFileEntry],
+    committed_baseline: Option<&[GameFileEntry]>,
     target_manifest: &[GameFileEntry],
     config: &super::types::FileMaterializationConfig,
     task_pool_runner: Option<&mut crate::task_pool::TaskPoolRunner>,
     progress: ProgressSender,
 ) -> Result<super::types::FileEnsureSummary> {
+    let current_manifest = committed_baseline.unwrap_or_default();
     let mut current = HashMap::<String, (&str, u64)>::default();
     current.reserve(current_manifest.len());
     for entry in current_manifest {
@@ -367,6 +369,72 @@ mod tests {
             md5: "00".to_string(),
             size: 1,
         }
+    }
+
+    #[compio::test]
+    async fn resumed_manifest_ensure_hashes_equal_size_stale_content() {
+        use md5::{Digest, Md5};
+
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("install");
+        let reuse = temp.path().join("reuse");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&reuse).unwrap();
+        std::fs::write(install.join("stale.bin"), b"stale").unwrap();
+        std::fs::write(reuse.join("stale.bin"), b"fresh").unwrap();
+        std::fs::write(install.join("same.bin"), b"same").unwrap();
+        let manifest = [
+            GameFileEntry {
+                path: "stale.bin".into(),
+                size: 5,
+                md5: griffr_core::to_hex(&Md5::digest(b"fresh")),
+            },
+            GameFileEntry {
+                path: "same.bin".into(),
+                size: 4,
+                md5: griffr_core::to_hex(&Md5::digest(b"same")),
+            },
+        ];
+        let config = super::super::types::FileMaterializationConfig {
+            allow_copy_fallback: true,
+            dry_run: false,
+            source_roots: vec![reuse],
+            archive_packs: Vec::new(),
+            skip_destination_check: false,
+        };
+        let normal = ensure_manifest_delta_with_pool(
+            &install,
+            "http://127.0.0.1:1/game_files",
+            Some(&manifest),
+            &manifest,
+            &config,
+            None,
+            ProgressSender::disabled(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(normal.reused_files, 0);
+        assert_eq!(normal.downloaded_files, 0);
+        assert_eq!(std::fs::read(install.join("stale.bin")).unwrap(), b"stale");
+
+        // The on-disk manifest may already describe the target after an
+        // interruption. Its equality is not proof that the bytes match.
+        let resumed = ensure_manifest_delta_with_pool(
+            &install,
+            "http://127.0.0.1:1/game_files",
+            None,
+            &manifest,
+            &config,
+            None,
+            ProgressSender::disabled(),
+        )
+        .await
+        .unwrap();
+        assert!(resumed.issues.is_empty());
+        assert_eq!(resumed.reused_files, 1);
+        assert_eq!(resumed.downloaded_files, 0);
+        assert_eq!(std::fs::read(install.join("stale.bin")).unwrap(), b"fresh");
+        assert_eq!(std::fs::read(install.join("same.bin")).unwrap(), b"same");
     }
 
     #[test]

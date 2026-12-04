@@ -121,10 +121,19 @@ pub(super) fn build_update_dry_run_plan(
                 reuse_paths.len()
             ));
         }
-        lines.push(
-            "Would remove previous-manifest-owned files only when their old size and MD5 still match; modified or unowned files would be kept."
-                .to_string(),
-        );
+    }
+
+    if use_manifest_update || package_kind == ArchivePackageKind::Full {
+        if version_info.request_version == current_version
+            && version_info
+                .patch
+                .as_ref()
+                .is_some_and(|patch| !patch.patches.is_empty())
+        {
+            lines.push("Would read the compatible patch delete list through archive ranges, without extracting its payload.".to_string());
+        } else {
+            lines.push("Would keep extra files not listed in an official delete list.".to_string());
+        }
     }
 
     if !reuse_paths.is_empty() && !use_manifest_update {

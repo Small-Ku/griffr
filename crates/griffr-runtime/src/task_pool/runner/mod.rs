@@ -15,6 +15,7 @@ pub(crate) fn run_blocking_task(
 ) -> TaskRun {
     match task {
         Task::OpenArchive {
+            action,
             base_name,
             source,
             dest,
@@ -24,6 +25,7 @@ pub(crate) fn run_blocking_task(
             expected_files,
             excluded_commit_paths,
         } => archive::run_open_archive(
+            action,
             base_name,
             source,
             dest,

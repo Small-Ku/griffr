@@ -125,8 +125,10 @@ pub fn print_patch_check(report: &griffr_runtime::PatchCheckReport) {
             (
                 "manifest work".to_string(),
                 format!(
-                    "{} patch entries, {} delete entries",
-                    report.patch_entries, report.delete_entries
+                    "{} patch entries, {} delegated entries, {} delete entries",
+                    report.patch_entries,
+                    report.delegated_entries.len(),
+                    report.delete_entries
                 ),
             ),
         ],

@@ -17,7 +17,14 @@ fn normalize_relative_path(path: &Path) -> String {
 }
 
 pub(crate) fn protected_archive_paths() -> BTreeSet<String> {
-    BTreeSet::from([format!("{GRIFFR_DIR}/{INSTALL_CHANGE_STATE_NAME}").to_ascii_lowercase()])
+    // The outer install/update transaction owns launcher metadata, regardless
+    // of whether the payload provider is a full archive or an official patch.
+    BTreeSet::from([
+        format!("{GRIFFR_DIR}/{INSTALL_CHANGE_STATE_NAME}").to_ascii_lowercase(),
+        CONFIG_INI_NAME.to_string(),
+        GAME_FILES_NAME.to_string(),
+        PACKAGE_FILES_NAME.to_string(),
+    ])
 }
 
 fn archive_task_path(
@@ -80,11 +87,6 @@ pub(crate) fn full_archive_excluded_paths(
             .filter_map(|claim| archive_claim_path(claim, install_path, expected_files)),
     );
     excluded.extend(protected_archive_paths());
-    excluded.extend([
-        CONFIG_INI_NAME.to_string(),
-        GAME_FILES_NAME.to_string(),
-        PACKAGE_FILES_NAME.to_string(),
-    ]);
     Arc::new(excluded)
 }
 
@@ -143,6 +145,7 @@ mod tests {
 
     fn archive_task(root: &Path, expected: &BTreeMap<String, GameFileEntry>) -> Task {
         Task::OpenArchive {
+            action: griffr_runtime::task_pool::ArchiveAction::Extract,
             base_name: "pack".to_string(),
             source: ArchiveSource::Remote(Vec::new()),
             dest: root.to_path_buf(),

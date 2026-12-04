@@ -62,6 +62,15 @@ async fn read_state(path: &Path) -> Result<Option<ResourceBaselineState>> {
         })
 }
 
+/// Read the committed resource claims for delivery cost estimation.
+/// These claims describe the old baseline, not proof of current file bytes.
+pub async fn read_resource_baseline_files(install_root: &Path) -> Result<Vec<ManagedResourceFile>> {
+    Ok(read_state(&state_path(install_root))
+        .await?
+        .map(|state| state.files)
+        .unwrap_or_default())
+}
+
 fn write_state(path: &Path, state: &ResourceBaselineState) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|source| Error::Message {
         context: "VFS state error: ",

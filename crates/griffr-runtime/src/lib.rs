@@ -43,16 +43,15 @@ pub use content_plan::{
 pub(crate) use file_allocation::preallocate_file;
 pub use files::reuse::{
     ensure_game_files_from_manifest_with_pool, ensure_manifest_delta_with_pool,
-    inspect_reuse_installations, read_local_game_files, remove_blocking_obsolete_game_files,
-    remove_obsolete_game_files, resolve_file_reuse_roots, FileEnsureSummary,
-    FileMaterializationConfig, ObsoleteFileCleanupSummary,
+    inspect_reuse_installations, read_local_game_files, resolve_file_reuse_roots,
+    FileEnsureSummary, FileMaterializationConfig,
 };
 pub use files::vfs::{
     commit_vfs_manifests, download_vfs_resources, finish_vfs_plan, get_vfs_resource_info,
-    plan_persistent_vfs_tasks, plan_vfs_tasks, setup_persistent_vfs, ManagedResourceFile,
-    PersistentVfsConfig, PersistentVfsFileSet, PersistentVfsPlan, PersistentVfsResult,
-    ResourceIdentity, ResourceManifestIdentity, VfsFilePlanOptions, VfsManifestCommit, VfsTaskPlan,
-    VfsUpdateResult,
+    plan_persistent_vfs_tasks, plan_vfs_tasks, read_resource_baseline_files, setup_persistent_vfs,
+    ManagedResourceFile, PersistentVfsConfig, PersistentVfsFileSet, PersistentVfsPlan,
+    PersistentVfsResult, ResourceIdentity, ResourceManifestIdentity, VfsFilePlanOptions,
+    VfsManifestCommit, VfsTaskPlan, VfsUpdateResult,
 };
 pub use hash::ContentHash;
 pub(crate) use hash::ContentHasher;
@@ -97,9 +96,10 @@ pub use progress::{
     ProgressUpdate,
 };
 pub use update_plan::{
-    estimate_manifest_delta, patch_group_beats_manifest_sources, resolve_staged_patch_recovery_dir,
-    select_archive_package, selected_archive_download, staged_patch_request_version,
-    ArchiveDownloadSummary, ArchivePackageKind, ManifestDeltaEstimate,
+    estimate_content_delta, estimate_manifest_delta, patch_group_beats_manifest_sources,
+    resolve_staged_patch_recovery_dir, select_archive_package, selected_archive_download,
+    staged_patch_request_version, ArchiveDownloadSummary, ArchivePackageKind,
+    ManifestDeltaEstimate,
 };
 pub use yostar_files::{
     check_yostar_file_metadata_with_pool, cleanup_yostar_obsolete_files,
