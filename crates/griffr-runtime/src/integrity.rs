@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::task_pool::types::{ArchiveRepairGroupSpec, ArchiveRepairSession};
 use crate::task_pool::{
-    archive_expected_files, plan_archive_groups, run_tasks_with_progress, FileEnsureTask, Task,
-    TaskOutcome, TaskPoolConfig, TaskPoolRunner, TaskProgress, TransferClass,
+    archive_expected_files, plan_archive_groups, FileEnsureTask, Task, TaskOutcome, TaskPoolConfig,
+    TaskPoolRunner, TaskProgress, TransferClass,
 };
 use crate::{
     griffr_archives_path, is_launcher_metadata_path, is_resource_baseline_path,
@@ -154,6 +154,7 @@ pub async fn run_integrity_pool(
     selection: IntegritySelection,
     verified_artifacts: &[ArtifactProof],
     repair: bool,
+    direct_writes: bool,
     source_roots: &[PathBuf],
     allow_copy_fallback: bool,
     prefer_reuse: bool,
@@ -282,19 +283,23 @@ pub async fn run_integrity_pool(
     let task_progress = TaskProgress::new(progress)
         .with_verify(ProgressLane::INTEGRITY_VERIFY, total)
         .with_download(ProgressLane::INTEGRITY_DOWNLOAD);
-    let result = if let Some(session) = archive_repair.as_ref() {
-        let run_result = if let Some(runner) = task_pool_runner {
-            runner.run_batch(tasks, task_progress)
-        } else {
-            run_tasks_with_progress(tasks, TaskPoolConfig::default(), task_progress)
-        };
-        session.cleanup();
-        run_result?
-    } else if let Some(runner) = task_pool_runner {
-        runner.run_batch(tasks, task_progress)?
-    } else {
-        run_tasks_with_progress(tasks, TaskPoolConfig::default(), task_progress)?
+    let mut local_runner;
+    let runner = match task_pool_runner {
+        Some(runner) => runner,
+        None => {
+            local_runner = TaskPoolRunner::new(TaskPoolConfig::default())?;
+            &mut local_runner
+        }
     };
+    let result = if repair && direct_writes {
+        runner.run_install_files(tasks, task_progress, install_path)
+    } else {
+        runner.run_batch(tasks, task_progress)
+    };
+    if let Some(session) = archive_repair.as_ref() {
+        session.cleanup();
+    }
+    let result = result?;
 
     let mut issues_by_path = HashMap::default();
     let mut finished_paths = HashSet::default();

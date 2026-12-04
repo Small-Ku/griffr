@@ -211,6 +211,16 @@ async fn verify_one(
     scope: Option<crate::VerifyScopeArg>,
     opts: GlobalOptions,
 ) -> Result<serde_json::Value> {
+    let _write_lock = if repair && !opts.is_dry_run() {
+        Some(griffr_runtime::InstallWriteLock::acquire(&local.install_path).await?)
+    } else {
+        None
+    };
+    let local = if _write_lock.is_some() {
+        griffr_runtime::detect_local_install(&local.install_path).await?
+    } else {
+        local
+    };
     if local.backend() == BackendKind::Yostar {
         let (game_override, region_override) = match remote_override {
             Some(RemoteTarget::Yostar { game, region }) => (Some(game), Some(region)),
@@ -577,6 +587,7 @@ async fn verify_one(
         },
         &[],
         execute_repairs,
+        execute_repairs && effective_scope != crate::VerifyScopeArg::Resources,
         &source_roots,
         force_copy,
         relink_reuse,

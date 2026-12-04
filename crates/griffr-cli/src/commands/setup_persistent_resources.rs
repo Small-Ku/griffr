@@ -24,7 +24,16 @@ pub async fn setup_persistent_resources(
     prune_extra_files: bool,
     opts: GlobalOptions,
 ) -> Result<()> {
-    let local = detect_local_install(&path).await?;
+    let root = griffr_runtime::resolve_install_path(&path).await?;
+    if !griffr_runtime::path_is_dir_or_err(&root).await? {
+        anyhow::bail!("Install directory does not exist: {}", root.display());
+    }
+    let _write_lock = if opts.is_dry_run() {
+        None
+    } else {
+        Some(griffr_runtime::InstallWriteLock::acquire(&root).await?)
+    };
+    let local = detect_local_install(&root).await?;
     if local.backend() == BackendKind::Yostar {
         anyhow::bail!("YoStar does not use the Hypergryph Persistent/VFS resource-index workflow");
     }

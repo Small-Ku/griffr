@@ -39,6 +39,7 @@ pub(super) async fn verify_updated_install(
     if skip_verify {
         run_extra_tasks_without_integrity(
             std::mem::take(&mut vfs_plan.tasks),
+            &install_path,
             opts,
             task_pool_runner,
         )?;
@@ -81,6 +82,7 @@ pub(super) async fn verify_updated_install(
         content_plan,
         selection,
         &verified_artifacts,
+        true,
         true,
         reuse_roots,
         allow_copy_fallback,
@@ -131,6 +133,7 @@ pub(super) async fn verify_updated_install(
 
 fn run_extra_tasks_without_integrity(
     extra_tasks: Vec<Task>,
+    install_path: &std::path::Path,
     opts: &GlobalOptions,
     task_pool_runner: &mut TaskPoolRunner,
 ) -> Result<()> {
@@ -150,7 +153,11 @@ fn run_extra_tasks_without_integrity(
         .with_verify(verify_lane, extra_tasks.len())
         .with_download(download_lane);
     let result = task_pool_runner
-        .run_batch(extra_tasks, task_progress)
+        .run_install_graph(
+            griffr_runtime::task_pool::TaskGraph::from_tasks(extra_tasks),
+            task_progress,
+            install_path,
+        )
         .context("Failed to run extra DAG tasks during deferred verification")?;
     progress_session.finish();
     progress.finish();

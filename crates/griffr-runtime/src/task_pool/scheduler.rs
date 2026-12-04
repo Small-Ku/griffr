@@ -326,7 +326,8 @@ impl TaskPoolRunner {
     }
 
     /// Execute an install-change graph whose payload outputs may be incomplete
-    /// until the caller completes the transaction.
+    /// until the caller completes the transaction. The caller must hold the
+    /// installation's write lock across planning, execution and metadata commit.
     pub fn run_install_graph(
         &mut self,
         graph: TaskGraph,

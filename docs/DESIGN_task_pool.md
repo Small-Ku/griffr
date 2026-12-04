@@ -313,7 +313,7 @@ Fetch range 038:D ----|                                        |
 Fetch range 039:E ----+-> Extract shard C -> verify/commit entries --|
 ```
 
-Each regular full-package entry extracts to temporary storage, verifies size and MD5, and atomically replaces its target destination. Controls such as `delete_files.txt` extract to private staging; `FinishArchive` commits controls after all payload shards succeed, removes private staging, and releases archive resources.
+Within an active install change, full-package entries with a target manifest expectation extract directly to their final paths and verify size and MD5 before emitting a proof. Entries without an expectation and nontransactional extraction retain temporary storage and atomic replacement. Controls such as `delete_files.txt` extract to private staging; `FinishArchive` commits controls after all payload shards succeed, removes private staging, and releases archive resources.
 
 Full packages use a path-ownership set: paths assigned to VFS or launcher metadata tasks are omitted from the extraction plan so VFS or metadata tasks remain sole writers. Launcher metadata (`config.ini`, `game_files`, `package_files`) syncs only after final game-file verification, with `config.ini` committed last. Patch packages cannot omit entries; overlapping VFS tasks depend on patch archive roots.
 
