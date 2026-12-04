@@ -22,6 +22,7 @@ pub struct StepProgress {
     label: String,
     verbose: bool,
     started: Arc<AtomicBool>,
+    terminal: Arc<AtomicBool>,
     plain: bool,
     last_plain: Arc<AtomicU64>,
     multi: Option<Arc<MultiProgress>>,
@@ -64,6 +65,7 @@ impl StepProgress {
             label: label.into(),
             verbose,
             started: Arc::new(AtomicBool::new(false)),
+            terminal: Arc::new(AtomicBool::new(false)),
             plain: !std::io::stderr().is_terminal(),
             last_plain: Arc::new(AtomicU64::new(u64::MAX)),
             multi,
@@ -175,17 +177,30 @@ impl StepProgress {
     }
 
     pub fn finish(&self) {
-        if crate::ui::is_quiet() || !self.started.load(Ordering::Acquire) {
+        self.finish_with_status(None);
+    }
+
+    fn finish_with_status(&self, failure: Option<&str>) {
+        if crate::ui::is_quiet()
+            || !self.started.load(Ordering::Acquire)
+            || self.terminal.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         let done = self.bar.position();
         let total = self.bar.length().unwrap_or(done);
+        let status = if failure.is_some() { "failed" } else { "done" };
+        let message = format!("{} {} ({}/{})", self.label, status, done, total);
         if self.plain {
-            eprintln!("{}: done ({}/{})", self.label, done, total);
-            return;
+            eprintln!("{message}");
         }
-        self.bar
-            .finish_with_message(format!("{} done ({}/{})", self.label, done, total));
+        // Abandon preserves the observed position; finish_with_message forces
+        // the position to the target even when work failed.
+        if failure.is_some() {
+            self.bar.abandon_with_message(message);
+        } else {
+            self.bar.finish_with_message(message);
+        }
     }
 
     fn ensure_started(&self, total: u64) {
@@ -322,7 +337,7 @@ fn apply_update(route: &ProgressRoute, update: ProgressUpdate) {
             }
         }
         ProgressUpdate::Finished { .. } => route.bar.finish(),
-        ProgressUpdate::Failed { .. } => route.bar.finish(),
+        ProgressUpdate::Failed { reason, .. } => route.bar.finish_with_status(Some(&reason)),
         ProgressUpdate::Started { .. } => {}
     }
 }

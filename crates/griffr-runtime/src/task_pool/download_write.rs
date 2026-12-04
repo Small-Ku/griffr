@@ -18,7 +18,7 @@ const WRITE_QUEUE_DEPTH: usize = 2;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_http_body<S, E, C, W>(
     stream: S,
-    file: compio::fs::File,
+    mut file: compio::fs::File,
     path: &Path,
     item: &str,
     start_offset: u64,
@@ -93,8 +93,7 @@ where
         Ok::<u64, Error>(write_offset)
     };
 
-    let writer = async move {
-        let mut file = file;
+    let writer = async {
         while let Ok((chunk, write_offset)) = write_rx.recv_async().await {
             let chunk_len = chunk.len() as u64;
             let BufResult(write_result, _) = file.write_all_at(chunk, write_offset).await;
@@ -105,11 +104,37 @@ where
             })?;
             on_written(write_offset.saturating_add(chunk_len));
         }
-        Ok::<compio::fs::File, Error>(file)
+        Ok::<(), Error>(())
     };
 
-    let (total_written, file) = futures_util::try_join!(producer, writer)?;
-    Ok((file, total_written))
+    // The producer may fail while a write is in flight. Keep ownership of the
+    // handle outside both futures so the retry cannot race a deferred close.
+    match futures_util::try_join!(producer, writer) {
+        Ok((total_written, ())) => Ok((file, total_written)),
+        Err(error) => close_http_output(file, path, Err(error)).await,
+    }
+}
+
+/// Close the output on both paths while preserving the original transfer error.
+pub(crate) async fn close_http_output<T>(
+    file: compio::fs::File,
+    path: &Path,
+    result: Result<T>,
+) -> Result<T> {
+    let close_result = file.close().await.map_err(|source| Error::IoAt {
+        action: "close file",
+        path: path.to_path_buf(),
+        source,
+    });
+    match result {
+        Ok(value) => close_result.map(|()| value),
+        Err(error) => {
+            if let Err(close_error) = close_result {
+                tracing::warn!(path = %path.display(), %close_error, "failed to close interrupted HTTP output");
+            }
+            Err(error)
+        }
+    }
 }
 
 fn writer_stopped(item: &str) -> Error {

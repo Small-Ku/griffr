@@ -168,6 +168,9 @@ impl RepairTransaction {
             sync_launcher_metadata(api_client, install_path, content_plan.snapshot())
                 .await
                 .context("Failed to sync launcher metadata after repair")?;
+            content_plan
+                .reclaim_payload_temps(self.scope != crate::VerifyScopeArg::Core, true)
+                .await?;
             if let Some(state) = self.change.as_ref() {
                 finish_install_change(install_path, state)
                     .context("Failed to remove the install change marker")?;
@@ -559,6 +562,11 @@ async fn verify_one(
         &vfs_plan,
         text_output,
     )?;
+    if execute_repairs && effective_scope != crate::VerifyScopeArg::Resources {
+        content_plan
+            .reclaim_payload_temps(effective_scope != crate::VerifyScopeArg::Core, false)
+            .await?;
+    }
     let summary = run_integrity_pool(
         &content_plan,
         match (effective_scope, execute_repairs) {

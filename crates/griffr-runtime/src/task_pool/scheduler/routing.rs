@@ -171,11 +171,25 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
                 reserve_storage(&mut request, &repair.dest, repair.expected_size, volumes);
             }
             request.mutation_paths.push(path_key(&repair.dest));
+            // A successful archive repair retires the direct-download partial.
+            if let Ok(part_path) =
+                crate::task_pool::fs_ops::make_partial_download_path(&repair.dest)
+            {
+                request.mutation_paths.push(path_key(&part_path));
+            }
             request.extract = true;
         }
-        Task::Verify { path, .. } => request.read_volumes.push(volumes.resolve_verify_file(path)),
-        Task::VerifyMetadata { path, .. } => {
+        Task::Verify { path, on_fail, .. } => {
+            request.read_volumes.push(volumes.resolve_verify_file(path));
+            if on_fail.is_some() {
+                route_partial_retirement(&mut request, path);
+            }
+        }
+        Task::VerifyMetadata { path, on_fail, .. } => {
             request.metadata_volumes.push(volume_key(volumes, path));
+            if on_fail.is_some() {
+                route_partial_retirement(&mut request, path);
+            }
         }
         Task::Download {
             dest,
@@ -204,10 +218,9 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
                 request.metadata_volumes.push(volume);
             }
             request.mutation_paths.push(path_key(dest));
-            if resume.is_some() {
-                if let Ok(part_path) = crate::task_pool::fs_ops::make_partial_download_path(dest) {
-                    request.mutation_paths.push(path_key(&part_path));
-                }
+            // Preparation may discard or promote a partial before transfer.
+            if let Ok(part_path) = crate::task_pool::fs_ops::make_partial_download_path(dest) {
+                request.mutation_paths.push(path_key(&part_path));
             }
         }
         Task::VerifyReuseVolume { candidates, .. } => {
@@ -223,6 +236,7 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
             expected_size,
             ..
         } => {
+            route_partial_retirement(&mut request, dest);
             if *copy_only {
                 request.read_volumes.push(volume_key(volumes, source));
                 request.write_volumes.push(volume_key(volumes, dest));
@@ -662,6 +676,12 @@ pub(super) fn task_resources_cached(task: &Task, volumes: &mut VolumeKeyCache) -
     request.priority_cost = task_priority_cost(task);
     normalize_volumes(&mut request);
     request
+}
+
+fn route_partial_retirement(request: &mut ResourceRequest, dest: &Path) {
+    if let Ok(part_path) = crate::task_pool::fs_ops::make_partial_download_path(dest) {
+        request.mutation_paths.push(path_key(&part_path));
+    }
 }
 
 fn route_archive_range_write(

@@ -117,6 +117,18 @@ pub async fn ensure_yostar_files_with_pool(
         return Ok(summary);
     }
 
+    let root = install_path.to_path_buf();
+    let targets = planned
+        .iter()
+        .map(|(_, relative)| root.join(relative))
+        .collect::<Vec<_>>();
+    let scan_root = root.clone();
+    let scan_targets = targets.clone();
+    crate::compat_fs::run_blocking("reclaim obsolete YoStar temporaries", move || {
+        crate::install_change::temps::reclaim_payload_temps(&scan_root, &scan_targets, true, false)
+    })
+    .await?;
+
     let roots = provider_attempt_roots(cdn_roots);
     let mut last_error = None;
     for (index, cdn_root) in roots.iter().enumerate() {
@@ -152,7 +164,20 @@ pub async fn ensure_yostar_files_with_pool(
             .with_download(ProgressLane::FILE_ENSURE_DOWNLOAD);
         match runner.run_batch(tasks, task_progress) {
             Ok(result) => match summarize_result(result.outcomes, &result.metrics.graph, true) {
-                Ok(summary) => return Ok(summary),
+                Ok(summary) => {
+                    if summary.issues.is_empty() {
+                        crate::compat_fs::run_blocking(
+                            "reclaim completed YoStar temporaries",
+                            move || {
+                                crate::install_change::temps::reclaim_payload_temps(
+                                    &root, &targets, true, true,
+                                )
+                            },
+                        )
+                        .await?;
+                    }
+                    return Ok(summary);
+                }
                 Err(error) => last_error = Some(error),
             },
             Err(error) => {

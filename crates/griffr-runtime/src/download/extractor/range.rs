@@ -5,7 +5,6 @@ use std::time::Duration;
 use compio::time::timeout;
 
 use crate::error::{Error, Result};
-use crate::preallocate_file;
 use griffr_hypergryph_api::protocol::{RANGE_HEADER, USER_AGENT_HEADER};
 
 const ARCHIVE_RANGE_SEND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -129,7 +128,12 @@ pub(crate) async fn fetch_archive_range_to_cache(
             path: part_path.clone(),
             source,
         })?;
-    preallocate_file(&file, &part_path, expected)?;
+    // Do not retain unwritten KEEP_SIZE allocation on Linux after interruption.
+    #[cfg(windows)]
+    if let Err(error) = crate::preallocate_file(&file, &part_path, expected) {
+        return crate::task_pool::download_write::close_http_output(file, &part_path, Err(error))
+            .await;
+    }
 
     let flush_threshold = progress_buffer_bytes.max(64 * 1024) as u64;
     let mut last_reported = resume_offset;
@@ -150,6 +154,17 @@ pub(crate) async fn fetch_archive_range_to_cache(
     )
     .await?;
 
+    crate::task_pool::download_write::close_http_output(file, &part_path, Ok(())).await?;
+
+    if current_offset > expected {
+        compio::fs::remove_file(&part_path)
+            .await
+            .map_err(|source| Error::IoAt {
+                action: "remove file or directory",
+                path: part_path.clone(),
+                source,
+            })?;
+    }
     if current_offset != expected {
         return Err(Error::Message {
             context: "Download error: ",
@@ -159,12 +174,6 @@ pub(crate) async fn fetch_archive_range_to_cache(
             ),
         });
     }
-
-    file.close().await.map_err(|source| Error::IoAt {
-        action: "write to file",
-        path: part_path.clone(),
-        source,
-    })?;
 
     save_archive_range_file(&part_path, &request.cache_path).await?;
     Ok(expected)

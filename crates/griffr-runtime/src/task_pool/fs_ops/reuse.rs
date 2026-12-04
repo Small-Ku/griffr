@@ -28,6 +28,32 @@ pub(crate) fn make_partial_download_path(path: &Path) -> Result<PathBuf> {
     Ok(parent.join(format!(".{}.griffr.part", file_name)))
 }
 
+/// Retire the direct-download partial once the same destination has been
+/// verified or materialized by a different provider. Never follow a link.
+pub(crate) fn retire_download_partial(dest: &Path) {
+    let Ok(part) = make_partial_download_path(dest) else {
+        return;
+    };
+    let Ok(metadata) = std::fs::symlink_metadata(&part) else {
+        return;
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return;
+        }
+    }
+    if let Err(error) = std::fs::remove_file(&part) {
+        if error.kind() != ErrorKind::NotFound {
+            tracing::warn!(path = %part.display(), %error, "failed to retire completed download partial");
+        }
+    }
+}
+
 pub(crate) fn hash_file_prefix_into_hasher(
     path: &Path,
     prefix_len: u64,

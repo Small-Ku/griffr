@@ -232,17 +232,7 @@ pub(crate) fn run_extract_archive_repair_file(
         );
     };
 
-    if let Ok(part_path) = crate::task_pool::fs_ops::make_partial_download_path(&repair.dest) {
-        if let Err(error) = std::fs::remove_file(&part_path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    path = %part_path.display(),
-                    %error,
-                    "failed to remove stale individual-repair partial after archive repair"
-                );
-            }
-        }
-    }
+    crate::task_pool::fs_ops::retire_download_partial(&repair.dest);
 
     let _ = event_tx.send(WorkerEvent::downloaded(
         repair.logical_path.clone(),

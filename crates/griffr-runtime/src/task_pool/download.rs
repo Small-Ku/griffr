@@ -4,10 +4,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::{
-    preallocate_file, ArtifactDigest, ArtifactExpectation, ArtifactProof, ArtifactSource,
-    ContentHash,
-};
+use crate::{ArtifactDigest, ArtifactExpectation, ArtifactProof, ArtifactSource, ContentHash};
 use griffr_hypergryph_api::protocol::{byte_range_from, RANGE_HEADER, USER_AGENT_HEADER};
 use tracing::debug;
 
@@ -278,8 +275,18 @@ pub(crate) async fn do_prepared_download(
                 source: e,
             })?;
 
+        // Windows releases unused allocation on handle close. Linux KEEP_SIZE
+        // survives close, so resumable files grow as written on that platform.
+        #[cfg(windows)]
         if let Some(expected_size) = expected_size {
-            preallocate_file(&out, &part_path_for_write, expected_size)?;
+            if let Err(error) = crate::preallocate_file(&out, &part_path_for_write, expected_size) {
+                return super::download_write::close_http_output(
+                    out,
+                    &part_path_for_write,
+                    Err(error),
+                )
+                .await;
+            }
         }
 
         let mut hasher = if resume_effective {
@@ -321,13 +328,22 @@ pub(crate) async fn do_prepared_download(
             }
         }
 
-        out.sync_data().await.map_err(|e| Error::IoAt {
+        let synced = out.sync_data().await.map_err(|e| Error::IoAt {
             action: "write to file",
             path: part_path_for_write.clone(),
             source: e,
-        })?;
-
+        });
+        super::download_write::close_http_output(out, &part_path_for_write, synced).await?;
         if let Some(expected) = expected_size {
+            if total_written > expected {
+                compio::fs::remove_file(&part_path_for_write)
+                    .await
+                    .map_err(|source| Error::IoAt {
+                        action: "remove file or directory",
+                        path: part_path_for_write.clone(),
+                        source,
+                    })?;
+            }
             if total_written != expected {
                 return Err(Error::Message {
                     context: "Download error: ",
@@ -344,6 +360,13 @@ pub(crate) async fn do_prepared_download(
     }?;
 
     if actual_hash != *expected_hash {
+        compio::fs::remove_file(&part_path)
+            .await
+            .map_err(|source| Error::IoAt {
+                action: "remove file or directory",
+                path: part_path.clone(),
+                source,
+            })?;
         return Err(Error::Message {
             context: "Download error: ",
             detail: format!(

@@ -158,11 +158,12 @@ pub async fn download_file(
         |_| {},
     )
     .await?;
-    output.sync_data().await.map_err(|source| Error::IoAt {
+    let synced = output.sync_data().await.map_err(|source| Error::IoAt {
         action: "write to file",
         path: output_path.to_path_buf(),
         source,
-    })?;
+    });
+    crate::task_pool::download_write::close_http_output(output, output_path, synced).await?;
     Ok(griffr_core::to_hex(&hasher.finalize()))
 }
 

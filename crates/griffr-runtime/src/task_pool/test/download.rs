@@ -36,6 +36,8 @@ fn ensure_file_can_relink_verified_target_when_prefer_reuse_enabled() {
     let target = tmp.path().join("target.bin");
     std::fs::write(&source, b"same-bytes").unwrap();
     std::fs::write(&target, b"same-bytes").unwrap();
+    let partial = make_partial_download_path(&target).unwrap();
+    std::fs::write(&partial, b"stale").unwrap();
     let expected_md5 = griffr_core::to_hex(&Md5::digest(b"same-bytes"));
 
     let tasks = vec![Task::ensure_file(FileEnsureTask {
@@ -63,6 +65,7 @@ fn ensure_file_can_relink_verified_target_when_prefer_reuse_enabled() {
         )),
         "expected committed artifact proof after relink"
     );
+    assert!(!partial.exists());
 }
 
 #[test]
@@ -269,3 +272,5 @@ fn bounded_download_writer_preserves_resumed_prefix() {
     assert_eq!(std::fs::read(&dest).unwrap(), expected);
     assert_eq!(progress.last().copied(), Some(written));
 }
+
+mod tests;

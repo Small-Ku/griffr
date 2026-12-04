@@ -435,6 +435,7 @@ fn finish_reuse_file(
     };
     match result {
         Ok(proof) => {
+            super::super::fs_ops::retire_download_partial(&dest);
             let _ = event_tx.send(WorkerEvent::committed(proof));
             TaskRun::succeeded()
         }

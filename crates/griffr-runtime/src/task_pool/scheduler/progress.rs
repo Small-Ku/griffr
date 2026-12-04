@@ -226,10 +226,18 @@ impl TaskProgressReducer {
         }
     }
 
-    pub(super) fn finish(&self) {
+    pub(super) fn finish(&self, failure: Option<&str>) {
+        let terminal = |lane| match failure {
+            Some(reason) => ProgressUpdate::Failed {
+                lane,
+                item: None,
+                reason: reason.to_owned(),
+            },
+            None => ProgressUpdate::Finished { lane },
+        };
         if let Some((lane, total)) = self.config.verify {
             if total > 0 {
-                self.config.sender.emit(ProgressUpdate::Finished { lane });
+                self.config.sender.emit(terminal(lane));
             }
         }
         for (started, lane) in [
@@ -241,7 +249,7 @@ impl TaskProgressReducer {
         ] {
             if started {
                 if let Some(lane) = lane {
-                    self.config.sender.emit(ProgressUpdate::Finished { lane });
+                    self.config.sender.emit(terminal(lane));
                 }
             }
         }

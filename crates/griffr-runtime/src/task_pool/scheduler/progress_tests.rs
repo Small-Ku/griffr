@@ -80,7 +80,7 @@ fn reducer_emits_scoped_updates_without_regressing_retry_bytes() {
         false,
     ));
     reducer.handle(&WorkerEvent::verified("a.bin".to_string(), true, None));
-    reducer.finish();
+    reducer.finish(None);
     drop(reducer);
 
     let mut updates = Vec::new();

@@ -63,6 +63,9 @@ pub(crate) fn run_verify(
         expected_size,
         &mut read_bytes,
     );
+    if issue.is_none() && on_fail.is_some() {
+        super::fs_ops::retire_download_partial(path);
+    }
     (
         finish_verify(logical_path, issue, on_fail, event_tx),
         read_bytes,
@@ -103,6 +106,7 @@ fn finish_verify(
 }
 
 struct Md5VerifyEntry {
+    repair_target: Option<PathBuf>,
     file: Option<File>,
     read_bytes: u64,
     logical_path: String,
@@ -128,6 +132,7 @@ impl Md5VerifyEntry {
         debug_assert!(matches!(expected_hash, ContentHash::Md5(_)));
 
         let mut entry = Self {
+            repair_target: on_fail.as_ref().map(|_| path.clone()),
             file: None,
             read_bytes: 0,
             logical_path: logical_path.clone(),
@@ -262,6 +267,11 @@ pub(crate) fn run_md5_verify_batch(
                     entry.issue = Some(entry.hash_failure(Some(actual_hash)));
                 }
             }
+            if entry.issue.is_none() {
+                if let Some(path) = &entry.repair_target {
+                    super::fs_ops::retire_download_partial(path);
+                }
+            }
             let run = finish_verify(&entry.logical_path, entry.issue, entry.on_fail, event_tx);
             Md5VerifyBatchResult {
                 run,
@@ -280,6 +290,9 @@ pub(crate) fn run_metadata_verify(
     event_tx: &flume::Sender<super::types::WorkerEvent>,
 ) -> super::graph::TaskRun {
     let issue = build_metadata_issue(path, logical_path, expected_hash, expected_size);
+    if issue.is_none() && on_fail.is_some() {
+        super::fs_ops::retire_download_partial(path);
+    }
     match issue {
         None => {
             let _ = event_tx.send(super::types::WorkerEvent::verified(

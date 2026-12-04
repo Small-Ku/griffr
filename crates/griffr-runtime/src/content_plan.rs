@@ -293,6 +293,30 @@ impl ContentPlan {
             .collect()
     }
 
+    /// Retire obsolete ordinary payload temporaries at a quiescent install
+    /// transaction boundary. The manifest protects all still-planned targets.
+    pub async fn reclaim_payload_temps(
+        &self,
+        include_resources: bool,
+        completed: bool,
+    ) -> Result<usize> {
+        let root = self.install_root.clone();
+        let targets = self
+            .files
+            .values()
+            .map(|file| file.physical_path.clone())
+            .collect::<Vec<_>>();
+        crate::compat_fs::run_blocking("reclaim payload temporaries", move || {
+            crate::install_change::temps::reclaim_payload_temps(
+                &root,
+                &targets,
+                include_resources,
+                completed,
+            )
+        })
+        .await
+    }
+
     pub fn planned_files(&self) -> impl Iterator<Item = &PlannedContent> {
         self.files.values()
     }

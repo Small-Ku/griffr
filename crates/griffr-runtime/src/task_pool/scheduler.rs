@@ -584,8 +584,13 @@ impl TaskPoolRunner {
         while let Ok(event) = event_rx.try_recv() {
             record_worker_event(&mut progress, &mut outcomes, event);
         }
-        progress.finish();
         let graph_summary = graph.summary();
+        let unsuccessful = graph_summary.failed_nodes + graph_summary.cancelled_nodes;
+        progress.finish(
+            (unsuccessful != 0)
+                .then(|| format!("{unsuccessful} failed or cancelled task node(s)"))
+                .as_deref(),
+        );
         let mut metrics = metrics.snapshot();
         metrics.graph = graph_summary.clone();
         metrics.initial_graph_time = initial_graph_time;

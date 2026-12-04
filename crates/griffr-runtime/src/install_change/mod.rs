@@ -1,3 +1,5 @@
+pub(crate) mod temps;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 

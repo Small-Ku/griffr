@@ -40,14 +40,16 @@ This design uses six code stages followed by packaging metadata.
 - Scheduler CPU ordering uses the same estimated cost that formed the shards.
 - For shard run details, see [`DESIGN_task_pool.md#7-lazy-range-archive-dag`](DESIGN_task_pool.md#7-lazy-range-archive-dag).
 
-## 6. Windows Allocation and Scheduler Reservation
+## 6. File Allocation and Scheduler Reservation
 
-- Download partials, archive ranges, ZIP entry outputs, cross-volume commits, and reuse copies reserve storage with `FILE_ALLOCATION_INFO` before streaming.
+- On Windows, download partials, archive ranges, ZIP entry outputs, cross-volume commits, and reuse copies reserve storage with `FILE_ALLOCATION_INFO` before streaming.
 - The task scheduler tracks peak additional allocation per physical volume for each active writer, admitting new writers only when live free space covers active reservations.
-- First writers use physical preallocation as the authoritative error point, allowing resume tasks to run on nearly full volumes.
+- First writers use their allocation or write operation as the authoritative space check, allowing resume tasks to run on nearly full volumes. On Linux, resumable HTTP output grows with received bytes instead of retaining unwritten KEEP_SIZE allocation across interruptions.
 - Read-only, verify, delete, base-release, hardlink, and metadata-only tasks do not consume byte reservations.
-- Failed copy paths remove partial temporary outputs immediately.
+- Interrupted HTTP writes close the file handle before retrying; the logical EOF of the retained partial remains the resume boundary. Completed downloads with invalid content hash or an oversized payload remove their partial immediately. Failed copy paths remove partial temporary outputs immediately.
 
+
+Ordinary install payload temporaries use the existing .griffr.part and .griffr.tmp.<pid>.<counter> naming contract. At a quiescent transaction boundary, the target manifest preserves still-planned download partials; a completed transaction can retire the remaining payload temporaries. Repair verification and successful reuse retire their own partials under scheduler path permits. Read-only verification does not mutate files. The scan skips private archive/patch/predownload state, unclaimed package archive volumes, linked directories, and the separate Persistent resource working set. A core-only operation also preserves the resource baseline. Atomic-write temporaries from another live PID are retained. These boundaries assume one mutating command per install; the install-change marker is recovery state, not a cross-process lock.
 
 ## 7. Bounded Transfer and Scheduler Hot Paths
 

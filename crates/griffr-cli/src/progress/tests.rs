@@ -105,3 +105,29 @@ fn rendered_prefix_never_rounds_an_incomplete_count_to_100() {
     progress.update_count(13_315, 13_315, "");
     assert_eq!(progress.bar.prefix(), "100%");
 }
+
+#[test]
+fn failed_progress_is_terminal_and_keeps_observed_position() {
+    let progress = CountAndByteProgress::new("verify", "repair.download", false);
+    hide_group(&progress.bytes);
+    let lane = ProgressLane::INTEGRITY_DOWNLOAD;
+    let session = progress.start(ProgressLane::INTEGRITY_VERIFY, lane);
+    let sender = session.sender();
+    sender.emit(ProgressUpdate::Advanced {
+        lane,
+        finished: 32,
+        total: Some(128),
+        item: None,
+    });
+    sender.emit(ProgressUpdate::Failed {
+        lane,
+        item: None,
+        reason: "download failed after retries".to_owned(),
+    });
+    drop(sender);
+    session.finish();
+    progress.finish();
+    assert_eq!(progress.bytes.bar.position(), 32);
+    assert!(progress.bytes.bar.message().contains("failed"));
+    assert!(!progress.bytes.bar.message().contains("done"));
+}

@@ -176,6 +176,9 @@ pub(super) async fn install_hypergryph(
             .context("Failed to build the install content plan")?;
 
     let change_start = start_install_change(&install_path, &change_state)?;
+    content_plan
+        .reclaim_payload_temps(change_state.sync_vfs, false)
+        .await?;
     match change_start {
         InstallChangeStart::New => {}
         InstallChangeStart::Resume => {
@@ -245,6 +248,9 @@ pub(super) async fn install_hypergryph(
         sync_launcher_metadata(&api_client, &install_path, content_plan.snapshot())
             .await
             .context("Failed to sync launcher metadata after resumed install verification")?;
+        content_plan
+            .reclaim_payload_temps(change_state.sync_vfs, true)
+            .await?;
         finish_install_change(&install_path, &change_state)
             .context("Failed to remove the install change marker")?;
         ui::print_success("Install resume finished");
@@ -474,6 +480,9 @@ pub(super) async fn install_hypergryph(
     sync_launcher_metadata(&api_client, &install_path, content_plan.snapshot())
         .await
         .context("Failed to sync launcher metadata after final install verification")?;
+    content_plan
+        .reclaim_payload_temps(change_state.sync_vfs, true)
+        .await?;
     finish_install_change(&install_path, &change_state)
         .context("Failed to remove the install change marker")?;
 

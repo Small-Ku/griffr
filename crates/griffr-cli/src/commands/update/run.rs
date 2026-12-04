@@ -292,6 +292,9 @@ pub(super) async fn update_internal(
         let mut content_plan =
             ContentPlan::from_snapshot(&local.install_path, manifest_snapshot, &vfs_plan.claims)
                 .context("Failed to build the update content plan")?;
+        content_plan
+            .reclaim_payload_temps(state.sync_vfs, false)
+            .await?;
         let post_update = verify_updated_install(
             api_client,
             &install_target.api,
@@ -307,6 +310,9 @@ pub(super) async fn update_internal(
         )
         .await?;
         debug_assert_eq!(post_update, PostUpdateResult::Verified);
+        content_plan
+            .reclaim_payload_temps(state.sync_vfs, true)
+            .await?;
         finish_install_change(&local.install_path, state)
             .context("Failed to remove the install change marker")?;
         ui::print_success(format!("Unfinished {} target verified", state.kind));
@@ -607,6 +613,10 @@ pub(super) async fn update_internal(
         )),
     }
 
+    content_plan
+        .reclaim_payload_temps(change_state.sync_vfs, false)
+        .await?;
+
     // Delete intent belongs to the compatible official patch even when its
     // payload loses the delivery comparison. The patch apply route itself
     // retains ownership of deletes and releases bases after their consumers.
@@ -744,6 +754,9 @@ pub(super) async fn update_internal(
     )
     .await?;
     if post_update == PostUpdateResult::Verified {
+        content_plan
+            .reclaim_payload_temps(change_state.sync_vfs, true)
+            .await?;
         finish_install_change(&local.install_path, &change_state)
             .context("Failed to remove the install change marker")?;
         ui::print_success("Update finished");
