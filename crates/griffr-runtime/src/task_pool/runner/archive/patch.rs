@@ -26,7 +26,7 @@ pub(crate) fn schedule_patch_apply(
             patch: patch.clone(),
         });
         let mut entry_nodes = vec![None; plan.entries.len()];
-        let mut base_consumers = BTreeMap::<PathBuf, Vec<_>>::new();
+        let mut base_consumers = BTreeMap::<String, (PathBuf, Vec<_>)>::new();
 
         for wave in waves {
             for entry_index in wave {
@@ -45,13 +45,17 @@ pub(crate) fn schedule_patch_apply(
                 )?;
                 entry_nodes[entry_index] = Some(node);
                 if let PlannedPatchSource::Hdiff { base, .. } = &plan.entries[entry_index].source {
-                    base_consumers.entry(base.clone()).or_default().push(node);
+                    base_consumers
+                        .entry(crate::artifact::physical_path_key(base))
+                        .or_insert_with(|| (base.clone(), Vec::new()))
+                        .1
+                        .push(node);
                 }
             }
         }
 
         let mut final_entry_nodes = entry_nodes.into_iter().flatten().collect::<Vec<_>>();
-        for (base, consumers) in base_consumers {
+        for (_, (base, consumers)) in base_consumers {
             let release = expansion.add_task(
                 Task::ReleasePatchBase {
                     patch: patch.clone(),

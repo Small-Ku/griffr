@@ -422,6 +422,7 @@ pub(crate) fn run_save_patch_plan(
     patch_check: Arc<PatchCheckWork>,
     extract_shards: usize,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&Path>,
 ) -> TaskRun {
     let staging_dir = match work.prepared.lock().unwrap().as_ref() {
         Some(prepared) => prepared.staging_dir.clone(),
@@ -441,6 +442,7 @@ pub(crate) fn run_save_patch_plan(
         patch_check.verification_cache(),
         measured_relocation_bytes,
         &work.excluded_commit_paths,
+        direct_write_root.map(|_| work.expected_files.as_ref()),
     );
     match result {
         Ok(patch_plan) => {

@@ -30,9 +30,7 @@ pub(super) fn prepare_planned_entry(
     plan: &PatchPlan,
     entry: &PlannedPatchEntry,
     verification_cache: &VerifiedArtifactCache,
-    #[cfg_attr(not(feature = "hdiff-patch"), allow(unused_variables))] direct_write_root: Option<
-        &Path,
-    >,
+    direct_write_root: Option<&Path>,
 ) -> Result<PatchEntryPreparation> {
     let logical_path = entry_logical_path(plan, entry);
     let expectation = ArtifactExpectation::new(
@@ -72,8 +70,17 @@ pub(super) fn prepare_planned_entry(
                     ),
                 });
             }
-            commit_local_patch_output(&source, &entry.destination, &expectation)
-                .map(PatchEntryPreparation::Complete)
+            commit_local_patch_output(
+                &source,
+                &entry.destination,
+                &expectation,
+                crate::task_pool::fs_ops::path_safety::patch_direct_destination(
+                    plan,
+                    entry,
+                    direct_write_root,
+                ),
+            )
+            .map(PatchEntryPreparation::Complete)
         }
         PlannedPatchSource::Hdiff {
             base,
@@ -120,12 +127,11 @@ pub(super) fn prepare_planned_entry(
                 // Never destroy this entry's own base: it must survive a failed
                 // decode. An explicit external work directory also remains
                 // authoritative for the output allocation.
-                let direct = direct_write_root.filter(|root| {
-                    plan.work_dir.is_none()
-                        && entry.destination.starts_with(root)
-                        && crate::artifact::physical_path_key(base)
-                            != crate::artifact::physical_path_key(&entry.destination)
-                });
+                let direct = crate::task_pool::fs_ops::path_safety::patch_direct_destination(
+                    plan,
+                    entry,
+                    direct_write_root,
+                );
                 if let Some(root) = direct {
                     crate::task_pool::fs_ops::path_safety::check_direct_path(
                         root,

@@ -104,6 +104,26 @@ pub(crate) fn archive_direct_destination(
     Some(root.join(&expected.path))
 }
 
+pub(crate) fn patch_direct_destination<'a>(
+    plan: &crate::PatchPlan,
+    entry: &crate::PlannedPatchEntry,
+    root: Option<&'a Path>,
+) -> Option<&'a Path> {
+    root.filter(|root| {
+        plan.install_root == *root
+            && entry.destination.starts_with(root)
+            && match &entry.source {
+                crate::PlannedPatchSource::AlreadyPresent => false,
+                crate::PlannedPatchSource::Local { .. } => true,
+                crate::PlannedPatchSource::Hdiff { base, .. } => {
+                    plan.work_dir.is_none()
+                        && crate::artifact::physical_path_key(base)
+                            != crate::artifact::physical_path_key(&entry.destination)
+                }
+            }
+    })
+}
+
 pub(crate) fn check_direct_path(root: &Path, dest: &Path) -> Result<()> {
     let relative = dest.strip_prefix(root).map_err(|_| Error::Message {
         context: "Invalid path: ",

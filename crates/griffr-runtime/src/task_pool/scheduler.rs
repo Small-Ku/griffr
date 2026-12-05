@@ -62,6 +62,19 @@ struct TaskFinish {
     run: TaskRun,
 }
 
+/// A coordinator error must not return to an installation caller while a
+/// dispatched worker can still write. Drop the coordinator sender first,
+/// then consume any outstanding finishes (including their capacity leases).
+struct DrainWorkerFinishes(flume::Receiver<TaskFinish>);
+
+impl Drop for DrainWorkerFinishes {
+    fn drop(&mut self) {
+        while let Ok(finish) = self.0.recv() {
+            drop(finish);
+        }
+    }
+}
+
 enum DispatchAttempt {
     Submitted,
     BlockingPoolBusy(Vec<ScheduledTask>),
@@ -405,7 +418,11 @@ impl TaskPoolRunner {
             "task graph initial routing"
         );
 
-        let (finish_tx, finish_rx) = flume::unbounded::<TaskFinish>();
+        let (sender, finish_rx) = flume::unbounded::<TaskFinish>();
+        // Local variables drop in reverse declaration order. Keep this guard
+        // alive until the coordinator's own sender has been dropped.
+        let _drain_workers = DrainWorkerFinishes(finish_rx.clone());
+        let finish_tx = sender;
         let mut in_flight = 0usize;
         let mut first_task_start = None;
         let mut progress = TaskProgressReducer::new(progress);
@@ -757,6 +774,7 @@ impl TaskPoolRunner {
     ) -> Result<DispatchAttempt> {
         // Only final payloads belong to the transaction's direct-write scope.
         let direct_write = direct_write_root.is_some_and(|root| match &scheduled.task {
+            Task::SavePatchPlan { work, .. } => work.dest == root,
             Task::ExtractArchiveShard { shard } => shard.work.dest == root,
             Task::ExtractArchiveRepairFile { repair } => repair.work.dest == root,
             Task::ApplyPatchEntry { patch, .. } => patch.plan().install_root == root,
@@ -1017,6 +1035,28 @@ mod frontier_tests {
     use super::*;
     use crate::task_pool::{Task, TaskGraph};
     use std::path::PathBuf;
+
+    #[test]
+    fn coordinator_exit_drains_dispatched_workers_before_return() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let completed = Arc::new(AtomicBool::new(false));
+        let worker_completed = completed.clone();
+        let runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        {
+            let (sender, receiver) = flume::unbounded::<TaskFinish>();
+            let _drain = DrainWorkerFinishes(receiver);
+            let finish_tx = sender;
+            let worker_tx = finish_tx.clone();
+            let dispatched = runner.dispatcher.dispatch_blocking(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                worker_completed.store(true, Ordering::Release);
+                drop(worker_tx);
+            });
+            assert!(dispatched.is_ok());
+            // Simulate an error before the worker has emitted a finish.
+        }
+        assert!(completed.load(Ordering::Acquire));
+    }
 
     fn verify_task(path: PathBuf) -> Task {
         Task::Verify {

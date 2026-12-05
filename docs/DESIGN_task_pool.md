@@ -390,7 +390,7 @@ The Dispatcher boundary wraps task runs with `catch_unwind`. A panic becomes a r
 
 Cross-expansion token dependencies are checked before graph mutation. A child cannot depend on its expanding parent, a static descendant of that parent, or a dynamic ancestor that is waiting on it; those references are rejected as cycles instead of surfacing later as an admission deadlock.
 
-The coordinator reports an admission deadlock when unresolved graph nodes remain but there is neither runnable/in-flight work nor a transiently full Dispatcher blocking pool.
+The coordinator reports an admission deadlock when unresolved graph nodes remain but there is neither runnable/in-flight work nor a transiently full Dispatcher blocking pool. On early return or unwinding, the coordinator drops its finish sender and drains outstanding worker completions before returning to the command. This retains the installation write lock through dispatched work and releases completion-owned capacity leases.
 
 ---
 

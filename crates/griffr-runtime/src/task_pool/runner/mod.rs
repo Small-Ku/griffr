@@ -115,9 +115,14 @@ pub(crate) fn run_blocking_task(
             work,
             archive_index,
             patch_check,
-        } => {
-            archive::run_save_patch_plan(work, archive_index, patch_check, extract_shards, event_tx)
-        }
+        } => archive::run_save_patch_plan(
+            work,
+            archive_index,
+            patch_check,
+            extract_shards,
+            event_tx,
+            direct_write_root,
+        ),
         Task::ExtractArchiveShard { shard } => archive::run_extract_archive_shard(
             shard,
             extraction_progress_buffer_bytes,
