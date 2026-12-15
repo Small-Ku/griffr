@@ -49,7 +49,7 @@ fn reclaimable_bytes(path: &Path) -> u64 {
         if info.NumberOfLinks != 1 {
             return 0;
         }
-        return metadata.len().min(info.AllocationSize.max(0) as u64);
+        metadata.len().min(info.AllocationSize.max(0) as u64)
     }
     #[cfg(unix)]
     {
@@ -58,7 +58,7 @@ fn reclaimable_bytes(path: &Path) -> u64 {
             return 0;
         }
         // Filesystem snapshots/reflinks can retain even these blocks.
-        return metadata.len().min(metadata.blocks().saturating_mul(512));
+        metadata.len().min(metadata.blocks().saturating_mul(512))
     }
     #[cfg(not(any(windows, unix)))]
     0

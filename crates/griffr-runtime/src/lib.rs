@@ -48,10 +48,10 @@ pub use files::reuse::{
 };
 pub use files::vfs::{
     commit_vfs_manifests, download_vfs_resources, finish_vfs_plan, get_vfs_resource_info,
-    plan_persistent_vfs_tasks, plan_vfs_tasks, read_resource_baseline_files, setup_persistent_vfs,
-    ManagedResourceFile, PersistentVfsConfig, PersistentVfsFileSet, PersistentVfsPlan,
-    PersistentVfsResult, ResourceIdentity, ResourceManifestIdentity, VfsFilePlanOptions,
-    VfsManifestCommit, VfsTaskPlan, VfsUpdateResult,
+    plan_persistent_vfs_tasks, plan_vfs_tasks, prune_update_resources,
+    read_resource_baseline_files, setup_persistent_vfs, ManagedResourceFile, PersistentVfsConfig,
+    PersistentVfsFileSet, PersistentVfsPlan, PersistentVfsResult, ResourceIdentity,
+    ResourceManifestIdentity, VfsFilePlanOptions, VfsManifestCommit, VfsTaskPlan, VfsUpdateResult,
 };
 pub use hash::ContentHash;
 pub(crate) use hash::ContentHasher;

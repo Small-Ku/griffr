@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use griffr_hypergryph_api::client::ApiClient;
 use griffr_runtime::task_pool::{Task, TaskOutcome, TaskPoolRunner, TaskProgress};
 use griffr_runtime::{
-    finish_vfs_plan, is_launcher_metadata_path, run_integrity_pool, sync_launcher_metadata,
-    ContentPlan, IntegritySelection, ProgressLane, VfsTaskPlan,
+    finish_vfs_plan, is_launcher_metadata_path, prune_update_resources, run_integrity_pool,
+    sync_launcher_metadata, ContentPlan, IntegritySelection, ProgressLane, VfsTaskPlan,
 };
 
 use crate::progress::CountAndByteProgress;
@@ -36,6 +36,11 @@ pub(super) async fn verify_updated_install(
         .await
         .context("Failed to refresh update delivery URLs")?;
     let install_path = content_plan.install_root().to_path_buf();
+    // The archive/patch DAG has completed, including its final base consumers.
+    // Reclaim obsolete managed resources before starting independent repairs.
+    let resources_pruned = prune_update_resources(content_plan, &vfs_plan)
+        .await
+        .context("Failed to reclaim obsolete resources before update verification")?;
     if skip_verify {
         run_extra_tasks_without_integrity(
             std::mem::take(&mut vfs_plan.tasks),
@@ -43,7 +48,7 @@ pub(super) async fn verify_updated_install(
             opts,
             task_pool_runner,
         )?;
-        finish_vfs_plan(&install_path, &vfs_plan, true)
+        finish_vfs_plan(&install_path, &vfs_plan, !resources_pruned)
             .await
             .context("Failed to finish the resource baseline after update tasks")?;
         ui::print_info(
@@ -118,7 +123,7 @@ pub(super) async fn verify_updated_install(
         );
     }
 
-    finish_vfs_plan(&install_path, &vfs_plan, true)
+    finish_vfs_plan(&install_path, &vfs_plan, !resources_pruned)
         .await
         .context("Failed to finish the resource baseline after update verification")?;
     content_plan

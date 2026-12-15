@@ -264,7 +264,7 @@ mod tests {
         std::fs::hard_link(&peer, &destination).unwrap();
         let expectation = ArtifactExpectation::new(
             "target",
-            &griffr_core::to_hex(&md5::Md5::digest(b"new-data")),
+            griffr_core::to_hex(&md5::Md5::digest(b"new-data")),
             Some(8),
         );
         let proof = copy_patch_output_direct(
@@ -278,7 +278,7 @@ mod tests {
         assert!(proof.is_current());
         assert_eq!(std::fs::read(&destination).unwrap(), b"new-data");
         assert_eq!(std::fs::read(&peer).unwrap(), b"old-data");
-        let invalid = ArtifactExpectation::new("target", &"00".repeat(16), Some(8));
+        let invalid = ArtifactExpectation::new("target", "00".repeat(16), Some(8));
         assert!(copy_patch_output_direct(
             &source,
             &destination,
