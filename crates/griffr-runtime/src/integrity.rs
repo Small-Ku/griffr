@@ -283,19 +283,15 @@ pub async fn run_integrity_pool(
     let task_progress = TaskProgress::new(progress)
         .with_verify(ProgressLane::INTEGRITY_VERIFY, total)
         .with_download(ProgressLane::INTEGRITY_DOWNLOAD);
-    let mut local_runner;
-    let runner = match task_pool_runner {
-        Some(runner) => runner,
-        None => {
-            local_runner = TaskPoolRunner::new(TaskPoolConfig::default())?;
-            &mut local_runner
-        }
-    };
-    let result = if repair && direct_writes {
-        runner.run_install_files(tasks, task_progress, install_path)
-    } else {
-        runner.run_batch(tasks, task_progress)
-    };
+    let result = crate::task_pool::run_with_optional_task_pool(
+        tasks,
+        task_progress,
+        task_pool_runner,
+        crate::task_pool::TaskPoolExecutionOptions {
+            config: TaskPoolConfig::default(),
+            direct_write_root: (repair && direct_writes).then_some(install_path),
+        },
+    );
     if let Some(session) = archive_repair.as_ref() {
         session.cleanup();
     }

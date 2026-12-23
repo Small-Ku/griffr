@@ -64,6 +64,13 @@ fn reclaimable_bytes(path: &Path) -> u64 {
     0
 }
 
+fn replacement_space_delta(existing: u64, output: u64) -> (u64, u64) {
+    (
+        output.saturating_sub(existing),
+        existing.saturating_sub(output),
+    )
+}
+
 #[derive(Debug, Default)]
 struct VolumeSpaceLedger {
     current: BTreeMap<String, i128>,
@@ -164,8 +171,9 @@ pub(super) fn simulate_space_peaks(
     let mut direct_shrink = 0u64;
     for (destination, size) in direct_archive.values() {
         let old = reclaimable_bytes(destination);
-        ledger.add(&install_key, size.saturating_sub(old));
-        direct_shrink = direct_shrink.saturating_add(old.saturating_sub(*size));
+        let (growth, shrink) = replacement_space_delta(old, *size);
+        ledger.add(&install_key, growth);
+        direct_shrink = direct_shrink.saturating_add(shrink);
     }
     ledger.remove(&install_key, direct_shrink);
 
@@ -345,9 +353,9 @@ fn reserve_wave_outputs(
                     let old = current_sizes
                         .insert(crate::artifact::physical_path_key(&entry.destination), 0)
                         .unwrap_or(0);
-                    ledger.add(vfs_key, entry.expected_size.saturating_sub(old));
-                    direct_shrink =
-                        direct_shrink.saturating_add(old.saturating_sub(entry.expected_size));
+                    let (growth, shrink) = replacement_space_delta(old, entry.expected_size);
+                    ledger.add(vfs_key, growth);
+                    direct_shrink = direct_shrink.saturating_add(shrink);
                 } else {
                     ledger.add(work_key.unwrap_or(vfs_key), entry.expected_size);
                 }

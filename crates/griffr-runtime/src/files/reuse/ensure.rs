@@ -271,21 +271,15 @@ async fn ensure_game_files_impl(
     let task_progress = crate::task_pool::TaskProgress::new(progress)
         .with_verify(ProgressLane::FILE_ENSURE_VERIFY, total)
         .with_download(ProgressLane::FILE_ENSURE_DOWNLOAD);
-    let mut local_runner;
-    let runner = match task_pool_runner {
-        Some(runner) => runner,
-        None => {
-            local_runner = crate::task_pool::TaskPoolRunner::new(
-                crate::task_pool::TaskPoolConfig::for_file_ensure(),
-            )?;
-            &mut local_runner
-        }
-    };
-    let run_result = if config.direct_writes {
-        runner.run_install_files(tasks, task_progress, install_path)
-    } else {
-        runner.run_batch(tasks, task_progress)
-    };
+    let run_result = crate::task_pool::run_with_optional_task_pool(
+        tasks,
+        task_progress,
+        task_pool_runner,
+        crate::task_pool::TaskPoolExecutionOptions {
+            config: crate::task_pool::TaskPoolConfig::for_file_ensure(),
+            direct_write_root: config.direct_writes.then_some(install_path),
+        },
+    );
     if let Some(session) = archive_session.as_ref() {
         session.cleanup();
     }

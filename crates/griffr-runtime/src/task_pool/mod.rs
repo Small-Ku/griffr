@@ -37,6 +37,32 @@ pub use types::{
 };
 pub use workload::*;
 
+pub(crate) struct TaskPoolExecutionOptions<'a> {
+    pub config: TaskPoolConfig,
+    pub direct_write_root: Option<&'a std::path::Path>,
+}
+
+pub(crate) fn run_with_optional_task_pool(
+    tasks: Vec<Task>,
+    progress: TaskProgress,
+    caller_runner: Option<&mut TaskPoolRunner>,
+    options: TaskPoolExecutionOptions<'_>,
+) -> crate::error::Result<TaskPoolResult> {
+    match caller_runner {
+        Some(runner) => match options.direct_write_root {
+            Some(root) => runner.run_install_files(tasks, progress, root),
+            None => runner.run_batch(tasks, progress),
+        },
+        None => match options.direct_write_root {
+            Some(root) => {
+                let mut runner = TaskPoolRunner::new(options.config)?;
+                runner.run_install_files(tasks, progress, root)
+            }
+            None => run_tasks_with_progress(tasks, options.config, progress),
+        },
+    }
+}
+
 #[cfg(test)]
 #[path = "test/mod.rs"]
 mod test;

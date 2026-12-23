@@ -124,10 +124,10 @@ impl PrefixStamp {
         }
         let stat = unsafe { stat.assume_init() };
         Ok(Self {
-            id: (stat.st_dev as u64, stat.st_ino as u128),
+            id: (stat.st_dev.into(), stat.st_ino as u128),
             len: stat.st_size as u64,
             modified: stat.st_mtime as u128 * 1_000_000_000 + stat.st_mtime_nsec as u128,
-            links: stat.st_nlink as u64,
+            links: stat.st_nlink.into(),
             regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
         })
     }
