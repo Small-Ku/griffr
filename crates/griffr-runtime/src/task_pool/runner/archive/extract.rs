@@ -422,6 +422,7 @@ pub(crate) fn run_save_patch_plan(
     patch_check: Arc<PatchCheckWork>,
     extract_shards: usize,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&Path>,
 ) -> TaskRun {
     let staging_dir = match work.prepared.lock().unwrap().as_ref() {
         Some(prepared) => prepared.staging_dir.clone(),
@@ -441,6 +442,7 @@ pub(crate) fn run_save_patch_plan(
         patch_check.verification_cache(),
         measured_relocation_bytes,
         &work.excluded_commit_paths,
+        direct_write_root.map(|_| work.expected_files.as_ref()),
     );
     match result {
         Ok(patch_plan) => {
@@ -506,6 +508,7 @@ pub(crate) fn run_extract_archive_shard(
     shard: ArchiveShardTask,
     extraction_progress_buffer_bytes: usize,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&Path>,
 ) -> TaskRun {
     let work = shard.work.clone();
     let archive_index = shard.archive_index.clone();
@@ -552,6 +555,7 @@ pub(crate) fn run_extract_archive_shard(
             &work.expected_files,
             extraction_progress_buffer_bytes,
             &mut on_extract_progress,
+            direct_write_root,
             |source, normalized, digest| {
                 let lookup = normalized.to_ascii_lowercase();
                 if let Some(expected) = work.expected_files.get(&lookup) {
@@ -636,6 +640,7 @@ pub(crate) fn run_extract_archive_shard(
             &work.expected_files,
             extraction_progress_buffer_bytes,
             &mut on_extract_progress,
+            None,
             |source, normalized, _| {
                 if let Some(sizes) = hdiff_inputs.get(&normalized.to_ascii_lowercase()) {
                     for &(old_size, new_size) in sizes {

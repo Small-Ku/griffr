@@ -119,7 +119,11 @@ pub(super) fn commit_local_patch_output(
     source: &Path,
     destination: &Path,
     expectation: &ArtifactExpectation,
+    direct_write_root: Option<&Path>,
 ) -> Result<ArtifactProof> {
+    if let Some(root) = direct_write_root {
+        crate::task_pool::fs_ops::path_safety::check_direct_path(root, destination)?;
+    }
     let temporary = stage_local_patch_output(destination)?;
     if std::fs::hard_link(source, temporary.path()).is_ok() {
         return commit_verified_artifact(
@@ -127,6 +131,16 @@ pub(super) fn commit_local_patch_output(
             destination,
             expectation,
             ArtifactSource::LocalPatch,
+        );
+    }
+    if let Some(root) = direct_write_root {
+        drop(temporary);
+        return copy_patch_output_direct(
+            source,
+            destination,
+            expectation,
+            ArtifactSource::LocalPatch,
+            root,
         );
     }
     let copied = copy_file_with_hash(source, temporary.path(), expectation.expected_hash())?;
@@ -137,6 +151,37 @@ pub(super) fn commit_local_patch_output(
         ArtifactSource::LocalPatch,
         &copied,
     )
+}
+
+fn copy_patch_output_direct(
+    source: &Path,
+    destination: &Path,
+    expectation: &ArtifactExpectation,
+    artifact_source: ArtifactSource,
+    root: &Path,
+) -> Result<ArtifactProof> {
+    crate::task_pool::fs_ops::path_safety::check_direct_path(root, destination)?;
+    if crate::artifact::physical_path_key(source) == crate::artifact::physical_path_key(destination)
+    {
+        return super::super::artifact::verify_artifact(destination, expectation, artifact_source);
+    }
+    match std::fs::remove_file(destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let digest = copy_file_with_hash(source, destination, expectation.expected_hash())?;
+    let result = commit_observed_artifact(
+        destination,
+        destination,
+        expectation,
+        artifact_source,
+        &digest,
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_file(destination);
+    }
+    result
 }
 
 #[cfg(feature = "hdiff-patch")]
@@ -157,6 +202,13 @@ pub(super) fn commit_hdiff_patch_output(
         })?;
     }
     let expectation = ArtifactExpectation::new(logical_path, expected_md5, Some(expected_size));
+    if temp_path == dest_path {
+        return super::super::artifact::verify_artifact(
+            dest_path,
+            &expectation,
+            ArtifactSource::HdiffPatch,
+        );
+    }
     if copy_to_destination_temp {
         let local_temp = stage_hdiff_output(install_root, dest_path, None)?;
         let digest =
@@ -199,6 +251,45 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn direct_patch_copy_preserves_source_and_shared_old_inode() {
+        use md5::Digest;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("patch");
+        let destination = temp.path().join("target");
+        let peer = temp.path().join("peer");
+        std::fs::write(&source, b"new-data").unwrap();
+        std::fs::write(&peer, b"old-data").unwrap();
+        std::fs::hard_link(&peer, &destination).unwrap();
+        let expectation = ArtifactExpectation::new(
+            "target",
+            griffr_core::to_hex(&md5::Md5::digest(b"new-data")),
+            Some(8),
+        );
+        let proof = copy_patch_output_direct(
+            &source,
+            &destination,
+            &expectation,
+            ArtifactSource::LocalPatch,
+            temp.path(),
+        )
+        .unwrap();
+        assert!(proof.is_current());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new-data");
+        assert_eq!(std::fs::read(&peer).unwrap(), b"old-data");
+        let invalid = ArtifactExpectation::new("target", "00".repeat(16), Some(8));
+        assert!(copy_patch_output_direct(
+            &source,
+            &destination,
+            &invalid,
+            ArtifactSource::LocalPatch,
+            temp.path()
+        )
+        .is_err());
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"new-data");
+    }
 
     #[test]
     fn recovery_reclaims_only_its_unlocked_output_after_process_termination() {

@@ -173,7 +173,7 @@ pub async fn install(
         session.sender(),
     )
     .await
-    .context("Failed to materialize YoStar game files")?;
+    .context("Failed to install YoStar game files")?;
     session.finish();
     progress.finish();
     if !summary.issues.is_empty() {
@@ -278,11 +278,8 @@ pub async fn update(
         &release.config.game_latest_version,
         &release.config.game_latest_file_path,
     )?;
-    report_change_start(
-        start_install_change(&local.install_path, &change)?,
-        "update",
-        &release.config.game_latest_version,
-    );
+    let change_start = start_install_change(&local.install_path, &change)?;
+    report_change_start(change_start, "update", &release.config.game_latest_version);
 
     let blocking = if let Some(current) = current.as_ref() {
         cleanup_yostar_obsolete_files(&local.install_path, current, &release.manifest, true).await?
@@ -303,7 +300,11 @@ pub async fn update(
     );
     let summary = ensure_yostar_files_with_pool(
         &local.install_path,
-        current.as_ref(),
+        if change_start == InstallChangeStart::New {
+            current.as_ref()
+        } else {
+            None
+        },
         &release.manifest,
         &cdn_roots(&release),
         &reuse_paths,
@@ -314,7 +315,7 @@ pub async fn update(
         session.sender(),
     )
     .await
-    .context("Failed to materialize YoStar update")?;
+    .context("Failed to write YoStar update files")?;
     session.finish();
     progress.finish();
     if !summary.issues.is_empty() {

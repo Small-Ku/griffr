@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -66,6 +67,80 @@ fn invalid_path(label: &str, detail: &str) -> Error {
         context: "Invalid path: ",
         detail: format!("{label} {detail}"),
     }
+}
+
+fn reject_link(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let linked = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        linked || metadata.file_attributes() & 0x400 != 0
+    };
+    if linked {
+        return Err(Error::Message {
+            context: "Invalid path: ",
+            detail: format!("Refusing direct write through link {}", path.display()),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn archive_direct_destination(
+    root: Option<&Path>,
+    normalized: &str,
+    expected: Option<&griffr_hypergryph_api::GameFileEntry>,
+) -> Option<PathBuf> {
+    let (root, expected) = root.zip(expected)?;
+    if crate::is_launcher_metadata_path(normalized)
+        || crate::is_griffr_private_path(Path::new(normalized))
+    {
+        return None;
+    }
+    Some(root.join(&expected.path))
+}
+
+pub(crate) fn patch_direct_destination<'a>(
+    plan: &crate::PatchPlan,
+    entry: &crate::PlannedPatchEntry,
+    root: Option<&'a Path>,
+) -> Option<&'a Path> {
+    root.filter(|root| {
+        plan.install_root == *root
+            && entry.destination.starts_with(root)
+            && match &entry.source {
+                crate::PlannedPatchSource::AlreadyPresent => false,
+                crate::PlannedPatchSource::Local { .. } => true,
+                crate::PlannedPatchSource::Hdiff { base, .. } => {
+                    plan.work_dir.is_none()
+                        && crate::artifact::physical_path_key(base)
+                            != crate::artifact::physical_path_key(&entry.destination)
+                }
+            }
+    })
+}
+
+pub(crate) fn check_direct_path(root: &Path, dest: &Path) -> Result<()> {
+    let relative = dest.strip_prefix(root).map_err(|_| Error::Message {
+        context: "Invalid path: ",
+        detail: format!("Destination outside install root: {}", dest.display()),
+    })?;
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(Error::Message {
+                context: "Invalid path: ",
+                detail: format!("Invalid direct write path {}", dest.display()),
+            });
+        }
+        path.push(component);
+        reject_link(&path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

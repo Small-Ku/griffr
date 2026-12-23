@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use griffr_core::BackendKind;
 use griffr_core::{ChannelPair, GameId, RegionId};
 use griffr_hypergryph_api::client::ApiClient;
-use griffr_runtime::task_pool::TaskPoolRunner;
+use griffr_runtime::task_pool::{InstallPayloadWriteMode, TaskPoolRunner};
 use griffr_runtime::{
     finish_install_change, finish_vfs_plan, is_launcher_metadata_path, read_install_change,
     run_integrity_pool, start_install_change, sync_launcher_metadata, ContentPlan, FileIssue,
@@ -211,6 +211,16 @@ async fn verify_one(
     scope: Option<crate::VerifyScopeArg>,
     opts: GlobalOptions,
 ) -> Result<serde_json::Value> {
+    let _write_lock = if repair && !opts.is_dry_run() {
+        Some(griffr_runtime::InstallWriteLock::acquire(&local.install_path).await?)
+    } else {
+        None
+    };
+    let local = if _write_lock.is_some() {
+        griffr_runtime::detect_local_install(&local.install_path).await?
+    } else {
+        local
+    };
     if local.backend() == BackendKind::Yostar {
         let (game_override, region_override) = match remote_override {
             Some(RemoteTarget::Yostar { game, region }) => (Some(game), Some(region)),
@@ -577,6 +587,11 @@ async fn verify_one(
         },
         &[],
         execute_repairs,
+        if execute_repairs && effective_scope != crate::VerifyScopeArg::Resources {
+            InstallPayloadWriteMode::Direct
+        } else {
+            InstallPayloadWriteMode::Staged
+        },
         &source_roots,
         force_copy,
         relink_reuse,

@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use griffr_core::{ChannelPair, GameId, RegionId};
 use griffr_hypergryph_api::client::ApiClient;
 use griffr_runtime::task_pool::{
-    archive_expected_files, plan_archive_groups, ArchiveRetention, ArchiveSource, Task,
-    TaskGraphBuilder, TaskOutcome, TaskPoolRunner, TaskProgress,
+    archive_expected_files, plan_archive_groups, ArchiveRetention, ArchiveSource,
+    InstallPayloadWriteMode, Task, TaskGraphBuilder, TaskOutcome, TaskPoolRunner, TaskProgress,
 };
 use griffr_runtime::{
     ensure_game_files_from_manifest_with_pool, finish_install_change, finish_vfs_plan,
@@ -221,6 +221,7 @@ pub(super) async fn install_hypergryph(
             griffr_runtime::IntegritySelection::GameFiles,
             &[],
             true,
+            InstallPayloadWriteMode::Direct,
             &source_roots,
             force_copy,
             !source_roots.is_empty(),
@@ -238,21 +239,14 @@ pub(super) async fn install_hypergryph(
                 summary.issues.len()
             );
         }
-        finish_vfs_plan(&install_path, &vfs_plan, true)
-            .await
-            .context("Failed to finish the resource baseline after resumed install verification")?;
-        content_plan
-            .refresh_delivery(&api_client, &install_target.api)
-            .await
-            .context("Failed to refresh launcher metadata URLs")?;
-        sync_launcher_metadata(&api_client, &install_path, content_plan.snapshot())
-            .await
-            .context("Failed to sync launcher metadata after resumed install verification")?;
-        content_plan
-            .reclaim_payload_temps(change_state.sync_vfs, true)
-            .await?;
-        finish_install_change(&install_path, &change_state)
-            .context("Failed to remove the install change marker")?;
+        finish_install_change_and_metadata(
+            &api_client,
+            &install_target.api,
+            &mut content_plan,
+            &vfs_plan,
+            &change_state,
+        )
+        .await?;
         ui::print_success("Install resume finished");
         return Ok(());
     }
@@ -339,7 +333,8 @@ pub(super) async fn install_hypergryph(
             .with_commit(commit_lane)
             .with_patch(patch_lane)
             .with_delete(delete_lane);
-        let result = task_pool.run_graph(graph.build_checked()?, task_progress)?;
+        let result =
+            task_pool.run_install_graph(graph.build_checked()?, task_progress, &install_path)?;
         progress_session.finish();
         progress.finish();
 
@@ -406,6 +401,7 @@ pub(super) async fn install_hypergryph(
                 source_roots,
                 archive_packs: content_plan.snapshot().package.packs.clone(),
                 skip_destination_check: !install_path_had_entries,
+                write_mode: InstallPayloadWriteMode::Direct,
             },
             Some(&mut task_pool),
             ensure_session.sender(),
@@ -442,6 +438,7 @@ pub(super) async fn install_hypergryph(
         griffr_runtime::IntegritySelection::GameFiles,
         &already_verified_paths,
         true,
+        InstallPayloadWriteMode::Direct,
         &[],
         false,
         false,
@@ -470,22 +467,41 @@ pub(super) async fn install_hypergryph(
         );
     }
 
-    finish_vfs_plan(&install_path, &vfs_plan, true)
+    finish_install_change_and_metadata(
+        &api_client,
+        &install_target.api,
+        &mut content_plan,
+        &vfs_plan,
+        &change_state,
+    )
+    .await?;
+
+    ui::print_success("Install finished");
+    Ok(())
+}
+
+async fn finish_install_change_and_metadata(
+    api_client: &ApiClient,
+    api_target: &griffr_hypergryph_api::ApiTarget,
+    content_plan: &mut ContentPlan,
+    vfs_plan: &VfsTaskPlan,
+    change_state: &InstallChangeState,
+) -> Result<()> {
+    let install_path = content_plan.install_root().to_path_buf();
+    finish_vfs_plan(&install_path, vfs_plan, true)
         .await
-        .context("Failed to finish the resource baseline after final install verification")?;
+        .context("Failed to finish the resource baseline after install verification")?;
     content_plan
-        .refresh_delivery(&api_client, &install_target.api)
+        .refresh_delivery(api_client, api_target)
         .await
         .context("Failed to refresh launcher metadata URLs")?;
-    sync_launcher_metadata(&api_client, &install_path, content_plan.snapshot())
+    sync_launcher_metadata(api_client, &install_path, content_plan.snapshot())
         .await
-        .context("Failed to sync launcher metadata after final install verification")?;
+        .context("Failed to sync launcher metadata after install verification")?;
     content_plan
         .reclaim_payload_temps(change_state.sync_vfs, true)
         .await?;
-    finish_install_change(&install_path, &change_state)
+    finish_install_change(&install_path, change_state)
         .context("Failed to remove the install change marker")?;
-
-    ui::print_success("Install finished");
     Ok(())
 }

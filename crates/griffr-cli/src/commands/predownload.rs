@@ -204,8 +204,17 @@ pub async fn fetch(
     output_dir: Option<PathBuf>,
     opts: GlobalOptions,
 ) -> Result<()> {
+    let root = griffr_runtime::resolve_install_path(&path).await?;
+    if !griffr_runtime::path_is_dir_or_err(&root).await? {
+        anyhow::bail!("Install directory does not exist: {}", root.display());
+    }
+    let _write_lock = if opts.is_dry_run() {
+        None
+    } else {
+        Some(griffr_runtime::InstallWriteLock::acquire(&root).await?)
+    };
     let (local, version_info, pre_patch, current_version) =
-        print_predownload_status(&path, overrides).await?;
+        print_predownload_status(&root, overrides).await?;
     let stage_dir = output_dir.unwrap_or_else(|| {
         stage_dir_for_request(
             &local.install_path,
@@ -281,8 +290,17 @@ pub async fn fetch(
 }
 
 pub async fn resume(path: PathBuf, opts: GlobalOptions) -> Result<()> {
+    let root = griffr_runtime::resolve_install_path(&path).await?;
+    if !griffr_runtime::path_is_dir_or_err(&root).await? {
+        anyhow::bail!("Install directory does not exist: {}", root.display());
+    }
+    let _write_lock = if opts.is_dry_run() {
+        None
+    } else {
+        Some(griffr_runtime::InstallWriteLock::acquire(&root).await?)
+    };
     let mut runner = TaskPoolRunner::new(opts.task_pool_config())?;
-    resume_with_pool(path, opts, &mut runner).await
+    resume_with_pool(root, opts, &mut runner).await
 }
 
 pub(super) async fn resume_with_pool(
@@ -344,6 +362,13 @@ pub(super) async fn resume_with_pool(
         ),
     };
 
+    if opts.is_dry_run() {
+        opts.dry_run(format!(
+            "Would resume local extracted patch state at {}",
+            install_root.display()
+        ));
+        return Ok(());
+    }
     ui::print_phase(format!(
         "Resuming local extracted patch state at {}",
         install_root.display()
@@ -368,7 +393,11 @@ pub(super) async fn resume_with_pool(
         .with_commit(commit_lane)
         .with_patch(patch_lane)
         .with_delete(delete_lane);
-    let result = task_pool_runner.run_batch(vec![root_task], task_progress)?;
+    let result = task_pool_runner.run_install_graph(
+        griffr_runtime::task_pool::TaskGraph::from_tasks(vec![root_task]),
+        task_progress,
+        &install_root,
+    )?;
     progress_session.finish();
     progress.finish();
 

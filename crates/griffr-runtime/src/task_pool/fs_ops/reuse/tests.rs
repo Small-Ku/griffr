@@ -69,6 +69,7 @@ async fn async_copy_hashes_while_writing_and_commits_verified_bytes() {
         "destination.bin",
         &crate::ContentHash::from(&expected_md5),
         payload.len() as u64,
+        None,
     )
     .await
     .unwrap();
@@ -98,6 +99,7 @@ async fn async_copy_mismatch_keeps_existing_destination() {
         "destination.bin",
         &crate::ContentHash::Md5("00000000000000000000000000000000".to_string()),
         8,
+        None,
     )
     .await
     .unwrap_err();
@@ -121,4 +123,46 @@ async fn volume_identity_is_stable_within_one_temp_directory() {
         storage_volume_id(&destination),
         "missing destination paths should resolve through their existing ancestor"
     );
+}
+
+#[compio::test]
+async fn direct_copy_preserves_shared_inode_and_removes_invalid_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.bin");
+    let destination = temp.path().join("destination.bin");
+    let peer = temp.path().join("peer.bin");
+    std::fs::write(&source, b"new-data").unwrap();
+    std::fs::write(&peer, b"old-data").unwrap();
+    std::fs::hard_link(&peer, &destination).unwrap();
+    let hash = crate::ContentHash::from(griffr_core::to_hex(&<Md5 as md5::Digest>::digest(
+        b"new-data",
+    )));
+    let proof = copy_verified_file_async(
+        &source,
+        &destination,
+        "destination.bin",
+        &hash,
+        8,
+        Some(temp.path()),
+    )
+    .await
+    .unwrap();
+    assert!(proof.is_current());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"new-data");
+    assert_eq!(std::fs::read(&peer).unwrap(), b"old-data");
+    assert_eq!(std::fs::read(&source).unwrap(), b"new-data");
+    let bad_hash = crate::ContentHash::Md5("0".repeat(32));
+    assert!(copy_verified_file_async(
+        &source,
+        &destination,
+        "destination.bin",
+        &bad_hash,
+        8,
+        Some(temp.path())
+    )
+    .await
+    .is_err());
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(&peer).unwrap(), b"old-data");
+    assert_eq!(std::fs::read(&source).unwrap(), b"new-data");
 }

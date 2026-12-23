@@ -68,11 +68,9 @@ Archive extraction, manifest loading, and delete plans reject paths inside `.gri
 
 ### 4. Unified Final-File Lifecycle
 
-All write paths (archive extraction, patch apply, resource sync, reuse, repair) follow one final-file contract:
+All final-file writers resolve a source, write the requested bytes, verify size and content hash, and emit an ArtifactProof only for verified output. An active install change allows ordinary payloads to be written to their final paths, including resumable HTTP prefixes. Nontransactional writes, launcher metadata, and patch outputs whose old base must survive a failed decode retain the required atomic replacement or staging boundary.
 
-```text
-resolve source -> create temp output -> verify size & content hash -> atomic replace -> emit ArtifactProof
-```
+Mutating CLI commands acquire an OS file lock at .griffr/write.lock before reading the change state and retain it through final metadata commit. The empty lock file is not an install marker. Its presence alone neither blocks launch nor establishes uninstall ownership. Uninstall and detach remove the lock only after recursive deletion has finished. The lock coordinates cooperating Griffr commands, not external launchers or processes.
 
 - `ArtifactExpectation`: Target file path, size, and algorithm-tagged content hash.
 - `ArtifactSource`: Byte origin (archive, CDN, patch, reuse, etc.).
