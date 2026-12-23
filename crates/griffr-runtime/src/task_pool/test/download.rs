@@ -133,6 +133,49 @@ fn ready_partial_is_saved_without_network_request() {
     assert!(!part.exists());
 }
 
+#[test]
+fn direct_complete_prefix_is_proved_or_discarded_by_shared_transition() {
+    use crate::task_pool::download::{prepare_download, DownloadPreparation};
+
+    let temp = tempdir().unwrap();
+    let dest = temp.path().join("done.bin");
+    let payload = b"already complete at final path";
+    let expected_hash = crate::ContentHash::from(griffr_core::to_hex(&Md5::digest(payload)));
+    std::fs::write(&dest, payload).unwrap();
+
+    let proof = match prepare_download(
+        &dest,
+        "done.bin",
+        &expected_hash,
+        Some(payload.len() as u64),
+        Some(temp.path()),
+    )
+    .unwrap()
+    {
+        DownloadPreparation::Done(proof) => proof,
+        DownloadPreparation::Resume(_) => panic!("matching direct prefix should be committed"),
+    };
+    assert_eq!(proof.observed_size(), payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    std::fs::write(&dest, vec![0; payload.len()]).unwrap();
+    let resume = match prepare_download(
+        &dest,
+        "done.bin",
+        &expected_hash,
+        Some(payload.len() as u64),
+        Some(temp.path()),
+    )
+    .unwrap()
+    {
+        DownloadPreparation::Resume(resume) => resume,
+        DownloadPreparation::Done(_) => panic!("same-size corrupt direct prefix must be discarded"),
+    };
+    assert_eq!(resume.offset, 0);
+    assert!(resume.prefix.is_none());
+    assert!(!dest.exists());
+}
+
 fn do_download(
     user_agent: &str,
     url: &str,

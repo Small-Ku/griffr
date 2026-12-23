@@ -35,6 +35,16 @@ struct ResourceBaselineState {
     files: Vec<ManagedResourceFile>,
 }
 
+fn resource_baseline_state(
+    identity: ResourceIdentity,
+    files: &[ManagedResourceFile],
+) -> ResourceBaselineState {
+    ResourceBaselineState {
+        identity,
+        files: files.to_vec(),
+    }
+}
+
 fn state_path(install_root: &Path) -> PathBuf {
     griffr_path(install_root).join(RESOURCE_BASELINE_STATE_NAME)
 }
@@ -230,10 +240,7 @@ pub async fn prune_update_resources(
             detail: "Resource prune plan does not match the active update".into(),
         });
     }
-    let next = ResourceBaselineState {
-        identity: identity.clone(),
-        files: plan.managed_files.clone(),
-    };
+    let next = resource_baseline_state(identity.clone(), &plan.managed_files);
     matching_pending(&pending_path(root), &next).await?;
     let previous = read_state(&state_path(root)).await?;
     if previous.is_none() {
@@ -276,10 +283,7 @@ pub async fn finish_vfs_plan(
         return Ok(());
     };
 
-    let next = ResourceBaselineState {
-        identity,
-        files: plan.managed_files.clone(),
-    };
+    let next = resource_baseline_state(identity, &plan.managed_files);
     let state_path = state_path(install_root);
     let pending_path = pending_path(install_root);
     compio::fs::create_dir_all(griffr_path(install_root))

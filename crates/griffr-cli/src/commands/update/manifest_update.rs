@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use griffr_hypergryph_api::types::{GameFileEntry, GetLatestGameResponse};
-use griffr_runtime::task_pool::TaskPoolRunner;
+use griffr_runtime::task_pool::{InstallPayloadWriteMode, TaskPoolRunner};
 use griffr_runtime::{
     ensure_manifest_delta_with_pool, is_launcher_metadata_path, is_resource_baseline_path,
     ContentPlan, FileMaterializationConfig, LocalInstall, ProgressLane,
@@ -62,7 +62,7 @@ pub(super) async fn update_via_manifest(
             source_roots: source_roots.to_vec(),
             archive_packs: pkg.packs.clone(),
             skip_destination_check: false,
-            direct_writes: true,
+            write_mode: InstallPayloadWriteMode::Direct,
         },
         Some(task_pool_runner),
         ensure_session.sender(),

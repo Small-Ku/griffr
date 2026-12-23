@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use griffr_hypergryph_api::client::ApiClient;
-use griffr_runtime::task_pool::{Task, TaskOutcome, TaskPoolRunner, TaskProgress};
+use griffr_runtime::task_pool::{
+    InstallPayloadWriteMode, Task, TaskOutcome, TaskPoolRunner, TaskProgress,
+};
 use griffr_runtime::{
     finish_vfs_plan, is_launcher_metadata_path, prune_update_resources, run_integrity_pool,
     sync_launcher_metadata, ContentPlan, IntegritySelection, ProgressLane, VfsTaskPlan,
@@ -38,7 +40,7 @@ pub(super) async fn verify_updated_install(
     let install_path = content_plan.install_root().to_path_buf();
     // The archive/patch DAG has completed, including its final base consumers.
     // Reclaim obsolete managed resources before starting independent repairs.
-    let resources_pruned = prune_update_resources(content_plan, &vfs_plan)
+    let early_prune_ran = prune_update_resources(content_plan, &vfs_plan)
         .await
         .context("Failed to reclaim obsolete resources before update verification")?;
     if skip_verify {
@@ -48,7 +50,7 @@ pub(super) async fn verify_updated_install(
             opts,
             task_pool_runner,
         )?;
-        finish_vfs_plan(&install_path, &vfs_plan, !resources_pruned)
+        finish_vfs_plan(&install_path, &vfs_plan, !early_prune_ran)
             .await
             .context("Failed to finish the resource baseline after update tasks")?;
         ui::print_info(
@@ -88,7 +90,7 @@ pub(super) async fn verify_updated_install(
         selection,
         &verified_artifacts,
         true,
-        true,
+        InstallPayloadWriteMode::Direct,
         reuse_roots,
         allow_copy_fallback,
         false,
@@ -123,7 +125,7 @@ pub(super) async fn verify_updated_install(
         );
     }
 
-    finish_vfs_plan(&install_path, &vfs_plan, !resources_pruned)
+    finish_vfs_plan(&install_path, &vfs_plan, !early_prune_ran)
         .await
         .context("Failed to finish the resource baseline after update verification")?;
     content_plan

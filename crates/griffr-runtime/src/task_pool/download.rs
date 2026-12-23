@@ -116,21 +116,72 @@ impl PrefixStamp {
 
 #[cfg(unix)]
 impl PrefixStamp {
-    fn read(file: &impl std::os::fd::AsRawFd) -> io::Result<Self> {
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // The caller owns the borrowed descriptor.
-        if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let stat = unsafe { stat.assume_init() };
+    fn read(file: &std::fs::File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = file.metadata()?;
         Ok(Self {
-            id: (stat.st_dev.into(), stat.st_ino as u128),
-            len: stat.st_size as u64,
-            modified: stat.st_mtime as u128 * 1_000_000_000 + stat.st_mtime_nsec as u128,
-            links: stat.st_nlink.into(),
-            regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
+            id: (metadata.dev(), u128::from(metadata.ino())),
+            len: metadata.len(),
+            modified: metadata.mtime() as u128 * 1_000_000_000 + metadata.mtime_nsec() as u128,
+            links: metadata.nlink(),
+            regular: metadata.is_file(),
         })
     }
+}
+
+fn fresh_download(expected_hash: &ContentHash) -> DownloadPreparation {
+    DownloadPreparation::Resume(DownloadResumeState::new(0, expected_hash.hasher()))
+}
+
+fn discard_download_prefix(
+    prefix_path: &Path,
+    expected_hash: &ContentHash,
+) -> Result<DownloadPreparation> {
+    std::fs::remove_file(prefix_path).map_err(|source| Error::IoAt {
+        action: "remove file or directory",
+        path: prefix_path.to_path_buf(),
+        source,
+    })?;
+    Ok(fresh_download(expected_hash))
+}
+
+fn finish_download_prefix(
+    prefix_path: &Path,
+    dest: &Path,
+    logical_path: &str,
+    expected_hash: &ContentHash,
+    expected_size: Option<u64>,
+    prefix_len: u64,
+    hasher: crate::ContentHasher,
+    stamp: Option<PrefixStamp>,
+) -> Result<DownloadPreparation> {
+    if expected_size.is_some_and(|size| prefix_len > size) {
+        return discard_download_prefix(prefix_path, expected_hash);
+    }
+    if expected_size == Some(prefix_len) {
+        let actual_hash = hasher.finalize();
+        if actual_hash == *expected_hash {
+            let expectation =
+                ArtifactExpectation::new(logical_path, expected_hash.clone(), expected_size);
+            let digest = ArtifactDigest::new(prefix_len, actual_hash);
+            let proof = super::fs_ops::commit_observed_artifact(
+                prefix_path,
+                dest,
+                &expectation,
+                ArtifactSource::Download,
+                &digest,
+            )?;
+            return Ok(DownloadPreparation::Done(proof));
+        }
+        return discard_download_prefix(prefix_path, expected_hash);
+    }
+
+    let resume = match stamp {
+        Some(stamp) => DownloadResumeState::with_prefix(stamp, hasher),
+        None => DownloadResumeState::new(prefix_len, hasher),
+    };
+    Ok(DownloadPreparation::Resume(resume))
 }
 
 fn prepare_direct_download(
@@ -143,7 +194,6 @@ fn prepare_direct_download(
     check_direct_path(root, dest)?;
     // The destination is the only resumable payload in this batch.
     super::fs_ops::retire_download_partial(dest);
-    let fresh = || DownloadPreparation::Resume(DownloadResumeState::new(0, expected_hash.hasher()));
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -158,7 +208,7 @@ fn prepare_direct_download(
     }
     let mut file = match options.open(dest) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(fresh()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(fresh_download(expected_hash)),
         Err(e) => return Err(e.into()),
     };
     let stamp = PrefixStamp::read(&file)?;
@@ -170,8 +220,7 @@ fn prepare_direct_download(
     }
     if stamp.links != 1 || stamp.len == 0 || expected_size.is_none_or(|size| stamp.len > size) {
         drop(file);
-        std::fs::remove_file(dest)?;
-        return Ok(fresh());
+        return discard_download_prefix(dest, expected_hash);
     }
     let mut hasher = expected_hash.hasher();
     let mut remaining = stamp.len;
@@ -194,26 +243,16 @@ fn prepare_direct_download(
         });
     }
     drop(file);
-    if expected_size == Some(stamp.len) {
-        let actual = hasher.finalize();
-        if actual == *expected_hash {
-            let expectation =
-                ArtifactExpectation::new(logical_path, expected_hash.clone(), expected_size);
-            let proof = super::fs_ops::commit_observed_artifact(
-                dest,
-                dest,
-                &expectation,
-                ArtifactSource::Download,
-                &ArtifactDigest::new(stamp.len, actual),
-            )?;
-            return Ok(DownloadPreparation::Done(proof));
-        }
-        std::fs::remove_file(dest)?;
-        return Ok(fresh());
-    }
-    Ok(DownloadPreparation::Resume(
-        DownloadResumeState::with_prefix(stamp, hasher),
-    ))
+    finish_download_prefix(
+        dest,
+        dest,
+        logical_path,
+        expected_hash,
+        expected_size,
+        stamp.len,
+        hasher,
+        Some(stamp),
+    )
 }
 
 /// Inspects a partial download and computes the incremental content-hash prefix in a
@@ -232,10 +271,7 @@ pub(crate) fn prepare_download(
     let metadata = match std::fs::metadata(&part_path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == ErrorKind::NotFound => {
-            return Ok(DownloadPreparation::Resume(DownloadResumeState::new(
-                0,
-                expected_hash.hasher(),
-            )));
+            return Ok(fresh_download(expected_hash));
         }
         Err(source) => {
             return Err(Error::IoAt {
@@ -258,52 +294,22 @@ pub(crate) fn prepare_download(
     let partial_len = metadata.len();
     if let Some(expected_size) = expected_size {
         if partial_len > expected_size {
-            std::fs::remove_file(&part_path).map_err(|source| Error::IoAt {
-                action: "remove file or directory",
-                path: part_path.clone(),
-                source,
-            })?;
-            return Ok(DownloadPreparation::Resume(DownloadResumeState::new(
-                0,
-                expected_hash.hasher(),
-            )));
-        }
-        if partial_len == expected_size {
-            let actual_hash = super::verify::file_hash(&part_path, expected_hash)?;
-            if actual_hash == *expected_hash {
-                let expectation = ArtifactExpectation::new(
-                    logical_path,
-                    expected_hash.clone(),
-                    Some(expected_size),
-                );
-                let digest = ArtifactDigest::new(partial_len, actual_hash);
-                let proof = super::fs_ops::commit_observed_artifact(
-                    &part_path,
-                    dest,
-                    &expectation,
-                    ArtifactSource::Download,
-                    &digest,
-                )?;
-                return Ok(DownloadPreparation::Done(proof));
-            }
-            std::fs::remove_file(&part_path).map_err(|source| Error::IoAt {
-                action: "remove file or directory",
-                path: part_path.clone(),
-                source,
-            })?;
-            return Ok(DownloadPreparation::Resume(DownloadResumeState::new(
-                0,
-                expected_hash.hasher(),
-            )));
+            return discard_download_prefix(&part_path, expected_hash);
         }
     }
 
     let mut hasher = expected_hash.hasher();
     super::fs_ops::hash_file_prefix_into_hasher(&part_path, partial_len, &mut hasher)?;
-    Ok(DownloadPreparation::Resume(DownloadResumeState::new(
+    finish_download_prefix(
+        &part_path,
+        dest,
+        logical_path,
+        expected_hash,
+        expected_size,
         partial_len,
         hasher,
-    )))
+        None,
+    )
 }
 
 pub(crate) async fn do_prepared_download(
@@ -512,18 +518,29 @@ pub(crate) async fn do_prepared_download(
             })?;
 
         if direct && resume_effective {
-            let validation = PrefixStamp::read(&out)
-                .map_err(Error::from)
-                .and_then(|actual| {
-                    if Some(actual) == prefix {
-                        Ok(())
-                    } else {
-                        Err(Error::Message {
-                            context: "Download error: ",
-                            detail: "Destination changed after prefix verification".into(),
-                        })
-                    }
-                });
+            use compio::driver::ToSharedFd;
+            // Duplicate the already-open file handle, not its path. The shared
+            // Compio handle is thread-local; only the owned clone crosses onto
+            // the blocking worker for its metadata query.
+            let validation = match out.to_shared_fd().try_clone() {
+                Ok(file) => {
+                    crate::compat_fs::run_blocking("validate resumed direct prefix", move || {
+                        Ok(PrefixStamp::read(&file)?)
+                    })
+                    .await
+                }
+                Err(error) => Err(Error::from(error)),
+            }
+            .and_then(|actual| {
+                if Some(actual) == prefix {
+                    Ok(())
+                } else {
+                    Err(Error::Message {
+                        context: "Download error: ",
+                        detail: "Destination changed after prefix verification".into(),
+                    })
+                }
+            });
             if let Err(error) = validation {
                 return super::download_write::close_http_output(
                     out,

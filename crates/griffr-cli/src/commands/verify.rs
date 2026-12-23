@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use griffr_core::BackendKind;
 use griffr_core::{ChannelPair, GameId, RegionId};
 use griffr_hypergryph_api::client::ApiClient;
-use griffr_runtime::task_pool::TaskPoolRunner;
+use griffr_runtime::task_pool::{InstallPayloadWriteMode, TaskPoolRunner};
 use griffr_runtime::{
     finish_install_change, finish_vfs_plan, is_launcher_metadata_path, read_install_change,
     run_integrity_pool, start_install_change, sync_launcher_metadata, ContentPlan, FileIssue,
@@ -587,7 +587,11 @@ async fn verify_one(
         },
         &[],
         execute_repairs,
-        execute_repairs && effective_scope != crate::VerifyScopeArg::Resources,
+        if execute_repairs && effective_scope != crate::VerifyScopeArg::Resources {
+            InstallPayloadWriteMode::Direct
+        } else {
+            InstallPayloadWriteMode::Staged
+        },
         &source_roots,
         force_copy,
         relink_reuse,

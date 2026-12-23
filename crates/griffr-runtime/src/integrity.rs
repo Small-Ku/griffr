@@ -154,7 +154,7 @@ pub async fn run_integrity_pool(
     selection: IntegritySelection,
     verified_artifacts: &[ArtifactProof],
     repair: bool,
-    direct_writes: bool,
+    write_mode: crate::task_pool::InstallPayloadWriteMode,
     source_roots: &[PathBuf],
     allow_copy_fallback: bool,
     prefer_reuse: bool,
@@ -289,7 +289,9 @@ pub async fn run_integrity_pool(
         task_pool_runner,
         crate::task_pool::TaskPoolExecutionOptions {
             config: TaskPoolConfig::default(),
-            direct_write_root: (repair && direct_writes).then_some(install_path),
+            direct_write_root: (repair
+                && write_mode == crate::task_pool::InstallPayloadWriteMode::Direct)
+                .then_some(install_path),
         },
     );
     if let Some(session) = archive_repair.as_ref() {

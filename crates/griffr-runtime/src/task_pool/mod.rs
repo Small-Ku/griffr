@@ -37,6 +37,12 @@ pub use types::{
 };
 pub use workload::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPayloadWriteMode {
+    Staged,
+    Direct,
+}
+
 pub(crate) struct TaskPoolExecutionOptions<'a> {
     pub config: TaskPoolConfig,
     pub direct_write_root: Option<&'a std::path::Path>,

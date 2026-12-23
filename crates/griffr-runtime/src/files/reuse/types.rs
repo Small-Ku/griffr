@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::issues::FileIssue;
+use crate::task_pool::InstallPayloadWriteMode;
 use crate::ArtifactProof;
 use griffr_hypergryph_api::PackFile;
 
@@ -17,8 +18,8 @@ pub struct FileMaterializationConfig {
     pub archive_packs: Vec<PackFile>,
     /// Materialize immediately instead of verifying a destination known to be empty.
     pub skip_destination_check: bool,
-    /// Permit partial output at the final path during an active install change.
-    pub direct_writes: bool,
+    /// Choose staged replacement or direct writes inside the active install-change transaction.
+    pub write_mode: InstallPayloadWriteMode,
 }
 
 #[derive(Debug, Clone, Default)]

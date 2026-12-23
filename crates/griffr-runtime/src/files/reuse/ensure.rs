@@ -277,7 +277,9 @@ async fn ensure_game_files_impl(
         task_pool_runner,
         crate::task_pool::TaskPoolExecutionOptions {
             config: crate::task_pool::TaskPoolConfig::for_file_ensure(),
-            direct_write_root: config.direct_writes.then_some(install_path),
+            direct_write_root: (config.write_mode
+                == crate::task_pool::InstallPayloadWriteMode::Direct)
+                .then_some(install_path),
         },
     );
     if let Some(session) = archive_session.as_ref() {
@@ -404,7 +406,7 @@ mod tests {
             source_roots: vec![reuse],
             archive_packs: Vec::new(),
             skip_destination_check: false,
-            direct_writes: false,
+            write_mode: crate::task_pool::InstallPayloadWriteMode::Staged,
         };
         let normal = ensure_manifest_delta_with_pool(
             &install,

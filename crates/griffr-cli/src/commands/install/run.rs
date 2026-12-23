@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use griffr_core::{ChannelPair, GameId, RegionId};
 use griffr_hypergryph_api::client::ApiClient;
 use griffr_runtime::task_pool::{
-    archive_expected_files, plan_archive_groups, ArchiveRetention, ArchiveSource, Task,
-    TaskGraphBuilder, TaskOutcome, TaskPoolRunner, TaskProgress,
+    archive_expected_files, plan_archive_groups, ArchiveRetention, ArchiveSource,
+    InstallPayloadWriteMode, Task, TaskGraphBuilder, TaskOutcome, TaskPoolRunner, TaskProgress,
 };
 use griffr_runtime::{
     ensure_game_files_from_manifest_with_pool, finish_install_change, finish_vfs_plan,
@@ -221,7 +221,7 @@ pub(super) async fn install_hypergryph(
             griffr_runtime::IntegritySelection::GameFiles,
             &[],
             true,
-            true,
+            InstallPayloadWriteMode::Direct,
             &source_roots,
             force_copy,
             !source_roots.is_empty(),
@@ -401,7 +401,7 @@ pub(super) async fn install_hypergryph(
                 source_roots,
                 archive_packs: content_plan.snapshot().package.packs.clone(),
                 skip_destination_check: !install_path_had_entries,
-                direct_writes: true,
+                write_mode: InstallPayloadWriteMode::Direct,
             },
             Some(&mut task_pool),
             ensure_session.sender(),
@@ -438,7 +438,7 @@ pub(super) async fn install_hypergryph(
         griffr_runtime::IntegritySelection::GameFiles,
         &already_verified_paths,
         true,
-        true,
+        InstallPayloadWriteMode::Direct,
         &[],
         false,
         false,
