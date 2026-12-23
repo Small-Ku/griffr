@@ -125,6 +125,8 @@ vc
 
 For KR/EN/JP, both `manifest.name` and launcher `tag` use the corresponding native `Arknights_KR`, `Arknights_EN`, or `Arknights_JP` identity. Griffr uses this native tag as the source of truth when detecting an existing YoStar installation's region.
 
+YoStar file paths are relative to the game root. The observed EN manifest uses both `/Arknights.exe` and `//Arknights.exe` forms; its CDN URL builder removes the provider's leading slash marker before joining the path. The YoStar API boundary removes one or two leading forward slashes and collapses aliases only when their sizes and hashes agree. It rejects repeated-root and ambiguous slash forms, while runtime path validation continues to reject traversal, drive-qualified paths, and backslash UNC paths.
+
 The file `hash` is the expected CRC64-XZ payload checksum. `vc` is a local metadata consistency value calculated as base64-encoded MD5 over serialized object values; it is not an authenticity signature.
 
 ## Normal update vs full repair
