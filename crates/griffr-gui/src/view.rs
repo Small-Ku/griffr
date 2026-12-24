@@ -1556,7 +1556,7 @@ F5 · 重新檢查",
                                         .expanded()
                                         .width(Size::fill())
                                         .placeholder("遊戲安裝資料夾")
-                                        .on_submit(move |value| {
+                                        .on_submit(move |value: String| {
                                             if !value.trim().is_empty() && !model.read().busy {
                                                 inspect(model, PathBuf::from(value.trim()));
                                             }
