@@ -517,7 +517,7 @@ impl Client {
         if current.local.as_ref() != Some(&snapshot.local) {
             return Err("Install identity or version changed; refresh before acting.".into());
         }
-        if action.modifies_install()
+        if (action.modifies_install() || action == Action::Launch)
             && current
                 .launch_state
                 .as_ref()
@@ -620,6 +620,7 @@ fn run_observed(
     };
     if let Some((path, observe)) = observation.as_mut() {
         tail.poll(path, observe);
+        tail.finish(observe);
     }
     // Do not wait indefinitely for a spawned game that might inherit the pipes.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -650,6 +651,7 @@ fn run_observed(
 struct EventTail {
     file: Option<std::fs::File>,
     partial: Vec<u8>,
+    discarding: bool,
 }
 impl EventTail {
     fn poll(&mut self, path: &Path, observe: &mut dyn FnMut(LauncherEvent)) {
@@ -664,17 +666,37 @@ impl EventTail {
             if n == 0 {
                 break;
             }
-            self.partial.extend_from_slice(&chunk[..n]);
+            let mut data = &chunk[..n];
+            if self.discarding {
+                let Some(offset) = data.iter().position(|b| *b == b'\n') else {
+                    continue;
+                };
+                self.discarding = false;
+                data = &data[offset + 1..];
+            }
+            self.partial.extend_from_slice(data);
             while let Some(offset) = self.partial.iter().position(|b| *b == b'\n') {
                 let record = self.partial.drain(..=offset).collect::<Vec<_>>();
-                if let Ok(record) = serde_json::from_slice::<LauncherEventRecord>(&record) {
-                    if record.schema_version == LauncherEventRecord::SCHEMA_VERSION {
-                        observe(record.event);
-                    }
+                if record.len() <= 256 * 1024 {
+                    Self::decode(&record, observe);
                 }
             }
             if self.partial.len() > 256 * 1024 {
                 self.partial.clear();
+                self.discarding = true;
+            }
+        }
+    }
+    fn finish(&mut self, observe: &mut dyn FnMut(LauncherEvent)) {
+        if !self.discarding && !self.partial.is_empty() {
+            Self::decode(&self.partial, observe);
+        }
+        self.partial.clear();
+    }
+    fn decode(bytes: &[u8], observe: &mut dyn FnMut(LauncherEvent)) {
+        if let Ok(record) = serde_json::from_slice::<LauncherEventRecord>(bytes) {
+            if record.schema_version == LauncherEventRecord::SCHEMA_VERSION {
+                observe(record.event);
             }
         }
     }
@@ -918,7 +940,15 @@ esac
         };
         writeln!(&mut writer, "{}", serde_json::to_string(&other).unwrap()).unwrap();
         tail.poll(&path, &mut |e| observations.push(e));
-        assert_eq!(observations, vec![event]);
+        assert_eq!(observations, vec![event.clone()]);
+        writer.write_all(&vec![b'x'; 257 * 1024]).unwrap();
+        tail.poll(&path, &mut |e| observations.push(e));
+        writer.write_all(json.as_bytes()).unwrap();
+        writer.write_all(b"\n").unwrap(); // oversized record suffix must not decode
+        writer.write_all(json.as_bytes()).unwrap(); // final line may omit LF
+        tail.poll(&path, &mut |e| observations.push(e));
+        tail.finish(&mut |e| observations.push(e));
+        assert_eq!(observations, vec![event.clone(), event]);
     }
     #[cfg(unix)]
     #[test]

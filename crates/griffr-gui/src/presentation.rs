@@ -38,10 +38,15 @@ pub fn apply_progress(lanes: &mut Vec<LaneView>, event: ProgressUpdate) {
     let state = &mut lanes[index];
     match event {
         ProgressUpdate::Started { unit, total, .. } => {
+            let finished = if state.unit == Some(unit) {
+                state.finished
+            } else {
+                0
+            };
             *state = LaneView {
                 lane,
                 unit: Some(unit),
-                finished: 0,
+                finished,
                 total,
                 status: LaneStatus::Active,
             };
@@ -81,7 +86,7 @@ impl LaneView {
         };
         match self.total {
             Some(total) => format!("{} / {}", format(self.finished), format(total)),
-            None => format!("{} · total unknown", format(self.finished)),
+            None => format!("{} · 總量未確定", format(self.finished)),
         }
     }
     pub fn percent(&self) -> Option<f32> {

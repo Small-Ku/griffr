@@ -26,6 +26,14 @@ use view::app;
 
 static CLIENT: OnceLock<Client> = OnceLock::new();
 static ACTIVE_JOB: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
+struct ActiveJobGuard;
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOB.store(false, Ordering::Release);
+    }
+}
 
 fn main() {
     CLIENT
@@ -59,6 +67,14 @@ struct Confirmation {
     action: Action,
     plan: Option<UpdatePreview>,
 }
+#[derive(Clone)]
+struct RemovedEntry {
+    entry: library::Entry,
+    index: usize,
+    was_selected: bool,
+    was_last_game: bool,
+    last_group: Option<String>,
+}
 #[derive(Clone, Default)]
 struct Model {
     paths: Vec<PathBuf>,
@@ -80,7 +96,7 @@ struct Model {
     error: Option<String>,
     log: Option<String>,
     preferences: library::Preferences,
-    removed_entry: Option<library::Entry>,
+    removed_entries: Vec<RemovedEntry>,
     preference_error: Option<String>,
 }
 impl Model {
@@ -106,6 +122,21 @@ impl Model {
             path: path.to_owned(),
             label: self.labels.get(path).cloned(),
         };
+        let removed = RemovedEntry {
+            entry,
+            index: self
+                .paths
+                .iter()
+                .position(|p| p == path)
+                .unwrap_or(self.paths.len()),
+            was_selected: self.selected.as_deref() == Some(path),
+            was_last_game: self.preferences.last_game.as_deref() == Some(path),
+            last_group: self
+                .last_by_game
+                .iter()
+                .find(|(_, p)| p.as_path() == path)
+                .map(|(g, _)| g.clone()),
+        };
         if !fixture() {
             if let Some(file) = library::location() {
                 if let Err(e) = library::forget(&file, path) {
@@ -123,33 +154,52 @@ impl Model {
             self.selected = None;
             self.snapshot = None;
             self.snapshot_verified = false;
+            self.confirmation = None;
+            self.error = None;
+            self.lanes.clear();
+            self.integrity = None;
+            self.log = None;
+            self.latest_plan = None;
         }
         if self.preferences.last_game.as_deref() == Some(path) {
             self.preferences.last_game = None;
             self.remember_preferences();
         }
-        self.removed_entry = Some(entry);
+        self.removed_entries.push(removed);
     }
-    fn undo_forget(&mut self) {
-        let Some(entry) = self.removed_entry.clone() else {
-            return;
-        };
+    fn undo_forget(&mut self) -> Option<PathBuf> {
+        if self.busy {
+            return None;
+        }
+        let removed = self.removed_entries.last()?.clone();
+        let entry = &removed.entry;
         if !fixture() {
             if let Some(file) = library::location() {
-                if let Err(e) = library::remember(&file, &entry) {
+                if let Err(e) = library::restore_at(&file, entry, removed.index) {
                     self.preference_error = Some(e);
-                    return;
+                    return None;
                 }
             }
         }
         if !self.paths.contains(&entry.path) {
-            self.paths.push(entry.path.clone());
+            self.paths
+                .insert(removed.index.min(self.paths.len()), entry.path.clone());
         }
-        if let Some(label) = entry.label {
-            self.labels.insert(entry.path, label);
+        if let Some(label) = &entry.label {
+            self.labels.insert(entry.path.clone(), label.clone());
         }
-        self.removed_entry = None;
+        if let Some(group) = removed.last_group {
+            self.last_by_game
+                .entry(group)
+                .or_insert_with(|| entry.path.clone());
+        }
+        if removed.was_last_game && self.preferences.last_game.is_none() {
+            self.preferences.last_game = Some(entry.path.clone());
+            self.remember_preferences();
+        }
+        self.removed_entries.pop();
         self.preference_error = None;
+        (removed.was_selected && self.selected.is_none()).then(|| entry.path.clone())
     }
     fn initial() -> Self {
         if fixture() {
@@ -194,6 +244,8 @@ impl Model {
                 ..Self::default()
             },
             Err(e) => Self {
+                preferences,
+                preference_error,
                 error: Some(e),
                 ..Self::default()
             },
@@ -354,6 +406,7 @@ fn perform(mut model: State<Model>, action: Action) {
     let (sender, receiver) = async_channel::bounded(64);
     let source = client().clone();
     std::thread::spawn(move || {
+        let active = ActiveJobGuard;
         let result = source.execute_job(action, &snapshot, |event| {
             let _ = sender.send_blocking(JobMessage::Event(event));
         });
@@ -361,7 +414,7 @@ fn perform(mut model: State<Model>, action: Action) {
         let refreshed = action
             .modifies_install()
             .then(|| source.inspect(&snapshot.local.path).map(Box::new));
-        ACTIVE_JOB.store(false, Ordering::Release);
+        drop(active);
         let _ = sender.send_blocking(JobMessage::Complete { result, refreshed });
     });
     spawn_in_window(async move {
@@ -404,14 +457,24 @@ fn perform(mut model: State<Model>, action: Action) {
                             Err(e) => {
                                 // Keep the underlying artwork but invalidate action authority.
                                 m.snapshot_verified = false;
-                                m.error = Some(format!("Refresh after operation failed: {e}"));
+                                m.error = Some(match m.error.take() {
+                                    Some(operation) => {
+                                        format!("{operation}; Refresh after operation failed: {e}")
+                                    }
+                                    None => format!("Refresh after operation failed: {e}"),
+                                });
                             }
                         }
                     }
-                    break;
+                    return;
                 }
             }
         }
+        let mut m = model.write();
+        m.busy = false;
+        m.running = None;
+        m.snapshot_verified = false;
+        m.error = Some("Launcher worker ended unexpectedly. Refresh before acting.".into());
     });
 }
 

@@ -54,13 +54,24 @@ pub fn forget(path: &Path, target: &Path) -> Result<(), String> {
     write(path, &entries)
 }
 
+pub fn restore_at(path: &Path, entry: &Entry, index: usize) -> Result<(), String> {
+    let mut entries = read(path)?;
+    if entries.iter().any(|e| e.path == entry.path) {
+        return Ok(());
+    }
+    entries.insert(index.min(entries.len()), entry.clone());
+    write(path, &entries)
+}
 fn write(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(entries).map_err(|e| e.to_string())?;
     let parent = path.parent().ok_or("Missing config directory")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!("library-{}.tmp", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 /// Launcher preferences are independent of game installation or updater state.
@@ -97,7 +108,11 @@ impl Preferences {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let tmp = parent.join(format!("preferences-{}.tmp", std::process::id()));
         fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -136,8 +151,8 @@ mod tests {
         assert_eq!(read(&p).unwrap(), vec![a.clone(), b.clone()]);
         forget(&p, &a.path).unwrap();
         assert_eq!(read(&p).unwrap(), vec![b.clone()]);
-        remember(&p, &a).unwrap();
-        assert_eq!(read(&p).unwrap(), vec![b, a]);
+        restore_at(&p, &a, 0).unwrap();
+        assert_eq!(read(&p).unwrap(), vec![a, b]);
     }
     #[test]
     fn legacy_paths_are_not_guessed_and_migrate_when_identified() {

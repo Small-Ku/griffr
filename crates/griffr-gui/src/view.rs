@@ -2,7 +2,7 @@ use super::chrome::{CAPTION_GAP, CAPTION_SIZE, INSET};
 use super::{ask_operation, client, fixture, inspect, perform, Model, ACTIVE_JOB};
 use freya::prelude::*;
 use freya::winit::window::ResizeDirection;
-use griffr_core::ProgressPhase;
+use griffr_core::{ProgressPhase, ProgressScope};
 use griffr_gui::{
     client::{Action, Primary, Snapshot},
     presentation::{byte_label, LaneStatus, LaneView},
@@ -14,8 +14,8 @@ type Rgb = (u8, u8, u8);
 const WHITE: Rgb = (250, 250, 250);
 const MUTED: Rgb = (200, 203, 208);
 
-fn colors(s: &Snapshot) -> (Rgb, Rgb) {
-    if s.local.known_game.as_deref() == Some("endfield") {
+fn colors(endfield: bool) -> (Rgb, Rgb) {
+    if endfield {
         ((246, 207, 84), (255, 226, 119))
     } else {
         ((35, 186, 239), (97, 211, 247))
@@ -28,8 +28,8 @@ fn pill(text: impl Into<String>, enabled: bool, accent: Rgb, hover: Rgb) -> Butt
         .height(Size::px(60.))
         .corner_radius(30.)
         .enabled(enabled)
-        .background(accent)
-        .hover_background(hover)
+        .background(if enabled { accent } else { (112, 119, 122) })
+        .hover_background(if enabled { hover } else { (112, 119, 122) })
         .color((18, 23, 26))
         .child(
             label()
@@ -102,13 +102,35 @@ enum Overlay {
     Library,
     Channels(String),
     GameActions,
-    Settings(SettingsPage),
+    Confirmation,
+    Settings(SettingsPage, SettingsBack),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     Launcher,
     Library,
     About,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsBack {
+    Home,
+    Library,
+}
+fn open_settings(mut overlay: State<Overlay>, page: SettingsPage) {
+    let back = match &*overlay.read() {
+        Overlay::Library => SettingsBack::Library,
+        Overlay::Settings(_, back) => *back,
+        _ => SettingsBack::Home,
+    };
+    *overlay.write() = Overlay::Settings(page, back);
+}
+fn dismiss_overlay(mut overlay: State<Overlay>) {
+    let next = if matches!(*overlay.read(), Overlay::Settings(_, SettingsBack::Library)) {
+        Overlay::Library
+    } else {
+        Overlay::None
+    };
+    *overlay.write() = next;
 }
 
 fn game_title(group: &str) -> &str {
@@ -119,19 +141,21 @@ fn game_title(group: &str) -> &str {
     }
 }
 fn group_for(m: &Model) -> Option<String> {
+    if m.snapshot_is_current() {
+        return match m
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.local.known_game.as_deref())
+        {
+            Some("endfield") => Some("Endfield".into()),
+            Some("arknights") => Some("Arknights".into()),
+            _ => None,
+        };
+    }
     m.selected
         .as_ref()
         .and_then(|p| m.labels.get(p))
-        .and_then(|l| l.split_once(" · ").map(|(n, _)| n.to_owned()))
-        .or_else(|| {
-            m.snapshot.as_ref().map(|s| {
-                if s.local.known_game.as_deref() == Some("endfield") {
-                    "Endfield".into()
-                } else {
-                    "Arknights".into()
-                }
-            })
-        })
+        .and_then(|l| l.split_once(" · ").map(|(name, _)| name.to_owned()))
 }
 fn fallback_fill(endfield: bool) -> LinearGradient {
     let (a, b, c): (Rgb, Rgb, Rgb) = if endfield {
@@ -201,7 +225,7 @@ pub(super) fn app() -> impl IntoElement {
             None
         }
     });
-    let mut overlay = use_state(|| {
+    let overlay = use_state(|| {
         if startup.read().is_some() {
             Overlay::None
         } else {
@@ -215,7 +239,14 @@ pub(super) fn app() -> impl IntoElement {
         }
     });
     let m = model.read().clone();
-    let visible_overlay = overlay.read().clone();
+    let visible_overlay = if m.confirmation.is_some() {
+        Overlay::Confirmation
+    } else {
+        overlay.read().clone()
+    };
+    let modal_open = matches!(visible_overlay, Overlay::Library | Overlay::Settings(..));
+    #[cfg(target_os = "windows")]
+    super::MODAL_OPEN.store(modal_open, Ordering::Release);
     let known_groups: Vec<String> = grouped_paths(&m)
         .into_keys()
         .filter_map(|name| match name.as_str() {
@@ -265,11 +296,16 @@ pub(super) fn app() -> impl IntoElement {
                 if model.read().confirmation.is_some() && !model.read().busy {
                     model.write().confirmation = None;
                 } else {
-                    *overlay.write() = Overlay::None;
+                    dismiss_overlay(overlay);
                 }
-            } else if e.key == Key::Named(NamedKey::F2) {
-                *overlay.write() = Overlay::Settings(SettingsPage::Launcher);
-            } else if e.key == Key::Named(NamedKey::F5) && !model.read().busy {
+            } else if e.key == Key::Named(NamedKey::F2) && !model.read().busy {
+                model.write().confirmation = None;
+                open_settings(overlay, SettingsPage::Launcher);
+            } else if e.key == Key::Named(NamedKey::F5)
+                && !model.read().busy
+                && !matches!(*overlay.read(), Overlay::Library | Overlay::Settings(..))
+                && model.read().confirmation.is_none()
+            {
                 let path = model.read().selected.clone();
                 if let Some(path) = path {
                     choose_install(overlay, model, path);
@@ -293,7 +329,13 @@ pub(super) fn app() -> impl IntoElement {
                 .layer(10)
                 .window_drag(),
         )
-        .child(window_controls(*maximized.read(), !m.busy, overlay));
+        .child(window_controls(
+            *maximized.read(),
+            !m.busy,
+            !modal_open,
+            m.confirmation.is_none(),
+            overlay,
+        ));
     if !*maximized.read() {
         for (direction, pos, w, h) in resize_regions(size.width, size.height) {
             root = root.child(
@@ -313,6 +355,30 @@ pub(super) fn app() -> impl IntoElement {
             );
         }
     }
+    if matches!(visible_overlay, Overlay::Channels(_) | Overlay::GameActions) {
+        root = root.child(
+            rect()
+                .position(Position::new_global().top(0.).left(0.))
+                .width(Size::window_percent(100.))
+                .height(Size::window_percent(100.))
+                .layer(33)
+                .on_press(move |_| dismiss_overlay(overlay)),
+        );
+    }
+    if !m.removed_entries.is_empty()
+        && !matches!(
+            visible_overlay,
+            Overlay::Settings(SettingsPage::Library, _) | Overlay::Confirmation
+        )
+    {
+        root = root.child(
+            rect()
+                .position(Position::new_global().top(70.).right(30.))
+                .width(Size::px(340.))
+                .layer(43)
+                .child(undo_toast(&m, model)),
+        );
+    }
     match visible_overlay {
         Overlay::Library => {
             let width = (size.width - 132.).clamp(580., 760.);
@@ -322,9 +388,9 @@ pub(super) fn app() -> impl IntoElement {
                     .child(library_dialog(&m, model, overlay)),
             );
         }
-        Overlay::Settings(page) => {
+        Overlay::Settings(page, _) => {
             let width = (size.width - 100.).clamp(660., 780.);
-            let height = (size.height - 100.).clamp(480., 540.);
+            let height = (size.height - 140.).clamp(410., 440.);
             root = root.child(modal_backdrop(overlay)).child(
                 modal_frame(size.width, size.height, width, height)
                     .child(settings_dialog(&m, model, overlay, draft, page)),
@@ -335,14 +401,18 @@ pub(super) fn app() -> impl IntoElement {
     root
 }
 
+fn status_width(width: f32) -> f32 {
+    let content = width - 18. - 10. - RAIL_WIDTH;
+    (content - 30. - 34. - 16. - 310.).clamp(220., 365.)
+}
 fn home(
     m: &Model,
-    model: State<Model>,
+    mut model: State<Model>,
     mut overlay: State<Overlay>,
     visible: &Overlay,
     width: f32,
 ) -> impl IntoElement {
-    let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(_));
+    let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(..));
     let group = group_for(m).unwrap_or_default();
     let title = if group.is_empty() {
         "遊戲啟動器"
@@ -403,7 +473,7 @@ fn home(
             .spacing(4.)
             .child(
                 label()
-                    .text(title)
+                    .text(title.to_owned())
                     .font_size(32.)
                     .font_weight(FontWeight::BOLD)
                     .color(WHITE),
@@ -444,7 +514,7 @@ fn home(
                 .child(label().text("TEST FIXTURE").font_size(10.).color(WHITE)),
         );
     }
-    let left_width = (width - RAIL_WIDTH - 360.).clamp(240., 365.);
+    let left_width = status_width(width);
     let selected = m.selected.clone();
     let identity = m
         .snapshot
@@ -484,7 +554,24 @@ fn home(
             format!("檔案驗證：{issues} 個問題")
         }
     } else if let Some(s) = m.snapshot.as_ref().filter(|_| current) {
-        if let Ok(remote) = &s.update {
+        if primary == Some(Primary::Blocked) {
+            s.preflight
+                .as_ref()
+                .err()
+                .cloned()
+                .or_else(|| {
+                    s.launch_state.as_ref().map(|v| {
+                        format!(
+                            "安裝交易需要處理{}",
+                            v.pending_target
+                                .as_ref()
+                                .map(|x| format!("（目標版本 {x}）"))
+                                .unwrap_or_default()
+                        )
+                    })
+                })
+                .unwrap_or("請先檢查遊戲完整性".into())
+        } else if let Ok(remote) = &s.update {
             if primary == Some(Primary::PreviewUpdate) {
                 format!("可更新至 {}", remote.version)
             } else {
@@ -531,7 +618,7 @@ fn home(
                 .padding((0., 6.))
                 .background((255, 255, 255, 20))
                 .hover_background((255, 255, 255, 45))
-                .enabled(!m.busy && !modal_open)
+                .enabled(!m.busy && !modal_open && m.confirmation.is_none())
                 .child(
                     rect()
                         .horizontal()
@@ -563,34 +650,43 @@ fn home(
                 .color(MUTED)
                 .max_lines(3),
         );
-    let accent = m
-        .snapshot
-        .as_ref()
-        .map(colors)
-        .unwrap_or(((60, 186, 222), (101, 211, 244)))
-        .0;
-    let hover = m
-        .snapshot
-        .as_ref()
-        .map(colors)
-        .unwrap_or(((60, 186, 222), (101, 211, 244)))
-        .1;
+    let (accent, hover) = colors(group == "Endfield");
     // Every active phase uses the same context card and primary action coordinates.
-    if m.busy {
+    if m.busy
+        || m.lanes
+            .iter()
+            .any(|lane| matches!(lane.status, LaneStatus::Failed(_)))
+    {
+        let mut lanes = rect().width(Size::fill()).spacing(6.);
         for lane in &m.lanes {
-            status_card = status_card.child(progress(lane, accent));
+            lanes = lanes.child(progress(lane, accent));
+        }
+        if !m.lanes.is_empty() {
+            status_card = status_card.child(
+                ScrollView::new()
+                    .height(Size::px((m.lanes.len() as f32 * 44.).min(144.)))
+                    .child(lanes),
+            );
         }
     }
-    screen = screen.child(
-        rect()
-            .position(Position::new_absolute().bottom(30.).left(30.))
-            .child(status_card),
-    );
+    let mut left = rect()
+        .position(Position::new_absolute().bottom(30.).left(30.))
+        .spacing(8.);
+    if let Overlay::Channels(name) = visible {
+        left = left
+            .layer(35)
+            .child(channel_menu(m, model, overlay, name, left_width));
+    }
+    screen = screen.child(left.child(status_card));
     let action_area = rect()
         .position(Position::new_absolute().bottom(30.).right(34.))
         .spacing(9.)
         .cross_align(Alignment::End);
-    let mut area = action_area;
+    let mut area = if matches!(visible, Overlay::GameActions) {
+        action_area.layer(35)
+    } else {
+        action_area
+    };
     if let Some(confirm) = &m.confirmation {
         let action = confirm.action;
         let mut box_ = glass().width(Size::px(310.)).child(
@@ -735,14 +831,34 @@ fn home(
                     *overlay.write() = Overlay::None;
                     ask_operation(model, Action::Repair)
                 }))
-                .child(menu_item("安裝位置與遊戲庫", true).on_press(move |_| {
-                    *overlay.write() = Overlay::Settings(SettingsPage::Library)
-                }));
+                .child(
+                    menu_item("安裝位置與遊戲庫", true)
+                        .on_press(move |_| open_settings(overlay, SettingsPage::Library)),
+                );
             if let Err(e) = &s.preflight {
                 menu = menu.child(
                     label()
                         .text(e.chars().take(100).collect::<String>())
                         .font_size(11.)
+                        .color(MUTED),
+                );
+            }
+            if let Some(state) = s
+                .launch_state
+                .as_ref()
+                .filter(|state| state.recovery == griffr_core::LaunchRecovery::NeedsAttention)
+            {
+                menu = menu.child(
+                    label()
+                        .text(format!(
+                            "安裝交易需要處理{}",
+                            state
+                                .pending_target
+                                .as_ref()
+                                .map(|v| format!("（目標版本 {v}）"))
+                                .unwrap_or_default()
+                        ))
+                        .font_size(12.)
                         .color(MUTED),
                 );
             }
@@ -781,9 +897,7 @@ fn home(
         );
     }
     screen = screen.child(area);
-    if let Overlay::Channels(name) = visible {
-        screen = screen.child(channel_menu(m, model, overlay, name, left_width));
-    }
+
     screen
 }
 const RAIL_WIDTH: f32 = 84.;
@@ -816,7 +930,9 @@ fn chrome_button(data: &'static [u8], name: &'static str, enabled: bool, close: 
 fn window_controls(
     maximized: bool,
     close_enabled: bool,
-    mut overlay: State<Overlay>,
+    caption_enabled: bool,
+    settings_allowed: bool,
+    overlay: State<Overlay>,
 ) -> impl IntoElement {
     rect()
         .position(Position::new_global().top(INSET).right(INSET))
@@ -825,13 +941,17 @@ fn window_controls(
         .spacing(CAPTION_GAP)
         .child(
             TooltipContainer::new(Tooltip::new_text("啟動器設定（F2）")).child(
-                chrome_button(SETTINGS_ICON, "啟動器設定", true, false).on_press(move |_| {
-                    *overlay.write() = Overlay::Settings(SettingsPage::Launcher)
-                }),
+                chrome_button(
+                    SETTINGS_ICON,
+                    "啟動器設定",
+                    caption_enabled && close_enabled && settings_allowed,
+                    false,
+                )
+                .on_press(move |_| open_settings(overlay, SettingsPage::Launcher)),
             ),
         )
         .child(TooltipContainer::new(Tooltip::new_text("最小化")).child(
-            chrome_button(MIN_ICON, "最小化", true, false).on_press(|_| {
+            chrome_button(MIN_ICON, "最小化", caption_enabled, false).on_press(|_| {
                 Platform::get().with_window(Platform::window_id(), |w| w.set_minimized(true))
             }),
         ))
@@ -845,7 +965,7 @@ fn window_controls(
                 chrome_button(
                     if maximized { RESTORE_ICON } else { MAX_ICON },
                     if maximized { "還原" } else { "最大化" },
-                    true,
+                    caption_enabled,
                     false,
                 )
                 .on_press(|_| {
@@ -856,12 +976,14 @@ fn window_controls(
             ),
         )
         .child(TooltipContainer::new(Tooltip::new_text("關閉")).child(
-            chrome_button(CLOSE_ICON, "關閉", close_enabled, true).on_press(|_| {
-                // Freya programmatic close bypasses its native on_close hook.
-                if !ACTIVE_JOB.load(Ordering::Acquire) {
-                    Platform::get().close_window(Platform::window_id());
-                }
-            }),
+            chrome_button(CLOSE_ICON, "關閉", close_enabled && caption_enabled, true).on_press(
+                |_| {
+                    // Freya programmatic close bypasses its native on_close hook.
+                    if !ACTIVE_JOB.load(Ordering::Acquire) {
+                        Platform::get().close_window(Platform::window_id());
+                    }
+                },
+            ),
         ))
 }
 fn resize_regions(w: f32, h: f32) -> [(ResizeDirection, Position, f32, f32); 8] {
@@ -975,7 +1097,7 @@ fn game_rail(
     mut overlay: State<Overlay>,
     visible: &Overlay,
 ) -> impl IntoElement {
-    let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(_));
+    let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(..));
     let selected = group_for(m);
     let mut items = rect().width(Size::fill()).spacing(14.).center();
     for (name, paths) in grouped_paths(m) {
@@ -998,7 +1120,7 @@ fn game_rail(
                         (255, 255, 255, 0)
                     })
                     .hover_background((255, 255, 255, 45))
-                    .enabled(!m.busy && !modal_open)
+                    .enabled(!m.busy && !modal_open && m.confirmation.is_none())
                     .child(
                         rect()
                             .width(Size::px(54.))
@@ -1048,7 +1170,7 @@ fn game_rail(
                     .width(Size::fill())
                     .height(Size::px(50.))
                     .corner_radius(12.)
-                    .enabled(!m.busy && !modal_open)
+                    .enabled(!m.busy && !modal_open && m.confirmation.is_none())
                     .background(if matches!(visible, Overlay::Library) {
                         (255, 255, 255, 32)
                     } else {
@@ -1068,7 +1190,7 @@ fn channel_menu(
     width: f32,
 ) -> impl IntoElement {
     let rows = grouped_paths(m).remove(name).unwrap_or_default();
-    let mut box_ = glass().width(Size::px(width)).spacing(4.).child(
+    let box_ = glass().width(Size::px(width)).spacing(4.).child(
         rect()
             .horizontal()
             .content(Content::Flex)
@@ -1089,14 +1211,20 @@ fn channel_menu(
                     .on_press(move |_| *overlay.write() = Overlay::None),
             ),
     );
+    let row_height = (rows.len() as f32 * 52.).clamp(52., 208.);
+    let mut items = rect().width(Size::fill()).spacing(4.);
     for path in rows {
         let desc = m
             .labels
             .get(&path)
             .cloned()
             .unwrap_or_else(|| "未辨識的安裝".into());
+        let channel = desc
+            .split_once(" · ")
+            .map(|(_, v)| v.to_owned())
+            .unwrap_or_else(|| desc.clone());
         let is_current = m.selected.as_ref() == Some(&path) && m.snapshot_is_current();
-        box_ = box_.child(
+        items = items.child(
             Button::new()
                 .flat()
                 .width(Size::fill())
@@ -1114,7 +1242,13 @@ fn channel_menu(
                     rect()
                         .width(Size::fill())
                         .spacing(3.)
-                        .child(label().text(desc).font_size(14.).color(WHITE))
+                        .child(
+                            label()
+                                .text(channel)
+                                .a11y_alt(desc)
+                                .font_size(14.)
+                                .color(WHITE),
+                        )
                         .child(
                             label()
                                 .text(if is_current {
@@ -1129,12 +1263,9 @@ fn channel_menu(
                 .on_press(move |_| choose_install(overlay, model, path.clone())),
         );
     }
-    rect()
-        .position(Position::new_absolute().bottom(154.).left(30.))
-        .layer(35)
-        .child(box_)
+    box_.child(ScrollView::new().height(Size::px(row_height)).child(items))
 }
-fn modal_backdrop(mut overlay: State<Overlay>) -> Rect {
+fn modal_backdrop(overlay: State<Overlay>) -> Rect {
     rect()
         .position(Position::new_global().top(0.).left(0.))
         .width(Size::window_percent(100.))
@@ -1142,7 +1273,7 @@ fn modal_backdrop(mut overlay: State<Overlay>) -> Rect {
         .layer(40)
         .backdrop_blur(10.)
         .background((0, 0, 0, 98))
-        .on_press(move |_| *overlay.write() = Overlay::None)
+        .on_press(move |_| dismiss_overlay(overlay))
 }
 fn modal_frame(w: f32, h: f32, width: f32, height: f32) -> Rect {
     rect()
@@ -1160,8 +1291,9 @@ fn modal_frame(w: f32, h: f32, width: f32, height: f32) -> Rect {
         .shadow((0., 8., 28., 0., (0, 0, 0, 140)))
         .color(WHITE)
         .a11y_role(AccessibilityRole::Dialog)
+        .a11y_alt("啟動器對話框")
 }
-fn modal_header(title: &str, mut overlay: State<Overlay>) -> Rect {
+fn modal_header(title: &str, overlay: State<Overlay>) -> Rect {
     rect()
         .horizontal()
         .width(Size::fill())
@@ -1182,10 +1314,10 @@ fn modal_header(title: &str, mut overlay: State<Overlay>) -> Rect {
                 .corner_radius(16.)
                 .hover_background((255, 255, 255, 28))
                 .child(icon(CLOSE_ICON, "關閉"))
-                .on_press(move |_| *overlay.write() = Overlay::None),
+                .on_press(move |_| dismiss_overlay(overlay)),
         )
 }
-fn library_dialog(m: &Model, model: State<Model>, mut overlay: State<Overlay>) -> impl IntoElement {
+fn library_dialog(m: &Model, model: State<Model>, overlay: State<Overlay>) -> impl IntoElement {
     let groups = grouped_paths(m);
     let mut list = rect().width(Size::fill()).spacing(10.);
     let rows: Vec<_> = groups.into_iter().collect();
@@ -1288,13 +1420,13 @@ fn library_dialog(m: &Model, model: State<Model>, mut overlay: State<Overlay>) -
         .child(ScrollView::new().height(Size::flex(1.)).child(list))
         .child(
             utility("管理遊戲庫／加入安裝", !m.busy)
-                .on_press(move |_| *overlay.write() = Overlay::Settings(SettingsPage::Library)),
+                .on_press(move |_| open_settings(overlay, SettingsPage::Library)),
         )
 }
 fn settings_dialog(
     m: &Model,
     mut model: State<Model>,
-    mut overlay: State<Overlay>,
+    overlay: State<Overlay>,
     draft: State<String>,
     page: SettingsPage,
 ) -> impl IntoElement {
@@ -1333,7 +1465,7 @@ fn settings_dialog(
                         .width(Size::fill())
                         .child(label().text(name).font_size(14.).color(WHITE)),
                 )
-                .on_press(move |_| *overlay.write() = Overlay::Settings(p)),
+                .on_press(move |_| open_settings(overlay, p)),
         );
     }
     let mut body = rect().width(Size::fill()).spacing(10.);
@@ -1423,21 +1555,37 @@ F5 · 重新檢查",
                                     Input::new(draft)
                                         .expanded()
                                         .width(Size::fill())
-                                        .placeholder("遊戲安裝資料夾"),
+                                        .placeholder("遊戲安裝資料夾")
+                                        .on_submit(move |value| {
+                                            if !value.trim().is_empty() && !model.read().busy {
+                                                inspect(model, PathBuf::from(value.trim()));
+                                            }
+                                        }),
                                 ),
                             )
                             .child(
                                 utility("定位", !m.busy && !draft.read().trim().is_empty())
                                     .on_press(move |_| {
-                                        choose_install(
-                                            overlay,
-                                            model,
-                                            PathBuf::from(draft.read().trim()),
-                                        )
+                                        inspect(model, PathBuf::from(draft.read().trim()))
                                     }),
                             ),
                     ),
             );
+            if m.busy {
+                body = body.child(
+                    label()
+                        .text("正在讀取安裝資料，不會修改遊戲檔案。")
+                        .font_size(13.)
+                        .color(MUTED),
+                );
+            } else if let Some(error) = &m.error {
+                body = body.child(
+                    label()
+                        .text(error.clone())
+                        .font_size(12.)
+                        .color((255, 175, 165)),
+                );
+            }
             for path in &m.paths {
                 let p = path.clone();
                 body = body.child(
@@ -1466,27 +1614,8 @@ F5 · 重新檢查",
                         ),
                 );
             }
-            if m.removed_entry.is_some() {
-                body = body.child(
-                    rect()
-                        .width(Size::fill())
-                        .horizontal()
-                        .content(Content::Flex)
-                        .cross_align(Alignment::Center)
-                        .padding(12.)
-                        .corner_radius(8.)
-                        .background((37, 68, 62))
-                        .child(
-                            rect().width(Size::flex(1.)).child(
-                                label()
-                                    .text("已移出遊戲庫，遊戲檔案未刪除。")
-                                    .font_size(13.),
-                            ),
-                        )
-                        .child(
-                            utility("撤銷", true).on_press(move |_| model.write().undo_forget()),
-                        ),
-                );
+            if !m.removed_entries.is_empty() {
+                body = body.child(undo_toast(m, model));
             }
         }
         SettingsPage::About => {
@@ -1550,6 +1679,34 @@ F5 · 重新檢查",
                 .child(ScrollView::new().height(Size::flex(1.)).child(body)),
         )
 }
+fn undo_toast(m: &Model, mut model: State<Model>) -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .horizontal()
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .padding(10.)
+        .corner_radius(10.)
+        .spacing(8.)
+        .background((34, 74, 65))
+        .child(
+            rect().width(Size::flex(1.)).child(
+                label()
+                    .text(format!(
+                        "已移出 {} 個安裝，遊戲檔案未刪除。",
+                        m.removed_entries.len()
+                    ))
+                    .font_size(12.)
+                    .color(WHITE),
+            ),
+        )
+        .child(utility("撤銷", !m.busy).on_press(move |_| {
+            let target = model.write().undo_forget();
+            if let Some(path) = target {
+                inspect(model, path);
+            }
+        }))
+}
 fn setting_toggle(title: &'static str, desc: &'static str, value: bool) -> Button {
     Button::new()
         .flat()
@@ -1607,6 +1764,13 @@ fn metric(name: &'static str, value: String) -> impl IntoElement {
         )
 }
 fn progress(lane: &LaneView, accent: Rgb) -> impl IntoElement {
+    let scope = match lane.lane.scope {
+        ProgressScope::Integrity => "完整性",
+        ProgressScope::FileEnsure => "遊戲檔案",
+        ProgressScope::Vfs => "資源",
+        ProgressScope::Archive => "封包",
+        ProgressScope::Predownload => "預下載",
+    };
     let title = match (lane.lane.scope, lane.lane.phase) {
         (_, ProgressPhase::Verify) => "驗證檔案",
         (_, ProgressPhase::Download) => "下載中",
@@ -1620,7 +1784,7 @@ fn progress(lane: &LaneView, accent: Rgb) -> impl IntoElement {
             .horizontal()
             .width(Size::fill())
             .content(Content::Flex)
-            .child(label().text(title).font_size(12.))
+            .child(label().text(format!("{scope} · {title}")).font_size(12.))
             .child(rect().width(Size::flex(1.)))
             .child(label().text(lane.label()).font_size(12.).color(MUTED)),
     );
@@ -1669,6 +1833,12 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups["Arknights"], vec![a, b]);
         assert_eq!(groups["Endfield"], vec![e]);
+    }
+    #[test]
+    fn local_status_and_confirmation_do_not_overlap_at_minimum_width() {
+        let width = 820.;
+        let content = width - 18. - 10. - RAIL_WIDTH;
+        assert!(30. + status_width(width) + 16. <= content - 34. - 310.);
     }
     #[test]
     fn resize_regions_cover_corners_and_edges() {

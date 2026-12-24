@@ -1,11 +1,12 @@
 //! Windows caption integration. Winit already supplies the resizable window
 //! style and native frame lifecycle; only the maximize/restore hit target and
 //! its non-client mouse handling are needed for drawn caption buttons.
+use super::MODAL_OPEN;
 use freya::winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
-use std::cell::Cell;
+use std::{cell::Cell, sync::atomic::Ordering};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -73,13 +74,18 @@ unsafe extern "system" fn caption_proc(
             }
             WM_NCHITTEST => {
                 let hit = DefSubclassProc(hwnd, message, wparam, lparam);
-                if hit == HTCLIENT as LRESULT && maximize_at_screen(hwnd, lparam) {
+                if !MODAL_OPEN.load(Ordering::Acquire)
+                    && hit == HTCLIENT as LRESULT
+                    && maximize_at_screen(hwnd, lparam)
+                {
                     // The shell observes native hover over HTMAXBUTTON.
                     return HTMAXBUTTON as LRESULT;
                 }
                 return hit;
             }
-            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam == HTMAXBUTTON as WPARAM => {
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+                if wparam == HTMAXBUTTON as WPARAM && !MODAL_OPEN.load(Ordering::Acquire) =>
+            {
                 // A drawn maximize button has no default non-client action.
                 // Capture its press and complete only if release is inside.
                 SetCapture(hwnd);
@@ -100,7 +106,8 @@ unsafe extern "system" fn caption_proc(
                 }
                 // Deliver one native action on release, not on press. Freya's
                 // keyboard/UIA action path remains independent and unchanged.
-                if inside && captured && IsWindow(hwnd) != 0 {
+                if !MODAL_OPEN.load(Ordering::Acquire) && inside && captured && IsWindow(hwnd) != 0
+                {
                     let command = if IsZoomed(hwnd) != 0 {
                         SC_RESTORE
                     } else {

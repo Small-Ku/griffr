@@ -190,6 +190,15 @@ try {
     }
     Start-Sleep -Seconds 2
     Capture 'library'
+    $covered = New-Object LauncherProbe+Rect
+    [LauncherProbe]::GetWindowRect($h,[ref]$covered) | Out-Null
+    $scale=[LauncherProbe]::GetDpiForWindow($h)/96.0
+    $modalX=[int]($covered.Right-78*$scale)
+    $modalY=[int]($covered.Top+33*$scale)
+    $modalPoint=[IntPtr](($modalX -band 0xffff) -bor (($modalY -band 0xffff) -shl 16))
+    $modalHit=[IntPtr]::Zero
+    if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$modalPoint,2,2000,[ref]$modalHit) -eq 0) { throw 'modal WM_NCHITTEST timed out' }
+    Assert-True ($modalHit.ToInt64() -ne 9) 'modal disables native maximize hit target behind backdrop'
     [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 250
@@ -198,7 +207,7 @@ try {
     $null = Wait-Name '最小化' $true
     $null = Wait-Name '關閉' $true
     $null = Wait-Name '明日方舟'
-    $null = Wait-Name '終末地'
+    $null = Wait-Name '明日方舟：終末地'
     # WM_NCHITTEST observes native Windows Snap affordance. HTMAXBUTTON=9.
     $rect = $max.Current.BoundingRectangle
     $x = [int]($rect.Left+$rect.Width/2); $y = [int]($rect.Top+$rect.Height/2)
