@@ -79,6 +79,9 @@ struct Model {
     integrity: Option<(usize, bool)>,
     error: Option<String>,
     log: Option<String>,
+    preferences: library::Preferences,
+    removed_entry: Option<library::Entry>,
+    preference_error: Option<String>,
 }
 impl Model {
     fn snapshot_is_current(&self) -> bool {
@@ -87,6 +90,66 @@ impl Model {
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| self.selected.as_ref() == Some(&s.local.path))
+    }
+    fn remember_preferences(&mut self) {
+        if !fixture() {
+            if let Some(path) = library::Preferences::location() {
+                self.preference_error = self.preferences.save(&path).err();
+            }
+        }
+    }
+    fn forget_entry(&mut self, path: &std::path::Path) {
+        if self.busy || !self.paths.iter().any(|p| p == path) {
+            return;
+        }
+        let entry = library::Entry {
+            path: path.to_owned(),
+            label: self.labels.get(path).cloned(),
+        };
+        if !fixture() {
+            if let Some(file) = library::location() {
+                if let Err(e) = library::forget(&file, path) {
+                    self.preference_error = Some(e);
+                    return;
+                }
+            }
+        }
+        self.preference_error = None;
+        self.paths.retain(|p| p != path);
+        self.labels.remove(path);
+        self.last_by_game.retain(|_, p| p != path);
+        if self.selected.as_deref() == Some(path) {
+            self.previous_media = self.media.get(path).cloned();
+            self.selected = None;
+            self.snapshot = None;
+            self.snapshot_verified = false;
+        }
+        if self.preferences.last_game.as_deref() == Some(path) {
+            self.preferences.last_game = None;
+            self.remember_preferences();
+        }
+        self.removed_entry = Some(entry);
+    }
+    fn undo_forget(&mut self) {
+        let Some(entry) = self.removed_entry.clone() else {
+            return;
+        };
+        if !fixture() {
+            if let Some(file) = library::location() {
+                if let Err(e) = library::remember(&file, &entry) {
+                    self.preference_error = Some(e);
+                    return;
+                }
+            }
+        }
+        if !self.paths.contains(&entry.path) {
+            self.paths.push(entry.path.clone());
+        }
+        if let Some(label) = entry.label {
+            self.labels.insert(entry.path, label);
+        }
+        self.removed_entry = None;
+        self.preference_error = None;
     }
     fn initial() -> Self {
         if fixture() {
@@ -110,11 +173,19 @@ impl Model {
                 ..Self::default()
             };
         }
+        let (preferences, preference_error) = library::Preferences::location()
+            .map(|p| match library::Preferences::load(&p) {
+                Ok(p) => (p, None),
+                Err(e) => (library::Preferences::default(), Some(e)),
+            })
+            .unwrap_or_default();
         match library::location()
             .ok_or("No config directory".to_owned())
             .and_then(|p| library::read(&p))
         {
             Ok(entries) => Self {
+                preferences,
+                preference_error,
                 paths: entries.iter().map(|e| e.path.clone()).collect(),
                 labels: entries
                     .into_iter()
@@ -170,6 +241,10 @@ impl Model {
         self.selected = Some(path);
         self.snapshot = Some(s);
         self.snapshot_verified = true;
+        if self.preferences.last_game != self.selected {
+            self.preferences.last_game = self.selected.clone();
+            self.remember_preferences();
+        }
     }
 }
 fn inspect(mut model: State<Model>, path: PathBuf) {

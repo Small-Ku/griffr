@@ -190,6 +190,9 @@ try {
     }
     Start-Sleep -Seconds 2
     Capture 'library'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 250
     Capture-Accessibility 'accessibility'
     $max = Wait-Name '最大化' $true
     $null = Wait-Name '最小化' $true
@@ -246,6 +249,20 @@ try {
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
     Wait-For { !(Find-Name '管理遊戲') } 'Escape dismisses settings'
     Capture 'ready'
+    [LauncherProbe]::keybd_event(113,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(113,0,2,[UIntPtr]::Zero)
+    $null = Wait-Name '開啟時回到上次遊戲'
+    Capture 'launcher-settings'
+    Capture-Accessibility 'launcher-settings'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    $null = Wait-Name '開始遊戲'
+    Activate-Element (Wait-Name '所有遊戲')
+    $null = Wait-Name '管理遊戲庫／加入安裝'
+    Capture 'library-overlay'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    $null = Wait-Name '開始遊戲'
     $saved = New-Object LauncherProbe+Rect
     [LauncherProbe]::GetWindowRect($h,[ref]$saved) | Out-Null
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,10,10,820,620,4) | Out-Null
@@ -256,7 +273,7 @@ try {
     Capture 'ready-narrow'
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
     Start-Sleep -Milliseconds 300
-    Activate-Element (Wait-Name '終末地')
+    Activate-Element (Wait-Name '明日方舟：終末地')
     Activate-Element (Wait-Name 'Endfield · Update')
     $null = Wait-Name '更新遊戲'
     Capture 'update'

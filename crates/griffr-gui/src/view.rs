@@ -11,7 +11,6 @@ use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, path::PathBuf};
 
 type Rgb = (u8, u8, u8);
-const PANEL: (u8, u8, u8, u8) = (20, 22, 25, 190);
 const WHITE: Rgb = (250, 250, 250);
 const MUTED: Rgb = (200, 203, 208);
 
@@ -25,7 +24,7 @@ fn colors(s: &Snapshot) -> (Rgb, Rgb) {
 fn pill(text: impl Into<String>, enabled: bool, accent: Rgb, hover: Rgb) -> Button {
     Button::new()
         .filled()
-        .width(Size::px(232.))
+        .width(Size::px(194.))
         .height(Size::px(60.))
         .corner_radius(30.)
         .enabled(enabled)
@@ -67,13 +66,6 @@ fn menu_item(text: &'static str, enabled: bool) -> Button {
                 .child(label().text(text).font_size(14.)),
         )
 }
-fn game_name(s: &Snapshot) -> &'static str {
-    if s.local.known_game.as_deref() == Some("endfield") {
-        "Arknights: Endfield"
-    } else {
-        "Arknights"
-    }
-}
 fn concise_identity(s: &Snapshot) -> String {
     format!(
         "{} · {}",
@@ -104,14 +96,126 @@ fn action_text(p: Primary) -> &'static str {
         Primary::Retry => "重新整理",
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Overlay {
+    None,
+    Library,
+    Channels(String),
+    GameActions,
+    Settings(SettingsPage),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    Launcher,
+    Library,
+    About,
+}
+
+fn game_title(group: &str) -> &str {
+    match group {
+        "Arknights" => "明日方舟",
+        "Endfield" => "明日方舟：終末地",
+        other => other,
+    }
+}
+fn group_for(m: &Model) -> Option<String> {
+    m.selected
+        .as_ref()
+        .and_then(|p| m.labels.get(p))
+        .and_then(|l| l.split_once(" · ").map(|(n, _)| n.to_owned()))
+        .or_else(|| {
+            m.snapshot.as_ref().map(|s| {
+                if s.local.known_game.as_deref() == Some("endfield") {
+                    "Endfield".into()
+                } else {
+                    "Arknights".into()
+                }
+            })
+        })
+}
+fn fallback_fill(endfield: bool) -> LinearGradient {
+    let (a, b, c): (Rgb, Rgb, Rgb) = if endfield {
+        ((49, 58, 41), (82, 77, 39), (24, 35, 43))
+    } else {
+        ((20, 43, 62), (37, 75, 88), (27, 34, 53))
+    };
+    LinearGradient::new()
+        .angle(120.)
+        .dither(true)
+        .stop((a, 0.))
+        .stop((b, 46.))
+        .stop((c, 100.))
+}
+fn glass() -> Rect {
+    rect()
+        .padding(14.)
+        .spacing(8.)
+        .corner_radius(14.)
+        .background((20, 22, 26, 181))
+        .backdrop_blur(7.)
+        .shadow((0., 4., 14., 0., (0, 0, 0, 82)))
+        .color(WHITE)
+}
+fn choose_install(mut overlay: State<Overlay>, model: State<Model>, path: PathBuf) {
+    *overlay.write() = Overlay::None;
+    inspect(model, path);
+}
+fn choose_group(
+    mut overlay: State<Overlay>,
+    model: State<Model>,
+    name: String,
+    paths: Vec<PathBuf>,
+) {
+    let target = {
+        let m = model.read();
+        if paths.len() > 1 && m.selected.as_ref().is_some_and(|p| paths.contains(p)) {
+            None
+        } else {
+            m.last_by_game
+                .get(&name)
+                .filter(|p| paths.contains(p))
+                .cloned()
+                .or_else(|| (paths.len() == 1).then(|| paths[0].clone()))
+        }
+    };
+    if let Some(path) = target {
+        choose_install(overlay, model, path);
+    } else {
+        *overlay.write() = Overlay::Channels(name);
+    }
+}
+
 pub(super) fn app() -> impl IntoElement {
     use_init_theme(dark_theme);
     let mut model = use_state(Model::initial);
     let draft = use_state(String::new);
-    let mut library_open = use_state(|| false);
-    let mut options = use_state(|| false);
-    let mut group = use_state(|| None::<String>);
+    let startup = use_state(|| {
+        let m = model.read();
+        if m.preferences.resume_last_game {
+            m.preferences
+                .last_game
+                .as_ref()
+                .filter(|p| m.paths.contains(p))
+                .cloned()
+        } else {
+            None
+        }
+    });
+    let mut overlay = use_state(|| {
+        if startup.read().is_some() {
+            Overlay::None
+        } else {
+            Overlay::Library
+        }
+    });
+    let launch_target = startup.read().clone();
+    use_side_effect_with_deps(&launch_target, move |target| {
+        if let Some(path) = target.clone() {
+            inspect(model, path);
+        }
+    });
     let m = model.read().clone();
+    let visible_overlay = overlay.read().clone();
     let known_groups: Vec<String> = grouped_paths(&m)
         .into_keys()
         .filter_map(|name| match name.as_str() {
@@ -140,500 +244,56 @@ pub(super) fn app() -> impl IntoElement {
             }
         });
     });
-    let in_library = *library_open.read() || (m.snapshot.is_none() && m.selected.is_none());
     let size = *Platform::get().current_window().root_size.read();
     let mut maximized = use_state(|| false);
     use_side_effect_with_deps(&size, move |_| {
         Platform::get().with_window(Platform::window_id(), move |w| {
-            maximized.set(w.is_maximized());
+            maximized.set(w.is_maximized())
         })
     });
-    let page = if in_library {
-        library_view(&m, model, draft, library_open, options, group).into_element()
-    } else if m.snapshot.is_none() {
-        let selected = m.selected.clone();
-        let retry = selected.clone();
-        rect()
-            .width(Size::fill())
-            .height(Size::fill())
-            .background((28, 30, 32))
-            .child(
-                rect()
-                    .position(Position::new_absolute().bottom(40.).left(40.))
-                    .width(Size::px((size.width - RAIL_WIDTH - 80.).max(0.)))
-                    .padding(20.)
-                    .spacing(8.)
-                    .corner_radius(16.)
-                    .background(PANEL)
-                    .child(
-                        label()
-                            .text(if m.busy {
-                                "正在檢查遊戲"
-                            } else {
-                                "無法讀取遊戲"
-                            })
-                            .font_size(24.)
-                            .font_weight(FontWeight::BOLD)
-                            .color(WHITE),
-                    )
-                    .child(
-                        label()
-                            .text(
-                                selected
-                                    .as_ref()
-                                    .map(|p| {
-                                        m.labels
-                                            .get(p)
-                                            .cloned()
-                                            .unwrap_or_else(|| p.display().to_string())
-                                    })
-                                    .unwrap_or_default(),
-                            )
-                            .font_size(14.)
-                            .color(MUTED),
-                    )
-                    .child(
-                        label()
-                            .text(
-                                m.error
-                                    .clone()
-                                    .unwrap_or_else(|| "正在讀取安裝狀態與版本…".into()),
-                            )
-                            .font_size(13.)
-                            .color(MUTED),
-                    )
-                    .child(utility("重試", !m.busy).on_press(move |_| {
-                        if let Some(p) = &retry {
-                            inspect(model, p.clone());
-                        }
-                    })),
-            )
-            .into_element()
-    } else {
-        let s = m.snapshot.as_ref().unwrap();
-        let own_backdrop = m.media.get(&s.local.path).cloned();
-        let has_backdrop = own_backdrop.is_some();
-        let backdrop = own_backdrop.or_else(|| {
-            (!m.media_checked.contains(&s.local.path))
-                .then(|| m.previous_media.clone())
-                .flatten()
-        });
-        let current = m.snapshot_is_current();
-        let requested = m.selected.clone().unwrap_or_else(|| s.local.path.clone());
-        let pending_label = m
-            .labels
-            .get(&requested)
-            .cloned()
-            .unwrap_or_else(|| requested.display().to_string());
-        let (accent, hover) = colors(s);
-        let p = s.primary();
-        let path = s.local.path.clone();
-        let retry_path = path.clone();
-        let mut screen = rect()
-            .width(Size::fill())
-            .height(Size::fill())
-            .background((28, 30, 32));
-        if let Some(img) = backdrop {
-            screen = screen.child(
-                ImageViewer::new(img)
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .position(Position::new_absolute().top(0.).left(0.))
-                    .aspect_ratio(AspectRatio::Max)
-                    .image_cover(ImageCover::Fill)
-                    .loading_placeholder(
-                        rect()
-                            .width(Size::fill())
-                            .height(Size::fill())
-                            .background((28, 30, 32)),
-                    ),
-            );
-        }
-        if !has_backdrop {
-            screen = screen.child(
-                rect()
-                    .position(Position::new_absolute().top(24.).left(24.))
-                    .child(
-                        label()
-                            .text(game_name(s))
-                            .font_size(25.)
-                            .font_weight(FontWeight::BOLD)
-                            .color(WHITE),
-                    )
-                    .child(
-                        label()
-                            .text(if m.media_checked.contains(&s.local.path) {
-                                "背景暫不可用"
-                            } else {
-                                "正在載入背景…"
-                            })
-                            .font_size(12.)
-                            .color(MUTED),
-                    ),
-            );
-        }
-        if fixture() {
-            screen = screen.child(
-                rect()
-                    .position(Position::new_absolute().top(72.).left(24.))
-                    .padding(4.)
-                    .background((10, 12, 14))
-                    .corner_radius(3.)
-                    .child(label().text("TEST FIXTURE").font_size(10.).color(WHITE)),
-            );
-        }
-        let mut content = rect()
-            .position(Position::new_absolute().bottom(124.).right(44.))
-            .width(Size::px(if *options.read() && current && !m.busy {
-                236.
-            } else {
-                360.
-            }))
-            .spacing(8.)
-            .cross_align(Alignment::End);
-        if *options.read() && current && !m.busy {
-            let can_repair = matches!(
-                p,
-                Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair
-            );
-            let mut panel = sheet()
-                .padding(10.)
-                .spacing(3.)
-                .corner_radius(10.)
-                .child(
-                    label()
-                        .text("管理遊戲")
-                        .font_size(16.)
-                        .font_weight(FontWeight::BOLD),
-                )
-                .child(
-                    label()
-                        .text(s.local.path.display().to_string())
-                        .max_lines(2)
-                        .font_size(11.)
-                        .color(MUTED),
-                )
-                .child(menu_item("重新整理", !m.busy).on_press(move |_| {
-                    *options.write() = false;
-                    inspect(model, path.clone());
-                }))
-                .child(menu_item("驗證檔案", !m.busy).on_press(move |_| {
-                    *options.write() = false;
-                    perform(model, Action::Verify)
-                }))
-                .child(
-                    menu_item("修復檔案", !m.busy && can_repair).on_press(move |_| {
-                        *options.write() = false;
-                        ask_operation(model, Action::Repair)
-                    }),
-                );
-            if let Err(e) = &s.preflight {
-                panel = panel.child(
-                    label()
-                        .text(e.chars().take(145).collect::<String>())
-                        .font_size(12.)
-                        .color(MUTED),
-                );
-            }
-            if let Err(e) = &s.update {
-                panel = panel.child(
-                    label()
-                        .text(e.chars().take(145).collect::<String>())
-                        .font_size(12.)
-                        .color(MUTED),
-                );
-            }
-            content = content.child(panel);
-        }
-        if let Some(confirm) = &m.confirmation {
-            let action = confirm.action;
-            let mut panel = sheet().child(
-                label()
-                    .text(match action {
-                        Action::Update => "確認更新",
-                        Action::Recover => "繼續中斷的更新",
-                        Action::Repair => "確認修復",
-                        _ => "確認操作",
-                    })
-                    .font_size(20.)
-                    .font_weight(FontWeight::BOLD),
-            );
-            if let Some(plan) = &confirm.plan {
-                panel = panel
-                    .child(
-                        label()
-                            .text(format!("{}  →  {}", plan.from_version, plan.target_version))
-                            .font_size(15.),
-                    )
-                    .child(
-                        rect()
-                            .horizontal()
-                            .width(Size::fill())
-                            .spacing(20.)
-                            .child(metric(
-                                "下載大小",
-                                plan.declared_transfer_bytes
-                                    .map(byte_label)
-                                    .unwrap_or("Unknown".into()),
-                            ))
-                            .child(metric(
-                                "可用空間",
-                                plan.available_install_bytes
-                                    .map(byte_label)
-                                    .unwrap_or("Unknown".into()),
-                            )),
-                    )
-                    .child(
-                        label()
-                            .text("尖峰磁碟用量：未確定")
-                            .font_size(12.)
-                            .color(MUTED),
-                    );
-            } else {
-                panel = panel.child(
-                    label()
-                        .text("將繼續修改現有遊戲檔案。")
-                        .font_size(13.)
-                        .color(MUTED),
-                );
-            }
-            content = content.child(panel);
-            screen = screen.child(
-                footer_frame(size.width)
-                    .child(
-                        rect()
-                            .width(Size::flex(1.))
-                            .spacing(5.)
-                            .child(
-                                label()
-                                    .text(game_name(s))
-                                    .font_size(18.)
-                                    .font_weight(FontWeight::BOLD)
-                                    .color(WHITE),
-                            )
-                            .child(
-                                label()
-                                    .text(concise_identity(s))
-                                    .font_size(12.)
-                                    .color(MUTED),
-                            ),
-                    )
-                    .child(
-                        utility("取消", !m.busy)
-                            .on_press(move |_| model.write().confirmation = None),
-                    )
-                    .child(
-                        pill("確認", !m.busy, accent, hover)
-                            .on_press(move |_| perform(model, action)),
-                    ),
-            );
-        } else {
-            let mut notice = sheet();
-            let mut shown = false;
-            if m.busy {
-                shown = true;
-                notice = notice.child(
-                    label()
-                        .text(m.running.map(action_status).unwrap_or("正在檢查安裝"))
-                        .font_size(16.)
-                        .font_weight(FontWeight::BOLD),
-                );
-                if m.lanes.is_empty() {
-                    notice = notice.child(label().text("正在準備…").font_size(12.).color(MUTED))
-                }
-                for lane in &m.lanes {
-                    notice = notice.child(progress(lane, accent));
-                }
-            } else if let Some(error) = &m.error {
-                shown = true;
-                notice = notice.child(
-                    label()
-                        .text(error.chars().take(250).collect::<String>())
-                        .font_size(13.)
-                        .color(WHITE),
-                );
-            } else if let Some((issues, _)) = m.integrity {
-                shown = true;
-                notice = notice.child(
-                    label()
-                        .text(format!("{issues} integrity issue(s) remaining"))
-                        .font_size(14.),
-                );
-            } else if current
-                && matches!(
-                    p,
-                    Primary::ResumePatch
-                        | Primary::ResumeUpdate
-                        | Primary::ResumeRepair
-                        | Primary::Blocked
-                )
-            {
-                shown = true;
-                notice = notice.child(
-                    label()
-                        .text(if p == Primary::Blocked {
-                            "遊戲需要檢查"
-                        } else {
-                            "上次更新未完成"
-                        })
-                        .font_size(13.),
-                );
-            } else if current && p == Primary::Launch && s.update.is_err() {
-                shown = true;
-                notice = notice.child(label().text("離線 · 可啟動").font_size(12.).color(MUTED));
-            }
-            if shown && !*options.read() {
-                content = content.child(notice)
-            }
-            let button = if m.busy {
-                pill("處理中…", false, accent, hover)
-            } else if !current {
-                pill("重新檢查", true, accent, hover)
-                    .on_press(move |_| inspect(model, requested.clone()))
-            } else {
-                match p {
-                    Primary::Launch => pill(action_text(p), true, accent, hover)
-                        .on_press(move |_| perform(model, Action::Launch)),
-                    Primary::PreviewUpdate => pill(action_text(p), true, accent, hover)
-                        .on_press(move |_| perform(model, Action::UpdatePreview)),
-                    Primary::ResumePatch => pill(action_text(p), true, accent, hover)
-                        .on_press(move |_| ask_operation(model, Action::Recover)),
-                    Primary::ResumeUpdate => pill(action_text(p), true, accent, hover)
-                        .on_press(move |_| ask_operation(model, Action::Update)),
-                    Primary::ResumeRepair => pill(action_text(p), true, accent, hover)
-                        .on_press(move |_| ask_operation(model, Action::Repair)),
-                    Primary::Retry => pill(action_text(p), true, accent, hover)
-                        .on_press(move |_| inspect(model, retry_path.clone())),
-                    Primary::Blocked => pill(action_text(p), false, accent, hover),
-                }
-            };
-            let game = if s.local.known_game.as_deref() == Some("endfield") {
-                "Endfield"
-            } else {
-                "Arknights"
-            }
-            .to_owned();
-            let identity = if current {
-                concise_identity(s)
-            } else {
-                pending_label
-            };
-            let title = if current {
-                game_name(s)
-            } else if m.busy {
-                "正在切換遊戲"
-            } else {
-                "無法讀取遊戲"
-            };
-            let footer = footer_frame(size.width)
-                .child(
-                    rect()
-                        .width(Size::flex(1.))
-                        .spacing(5.)
-                        .child(
-                            label()
-                                .text(title)
-                                .font_size(18.)
-                                .font_weight(FontWeight::BOLD)
-                                .color(WHITE),
-                        )
-                        .child(
-                            Button::new()
-                                .flat()
-                                .height(Size::px(28.))
-                                .padding((2., 4.))
-                                .color(MUTED)
-                                .enabled(current && !m.busy)
-                                .child(label().text(identity).font_size(12.).max_lines(1))
-                                .on_press(move |_| {
-                                    *group.write() = Some(game.clone());
-                                    *library_open.write() = true;
-                                    *options.write() = false;
-                                }),
-                        ),
-                )
-                .child(
-                    rect()
-                        .horizontal()
-                        .spacing(0.)
-                        .cross_align(Alignment::Center)
-                        .padding((0., 4., 0., 0.))
-                        .corner_radius(30.)
-                        .background(accent)
-                        .child(button)
-                        .child(
-                            TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
-                                Button::new()
-                                    .filled()
-                                    .width(Size::px(52.))
-                                    .height(Size::px(52.))
-                                    .corner_radius(26.)
-                                    .background((20, 22, 25, 215))
-                                    .hover_background((48, 50, 55))
-                                    .enabled(current && !m.busy)
-                                    .child(icon(SETTINGS_ICON, "遊戲設定"))
-                                    .on_press(move |_| {
-                                        let was = *options.read();
-                                        *options.write() = !was;
-                                    }),
-                            ),
-                        ),
-                );
-            screen = screen.child(footer);
-        }
-        screen.child(content).into_element()
-    };
+
     let mut root = rect()
         .width(Size::fill())
         .height(Size::fill())
         .horizontal()
         .content(Content::Flex)
-        .background((19, 21, 24))
+        .padding(9.)
+        .spacing(10.)
+        .background((55, 57, 61))
         .on_global_key_down(move |e: Event<KeyboardEventData>| {
-            if model.read().busy {
-                return;
-            }
             if e.key == Key::Named(NamedKey::Escape) {
-                if model.read().confirmation.is_some() {
+                if model.read().confirmation.is_some() && !model.read().busy {
                     model.write().confirmation = None;
-                } else if *options.read() {
-                    *options.write() = false;
-                } else if *library_open.read() && model.read().snapshot.is_some() {
-                    *library_open.write() = false;
+                } else {
+                    *overlay.write() = Overlay::None;
                 }
-            } else if e.key == Key::Named(NamedKey::F5) {
-                let target = model.read().selected.clone();
-                if let Some(path) = target {
-                    *options.write() = false;
-                    *library_open.write() = false;
-                    inspect(model, path);
+            } else if e.key == Key::Named(NamedKey::F2) {
+                *overlay.write() = Overlay::Settings(SettingsPage::Launcher);
+            } else if e.key == Key::Named(NamedKey::F5) && !model.read().busy {
+                let path = model.read().selected.clone();
+                if let Some(path) = path {
+                    choose_install(overlay, model, path);
                 }
             }
         })
-        .child(game_rail(
-            &m,
-            model,
-            library_open,
-            options,
-            group,
-            in_library,
-        ))
+        .child(game_rail(&m, model, overlay, &visible_overlay))
         .child(
             rect()
                 .width(Size::flex(1.))
                 .height(Size::fill())
-                .child(page),
+                .corner_radius(16.)
+                .overflow(Overflow::Clip)
+                .child(home(&m, model, overlay, &visible_overlay, size.width)),
         )
-        // Transparent drag strip only over the non-interactive top part of the artwork.
         .child(
             rect()
-                .position(Position::new_global().top(6.).left(RAIL_WIDTH))
-                .width(Size::px((size.width - RAIL_WIDTH - 200.).max(0.)))
+                .position(Position::new_global().top(6.).left(RAIL_WIDTH + 20.))
+                .width(Size::px((size.width - RAIL_WIDTH - 230.).max(0.)))
                 .height(Size::px(44.))
                 .layer(10)
                 .window_drag(),
         )
-        .child(window_controls(*maximized.read(), !m.busy));
+        .child(window_controls(*maximized.read(), !m.busy, overlay));
     if !*maximized.read() {
         for (direction, pos, w, h) in resize_regions(size.width, size.height) {
             root = root.child(
@@ -653,7 +313,478 @@ pub(super) fn app() -> impl IntoElement {
             );
         }
     }
+    match visible_overlay {
+        Overlay::Library => {
+            let width = (size.width - 132.).clamp(580., 760.);
+            let height = (size.height - 112.).clamp(400., 510.);
+            root = root.child(modal_backdrop(overlay)).child(
+                modal_frame(size.width, size.height, width, height)
+                    .child(library_dialog(&m, model, overlay)),
+            );
+        }
+        Overlay::Settings(page) => {
+            let width = (size.width - 100.).clamp(660., 780.);
+            let height = (size.height - 100.).clamp(480., 540.);
+            root = root.child(modal_backdrop(overlay)).child(
+                modal_frame(size.width, size.height, width, height)
+                    .child(settings_dialog(&m, model, overlay, draft, page)),
+            );
+        }
+        _ => {}
+    }
     root
+}
+
+fn home(
+    m: &Model,
+    model: State<Model>,
+    mut overlay: State<Overlay>,
+    visible: &Overlay,
+    width: f32,
+) -> impl IntoElement {
+    let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(_));
+    let group = group_for(m).unwrap_or_default();
+    let title = if group.is_empty() {
+        "遊戲啟動器"
+    } else {
+        game_title(&group)
+    };
+    let current = m.snapshot_is_current();
+    let own_backdrop = m
+        .snapshot
+        .as_ref()
+        .and_then(|s| m.media.get(&s.local.path))
+        .cloned();
+    let has_backdrop = own_backdrop.is_some();
+    let awaiting = m
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| !m.media_checked.contains(&s.local.path));
+    let backdrop = own_backdrop.or_else(|| {
+        (awaiting || m.busy)
+            .then(|| m.previous_media.clone())
+            .flatten()
+    });
+    let mut screen = rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .background(fallback_fill(group == "Endfield"));
+    if let Some(img) = backdrop {
+        screen = screen.child(
+            ImageViewer::new(img)
+                .width(Size::fill())
+                .height(Size::fill())
+                .position(Position::new_absolute().top(0.).left(0.))
+                .aspect_ratio(AspectRatio::Max)
+                .image_cover(ImageCover::Fill)
+                .loading_placeholder(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::fill())
+                        .background(fallback_fill(group == "Endfield")),
+                ),
+        );
+    }
+    screen = screen.child(
+        rect()
+            .position(Position::new_absolute().top(0.).left(0.))
+            .width(Size::px(440.))
+            .height(Size::px(186.))
+            .background(
+                LinearGradient::new()
+                    .angle(135.)
+                    .stop(((8, 10, 14, 116), 0.))
+                    .stop(((8, 10, 14, 0), 100.)),
+            ),
+    );
+    screen = screen.child(
+        rect()
+            .position(Position::new_absolute().top(45.).left(38.))
+            .spacing(4.)
+            .child(
+                label()
+                    .text(title)
+                    .font_size(32.)
+                    .font_weight(FontWeight::BOLD)
+                    .color(WHITE),
+            )
+            .child(
+                label()
+                    .text(match group.as_str() {
+                        "Arknights" => "ARKNIGHTS",
+                        "Endfield" => "ARKNIGHTS: ENDFIELD",
+                        _ => "GRIFFR",
+                    })
+                    .font_size(11.)
+                    .font_weight(FontWeight::BOLD)
+                    .color(MUTED),
+            )
+            .child(
+                label()
+                    .text(if m.busy && !current {
+                        "正在切換遊戲…"
+                    } else if !has_backdrop && awaiting {
+                        "正在載入背景…"
+                    } else if !has_backdrop && !group.is_empty() {
+                        "目前無可用的官方背景"
+                    } else {
+                        ""
+                    })
+                    .font_size(12.)
+                    .color(MUTED),
+            ),
+    );
+    if fixture() {
+        screen = screen.child(
+            rect()
+                .position(Position::new_absolute().top(122.).left(38.))
+                .padding(4.)
+                .corner_radius(3.)
+                .background((10, 12, 14))
+                .child(label().text("TEST FIXTURE").font_size(10.).color(WHITE)),
+        );
+    }
+    let left_width = (width - RAIL_WIDTH - 360.).clamp(240., 365.);
+    let selected = m.selected.clone();
+    let identity = m
+        .snapshot
+        .as_ref()
+        .filter(|_| current)
+        .map(|s| {
+            if m.preferences.show_version {
+                concise_identity(s)
+            } else {
+                s.local.display_channel()
+            }
+        })
+        .or_else(|| selected.as_ref().and_then(|p| m.labels.get(p)).cloned())
+        .unwrap_or_else(|| "尚未選擇遊戲".into());
+    let primary = m.snapshot.as_ref().map(Snapshot::primary);
+    let status = if m.busy {
+        m.running.map(action_status).unwrap_or("正在檢查安裝")
+    } else if !current && selected.is_some() {
+        "無法讀取遊戲"
+    } else {
+        match primary {
+            Some(Primary::Launch) => "已就緒",
+            Some(Primary::PreviewUpdate) => "有新版本",
+            Some(Primary::ResumePatch | Primary::ResumeUpdate) => "上次更新未完成",
+            Some(Primary::ResumeRepair) => "上次修復未完成",
+            Some(Primary::Blocked) => "需要檢查",
+            Some(Primary::Retry) => "需要重新檢查",
+            None => "選擇已安裝的遊戲",
+        }
+    };
+    let status_description = if let Some(e) = &m.error {
+        e.chars().take(150).collect::<String>()
+    } else if let Some((issues, repaired)) = m.integrity {
+        if repaired {
+            format!("修復完成；剩餘 {issues} 個問題")
+        } else {
+            format!("檔案驗證：{issues} 個問題")
+        }
+    } else if let Some(s) = m.snapshot.as_ref().filter(|_| current) {
+        if let Ok(remote) = &s.update {
+            if primary == Some(Primary::PreviewUpdate) {
+                format!("可更新至 {}", remote.version)
+            } else {
+                "可以啟動遊戲".into()
+            }
+        } else if primary == Some(Primary::Launch) {
+            "無法查詢線上版本，仍可啟動本機遊戲".into()
+        } else {
+            "請先處理目前狀態".into()
+        }
+    } else if m.busy {
+        "正在讀取版本與發行渠道，尚未更改任何檔案。".into()
+    } else {
+        "遊戲庫僅包含你已加入的安裝。".into()
+    };
+    let channel_group = group.clone();
+    let mut status_card = glass()
+        .width(Size::px(left_width))
+        .child(
+            rect()
+                .horizontal()
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .child(
+                    label()
+                        .text(status)
+                        .font_size(17.)
+                        .font_weight(FontWeight::BOLD)
+                        .color(WHITE),
+                )
+                .child(rect().width(Size::flex(1.)))
+                .child(
+                    label()
+                        .text(if m.busy { "處理中" } else { "" })
+                        .font_size(11.)
+                        .color(MUTED),
+                ),
+        )
+        .child(
+            Button::new()
+                .flat()
+                .width(Size::fill())
+                .height(Size::px(32.))
+                .padding((0., 6.))
+                .background((255, 255, 255, 20))
+                .hover_background((255, 255, 255, 45))
+                .enabled(!m.busy && !modal_open)
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .child(
+                            label()
+                                .text(identity)
+                                .font_size(13.)
+                                .color(WHITE)
+                                .max_lines(1),
+                        )
+                        .child(rect().width(Size::flex(1.)))
+                        .child(icon(CHEVRON_ICON, "切換渠道")),
+                )
+                .on_press(move |_| {
+                    *overlay.write() = if channel_group.is_empty() {
+                        Overlay::Library
+                    } else {
+                        Overlay::Channels(channel_group.clone())
+                    };
+                }),
+        )
+        .child(
+            label()
+                .text(status_description)
+                .font_size(12.)
+                .color(MUTED)
+                .max_lines(3),
+        );
+    let accent = m
+        .snapshot
+        .as_ref()
+        .map(colors)
+        .unwrap_or(((60, 186, 222), (101, 211, 244)))
+        .0;
+    let hover = m
+        .snapshot
+        .as_ref()
+        .map(colors)
+        .unwrap_or(((60, 186, 222), (101, 211, 244)))
+        .1;
+    // Every active phase uses the same context card and primary action coordinates.
+    if m.busy {
+        for lane in &m.lanes {
+            status_card = status_card.child(progress(lane, accent));
+        }
+    }
+    screen = screen.child(
+        rect()
+            .position(Position::new_absolute().bottom(30.).left(30.))
+            .child(status_card),
+    );
+    let action_area = rect()
+        .position(Position::new_absolute().bottom(30.).right(34.))
+        .spacing(9.)
+        .cross_align(Alignment::End);
+    let mut area = action_area;
+    if let Some(confirm) = &m.confirmation {
+        let action = confirm.action;
+        let mut box_ = glass().width(Size::px(310.)).child(
+            label()
+                .text(match action {
+                    Action::Update => "確認更新",
+                    Action::Recover => "繼續中斷的更新",
+                    Action::Repair => "確認修復",
+                    _ => "確認操作",
+                })
+                .font_size(20.)
+                .font_weight(FontWeight::BOLD),
+        );
+        if let Some(plan) = &confirm.plan {
+            box_ = box_
+                .child(
+                    label()
+                        .text(format!("{} → {}", plan.from_version, plan.target_version))
+                        .font_size(14.),
+                )
+                .child(
+                    rect()
+                        .horizontal()
+                        .spacing(20.)
+                        .child(metric(
+                            "下載大小",
+                            plan.declared_transfer_bytes
+                                .map(byte_label)
+                                .unwrap_or("未確定".into()),
+                        ))
+                        .child(metric(
+                            "可用空間",
+                            plan.available_install_bytes
+                                .map(byte_label)
+                                .unwrap_or("未確定".into()),
+                        )),
+                )
+                .child(
+                    label()
+                        .text("確認後才會修改遊戲檔案。")
+                        .font_size(12.)
+                        .color(MUTED),
+                );
+        } else {
+            box_ = box_.child(
+                label()
+                    .text("將修改現有遊戲檔案。取消不會變更檔案。")
+                    .font_size(13.)
+                    .color(MUTED),
+            );
+        }
+        area = area.child(box_).child(
+            rect()
+                .horizontal()
+                .spacing(8.)
+                .child(
+                    utility("取消", !m.busy && !modal_open)
+                        .on_press(move |_| model.write().confirmation = None),
+                )
+                .child(
+                    pill("確認", !m.busy && !modal_open, accent, hover)
+                        .on_press(move |_| perform(model, action)),
+                ),
+        );
+    } else {
+        let btn = if modal_open {
+            pill(
+                if current {
+                    primary.map(action_text).unwrap_or("選擇遊戲")
+                } else {
+                    "選擇遊戲"
+                },
+                false,
+                accent,
+                hover,
+            )
+        } else if m.busy {
+            pill(status, false, accent, hover)
+        } else if !current {
+            if let Some(path) = selected {
+                pill("重新檢查", true, accent, hover)
+                    .on_press(move |_| choose_install(overlay, model, path.clone()))
+            } else {
+                pill("選擇遊戲", true, accent, hover)
+                    .on_press(move |_| *overlay.write() = Overlay::Library)
+            }
+        } else {
+            match primary.unwrap_or(Primary::Retry) {
+                Primary::Launch => pill(action_text(Primary::Launch), true, accent, hover)
+                    .on_press(move |_| perform(model, Action::Launch)),
+                Primary::PreviewUpdate => {
+                    pill(action_text(Primary::PreviewUpdate), true, accent, hover)
+                        .on_press(move |_| perform(model, Action::UpdatePreview))
+                }
+                Primary::ResumePatch => {
+                    pill(action_text(Primary::ResumePatch), true, accent, hover)
+                        .on_press(move |_| ask_operation(model, Action::Recover))
+                }
+                Primary::ResumeUpdate => {
+                    pill(action_text(Primary::ResumeUpdate), true, accent, hover)
+                        .on_press(move |_| ask_operation(model, Action::Update))
+                }
+                Primary::ResumeRepair => {
+                    pill(action_text(Primary::ResumeRepair), true, accent, hover)
+                        .on_press(move |_| ask_operation(model, Action::Repair))
+                }
+                Primary::Retry => pill("重新檢查", true, accent, hover).on_press(move |_| {
+                    if let Some(path) = model.read().selected.clone() {
+                        choose_install(overlay, model, path)
+                    }
+                }),
+                Primary::Blocked => pill("查看原因", true, accent, hover)
+                    .on_press(move |_| *overlay.write() = Overlay::GameActions),
+            }
+        };
+        if matches!(visible, Overlay::GameActions) && current && !m.busy {
+            let s = m.snapshot.as_ref().unwrap();
+            let path = s.local.path.clone();
+            let repair = matches!(
+                primary,
+                Some(Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair)
+            );
+            let mut menu = glass()
+                .width(Size::px(236.))
+                .padding(10.)
+                .spacing(3.)
+                .child(
+                    label()
+                        .text("管理遊戲")
+                        .font_size(16.)
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(
+                    menu_item("重新整理（F5）", true)
+                        .on_press(move |_| choose_install(overlay, model, path.clone())),
+                )
+                .child(menu_item("驗證檔案", true).on_press(move |_| {
+                    *overlay.write() = Overlay::None;
+                    perform(model, Action::Verify)
+                }))
+                .child(menu_item("修復檔案", repair).on_press(move |_| {
+                    *overlay.write() = Overlay::None;
+                    ask_operation(model, Action::Repair)
+                }))
+                .child(menu_item("安裝位置與遊戲庫", true).on_press(move |_| {
+                    *overlay.write() = Overlay::Settings(SettingsPage::Library)
+                }));
+            if let Err(e) = &s.preflight {
+                menu = menu.child(
+                    label()
+                        .text(e.chars().take(100).collect::<String>())
+                        .font_size(11.)
+                        .color(MUTED),
+                );
+            }
+            area = area.child(menu);
+        }
+        area = area.child(
+            rect()
+                .horizontal()
+                .padding((0., 4., 0., 0.))
+                .cross_align(Alignment::Center)
+                .corner_radius(30.)
+                .background(accent)
+                .shadow((0., 3., 12., 0., (0, 0, 0, 100)))
+                .child(btn)
+                .child(
+                    TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
+                        Button::new()
+                            .filled()
+                            .width(Size::px(52.))
+                            .height(Size::px(52.))
+                            .corner_radius(26.)
+                            .background((20, 22, 25, 215))
+                            .hover_background((48, 50, 55))
+                            .enabled(current && !m.busy && !modal_open)
+                            .child(icon(MENU_ICON, "遊戲設定"))
+                            .on_press(move |_| {
+                                let was = matches!(*overlay.read(), Overlay::GameActions);
+                                *overlay.write() = if was {
+                                    Overlay::None
+                                } else {
+                                    Overlay::GameActions
+                                };
+                            }),
+                    ),
+                ),
+        );
+    }
+    screen = screen.child(area);
+    if let Overlay::Channels(name) = visible {
+        screen = screen.child(channel_menu(m, model, overlay, name, left_width));
+    }
+    screen
 }
 const RAIL_WIDTH: f32 = 84.;
 const MIN_ICON: &[u8] = include_bytes!("../assets/chrome/minimize.svg");
@@ -662,6 +793,8 @@ const RESTORE_ICON: &[u8] = include_bytes!("../assets/chrome/restore.svg");
 const CLOSE_ICON: &[u8] = include_bytes!("../assets/chrome/close.svg");
 const LIBRARY_ICON: &[u8] = include_bytes!("../assets/chrome/library.svg");
 const SETTINGS_ICON: &[u8] = include_bytes!("../assets/chrome/settings.svg");
+const MENU_ICON: &[u8] = include_bytes!("../assets/chrome/menu.svg");
+const CHEVRON_ICON: &[u8] = include_bytes!("../assets/chrome/chevron.svg");
 fn icon(data: &'static [u8], name: &'static str) -> SvgViewer {
     SvgViewer::new(data)
         .width(Size::px(19.))
@@ -680,12 +813,23 @@ fn chrome_button(data: &'static [u8], name: &'static str, enabled: bool, close: 
         .enabled(enabled)
         .child(icon(data, name))
 }
-fn window_controls(maximized: bool, close_enabled: bool) -> impl IntoElement {
+fn window_controls(
+    maximized: bool,
+    close_enabled: bool,
+    mut overlay: State<Overlay>,
+) -> impl IntoElement {
     rect()
         .position(Position::new_global().top(INSET).right(INSET))
         .layer(30)
         .horizontal()
         .spacing(CAPTION_GAP)
+        .child(
+            TooltipContainer::new(Tooltip::new_text("啟動器設定（F2）")).child(
+                chrome_button(SETTINGS_ICON, "啟動器設定", true, false).on_press(move |_| {
+                    *overlay.write() = Overlay::Settings(SettingsPage::Launcher)
+                }),
+            ),
+        )
         .child(TooltipContainer::new(Tooltip::new_text("最小化")).child(
             chrome_button(MIN_ICON, "最小化", true, false).on_press(|_| {
                 Platform::get().with_window(Platform::window_id(), |w| w.set_minimized(true))
@@ -788,246 +932,332 @@ fn grouped_paths(m: &Model) -> BTreeMap<String, Vec<PathBuf>> {
     }
     groups
 }
+fn game_icon(m: &Model, name: &str, px: f32) -> Element {
+    let (key, abbreviation, accent) = match name {
+        "Arknights" => ("arknights", "AK", (35, 186, 239)),
+        "Endfield" => ("endfield", "EF", (246, 207, 84)),
+        _ => ("", "?", (180, 184, 190)),
+    };
+    let frame = rect()
+        .width(Size::px(px))
+        .height(Size::px(px))
+        .corner_radius(8.)
+        .overflow(Overflow::Clip)
+        .a11y_role(AccessibilityRole::Image)
+        .a11y_alt(game_title(name).to_owned())
+        .center();
+    if let Some(path) = m.icons.get(key) {
+        frame
+            .child(
+                ImageViewer::new(path.clone())
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .image_cover(ImageCover::Center)
+                    .a11y_alt(game_title(name).to_owned()),
+            )
+            .into_element()
+    } else {
+        frame
+            .background(accent)
+            .child(
+                label()
+                    .text(abbreviation)
+                    .font_size(px * 0.32)
+                    .font_weight(FontWeight::BOLD)
+                    .color((15, 24, 31)),
+            )
+            .into_element()
+    }
+}
 fn game_rail(
     m: &Model,
     model: State<Model>,
-    mut open: State<bool>,
-    mut options: State<bool>,
-    mut group: State<Option<String>>,
-    in_library: bool,
+    mut overlay: State<Overlay>,
+    visible: &Overlay,
 ) -> impl IntoElement {
-    let selected = m
-        .selected
-        .as_ref()
-        .and_then(|p| m.labels.get(p))
-        .and_then(|s| s.split_once(" · ").map(|(name, _)| name))
-        .or_else(|| {
-            m.snapshot.as_ref().map(|s| {
-                if s.local.known_game.as_deref() == Some("endfield") {
-                    "Endfield"
-                } else {
-                    "Arknights"
-                }
-            })
-        });
-    let selected_group = group.read().clone();
-    let mut items = rect().width(Size::fill()).spacing(8.);
+    let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(_));
+    let selected = group_for(m);
+    let mut items = rect().width(Size::fill()).spacing(14.).center();
     for (name, paths) in grouped_paths(m) {
-        let current = if in_library {
-            selected_group.as_deref() == Some(name.as_str())
-        } else {
-            selected == Some(name.as_str())
-        };
-        let (short, code, accent): (&str, &str, Rgb) = match name.as_str() {
-            "Arknights" => ("明日方舟", "AK", (35, 186, 239)),
-            "Endfield" => ("終末地", "EF", (246, 207, 84)),
-            _ => ("其他", "?", (180, 184, 190)),
-        };
-        let target = m
-            .last_by_game
-            .get(&name)
-            .filter(|p| paths.contains(p))
-            .cloned()
-            .or_else(|| (paths.len() == 1).then(|| paths[0].clone()));
-        let asset = match name.as_str() {
-            "Arknights" => m.icons.get("arknights"),
-            "Endfield" => m.icons.get("endfield"),
-            _ => None,
-        }
-        .cloned();
+        let active = selected.as_deref() == Some(name.as_str())
+            || matches!(visible,Overlay::Channels(group) if group==&name);
         let n = name.clone();
+        let title = game_title(&name).to_owned();
+        let art = game_icon(m, &name, 48.);
         items = items.child(
-            rect()
-                .width(Size::fill())
-                .horizontal()
-                .spacing(3.)
-                .child(
-                    rect()
-                        .width(Size::px(3.))
-                        .height(Size::px(68.))
-                        .corner_radius(1.5)
-                        .background(if current { accent } else { (22, 24, 27) }),
-                )
-                .child(
-                    TooltipContainer::new(Tooltip::new_text(name)).child(
-                        Button::new()
-                            .flat()
-                            .width(Size::px(64.))
-                            .height(Size::px(68.))
-                            .padding(0.)
-                            .corner_radius(12.)
-                            .background(if current { (48, 52, 56) } else { (22, 24, 27) })
-                            .hover_background((47, 49, 53))
-                            .enabled(!m.busy)
-                            .on_press(move |_| {
-                                *options.write() = false;
-                                if let Some(p) = target.as_ref() {
-                                    *open.write() = false;
-                                    inspect(model, p.clone());
-                                } else {
-                                    *group.write() = Some(n.clone());
-                                    *open.write() = true;
-                                }
-                            })
-                            .child(
-                                rect()
-                                    .width(Size::fill())
-                                    .spacing(4.)
-                                    .center()
-                                    .child(if let Some(path) = asset {
-                                        rect()
-                                            .width(Size::px(35.))
-                                            .height(Size::px(35.))
-                                            .corner_radius(8.)
-                                            .overflow(Overflow::Clip)
-                                            .background((241, 242, 244))
-                                            .center()
-                                            .child(
-                                                ImageViewer::new(path)
-                                                    .width(Size::fill())
-                                                    .height(Size::fill())
-                                                    .aspect_ratio(AspectRatio::Min)
-                                                    .image_cover(ImageCover::Center)
-                                                    .a11y_alt(short),
-                                            )
-                                            .into_element()
-                                    } else {
-                                        rect()
-                                            .width(Size::px(35.))
-                                            .height(Size::px(35.))
-                                            .corner_radius(8.)
-                                            .center()
-                                            .background(if current { accent } else { (62, 65, 70) })
-                                            .child(
-                                                label()
-                                                    .text(code)
-                                                    .font_size(15.)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .color(if current {
-                                                        (18, 22, 25)
-                                                    } else {
-                                                        WHITE
-                                                    }),
-                                            )
-                                            .into_element()
-                                    })
-                                    .child(
-                                        label()
-                                            .text(short)
-                                            .max_lines(1)
-                                            .font_size(11.)
-                                            .color(WHITE),
-                                    ),
-                            ),
-                    ),
-                ),
+            TooltipContainer::new(Tooltip::new_text(title.clone())).child(
+                Button::new()
+                    .flat()
+                    .width(Size::px(60.))
+                    .height(Size::px(60.))
+                    .padding(0.)
+                    .corner_radius(13.)
+                    .background(if active {
+                        (228, 230, 231, 210)
+                    } else {
+                        (255, 255, 255, 0)
+                    })
+                    .hover_background((255, 255, 255, 45))
+                    .enabled(!m.busy && !modal_open)
+                    .child(
+                        rect()
+                            .width(Size::px(54.))
+                            .height(Size::px(54.))
+                            .corner_radius(10.)
+                            .background((23, 25, 28))
+                            .center()
+                            .child(art),
+                    )
+                    .on_press(move |_| choose_group(overlay, model, n.clone(), paths.clone())),
+            ),
         );
     }
     rect()
         .width(Size::px(RAIL_WIDTH))
         .height(Size::fill())
-        .padding(7.)
-        .spacing(11.)
+        .padding((12., 6.))
+        .spacing(10.)
         .content(Content::Flex)
-        .background((22, 24, 27))
-        .color(WHITE)
+        .corner_radius(16.)
+        .background((25, 26, 29))
         .child(
             rect()
                 .width(Size::fill())
-                .height(Size::px(38.))
+                .height(Size::px(56.))
                 .window_drag()
                 .center()
                 .child(
                     label()
                         .text("GRIFFR")
                         .font_size(12.)
-                        .font_weight(FontWeight::BOLD),
+                        .font_weight(FontWeight::BOLD)
+                        .color(WHITE),
                 ),
         )
-        .child(ScrollView::new().height(Size::flex(1.)).child(items))
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .center()
+                .child(items),
+        )
         .child(
             TooltipContainer::new(Tooltip::new_text("所有遊戲")).child(
                 Button::new()
                     .flat()
                     .width(Size::fill())
-                    .height(Size::px(58.))
-                    .padding(0.)
-                    .corner_radius(10.)
-                    .enabled(!m.busy)
-                    .background(if in_library && selected_group.is_none() {
-                        (48, 52, 56)
+                    .height(Size::px(50.))
+                    .corner_radius(12.)
+                    .enabled(!m.busy && !modal_open)
+                    .background(if matches!(visible, Overlay::Library) {
+                        (255, 255, 255, 32)
                     } else {
-                        (22, 24, 27)
+                        (255, 255, 255, 0)
                     })
-                    .hover_background((47, 49, 53))
-                    .on_press(move |_| {
-                        *open.write() = true;
-                        *group.write() = None;
-                        *options.write() = false;
-                    })
-                    .child(
-                        rect()
-                            .center()
-                            .spacing(4.)
-                            .child(icon(LIBRARY_ICON, "所有遊戲"))
-                            .child(label().text("所有遊戲").max_lines(1).font_size(11.)),
-                    ),
+                    .hover_background((255, 255, 255, 35))
+                    .child(icon(LIBRARY_ICON, "所有遊戲"))
+                    .on_press(move |_| *overlay.write() = Overlay::Library),
             ),
         )
 }
-
-fn footer_frame(width: f32) -> Rect {
-    rect()
-        .position(Position::new_absolute().bottom(28.).left(32.))
-        .width(Size::px((width - RAIL_WIDTH - 76.).max(0.)))
-        .horizontal()
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .padding((12., 16.))
-        .spacing(12.)
-        .corner_radius(18.)
-        .background((20, 22, 25, 154))
-}
-
-fn sheet() -> Rect {
-    rect()
-        .width(Size::fill())
-        .padding(16.)
-        .spacing(10.)
-        .corner_radius(16.)
-        .background(PANEL)
-        .color(WHITE)
-}
-fn metric(name: &'static str, value: String) -> impl IntoElement {
-    rect()
-        .spacing(4.)
-        .child(label().text(name).font_size(12.).color(MUTED))
-        .child(
-            label()
-                .text(value)
-                .font_size(20.)
-                .font_weight(FontWeight::BOLD),
-        )
-}
-fn library_view(
+fn channel_menu(
     m: &Model,
     model: State<Model>,
-    draft: State<String>,
-    mut open: State<bool>,
-    mut options: State<bool>,
-    mut selected_group: State<Option<String>>,
+    mut overlay: State<Overlay>,
+    name: &str,
+    width: f32,
 ) -> impl IntoElement {
+    let rows = grouped_paths(m).remove(name).unwrap_or_default();
+    let mut box_ = glass().width(Size::px(width)).spacing(4.).child(
+        rect()
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .child(
+                label()
+                    .text(format!("{} · 選擇渠道", game_title(name)))
+                    .font_size(16.)
+                    .font_weight(FontWeight::BOLD),
+            )
+            .child(rect().width(Size::flex(1.)))
+            .child(
+                Button::new()
+                    .flat()
+                    .width(Size::px(30.))
+                    .height(Size::px(30.))
+                    .child(icon(CLOSE_ICON, "關閉渠道"))
+                    .on_press(move |_| *overlay.write() = Overlay::None),
+            ),
+    );
+    for path in rows {
+        let desc = m
+            .labels
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| "未辨識的安裝".into());
+        let is_current = m.selected.as_ref() == Some(&path) && m.snapshot_is_current();
+        box_ = box_.child(
+            Button::new()
+                .flat()
+                .width(Size::fill())
+                .height(Size::px(48.))
+                .padding((0., 10.))
+                .corner_radius(7.)
+                .background(if is_current {
+                    (255, 255, 255, 40)
+                } else {
+                    (255, 255, 255, 0)
+                })
+                .hover_background((255, 255, 255, 35))
+                .enabled(!m.busy)
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .spacing(3.)
+                        .child(label().text(desc).font_size(14.).color(WHITE))
+                        .child(
+                            label()
+                                .text(if is_current {
+                                    "目前使用"
+                                } else {
+                                    "已加入遊戲庫"
+                                })
+                                .font_size(11.)
+                                .color(MUTED),
+                        ),
+                )
+                .on_press(move |_| choose_install(overlay, model, path.clone())),
+        );
+    }
+    rect()
+        .position(Position::new_absolute().bottom(154.).left(30.))
+        .layer(35)
+        .child(box_)
+}
+fn modal_backdrop(mut overlay: State<Overlay>) -> Rect {
+    rect()
+        .position(Position::new_global().top(0.).left(0.))
+        .width(Size::window_percent(100.))
+        .height(Size::window_percent(100.))
+        .layer(40)
+        .backdrop_blur(10.)
+        .background((0, 0, 0, 98))
+        .on_press(move |_| *overlay.write() = Overlay::None)
+}
+fn modal_frame(w: f32, h: f32, width: f32, height: f32) -> Rect {
+    rect()
+        .position(
+            Position::new_global()
+                .top((h - height) / 2.)
+                .left((w - width) / 2.),
+        )
+        .layer(41)
+        .width(Size::px(width))
+        .height(Size::px(height))
+        .corner_radius(18.)
+        .overflow(Overflow::Clip)
+        .background((28, 29, 32))
+        .shadow((0., 8., 28., 0., (0, 0, 0, 140)))
+        .color(WHITE)
+        .a11y_role(AccessibilityRole::Dialog)
+}
+fn modal_header(title: &str, mut overlay: State<Overlay>) -> Rect {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .child(
+            label()
+                .text(title.to_owned())
+                .font_size(22.)
+                .font_weight(FontWeight::BOLD),
+        )
+        .child(rect().width(Size::flex(1.)))
+        .child(
+            Button::new()
+                .flat()
+                .width(Size::px(34.))
+                .height(Size::px(34.))
+                .corner_radius(16.)
+                .hover_background((255, 255, 255, 28))
+                .child(icon(CLOSE_ICON, "關閉"))
+                .on_press(move |_| *overlay.write() = Overlay::None),
+        )
+}
+fn library_dialog(m: &Model, model: State<Model>, mut overlay: State<Overlay>) -> impl IntoElement {
     let groups = grouped_paths(m);
-    let selected = selected_group.read().clone();
-    let mut list = rect().width(Size::fill()).spacing(12.);
-    if groups.is_empty() {
+    let mut list = rect().width(Size::fill()).spacing(10.);
+    let rows: Vec<_> = groups.into_iter().collect();
+    for pair in rows.chunks(2) {
+        let mut row = rect()
+            .width(Size::fill())
+            .horizontal()
+            .content(Content::Flex)
+            .spacing(12.);
+        for (name, paths) in pair {
+            let n = name.clone();
+            let p = paths.clone();
+            let art = game_icon(m, name, 64.);
+            let title = game_title(name).to_owned();
+            row = row.child(
+                Button::new()
+                    .flat()
+                    .width(Size::flex(1.))
+                    .height(Size::px(148.))
+                    .padding(14.)
+                    .corner_radius(14.)
+                    .background(if name == "Endfield" {
+                        (68, 67, 44)
+                    } else {
+                        (32, 55, 68)
+                    })
+                    .hover_background((75, 78, 83))
+                    .enabled(!m.busy)
+                    .child(
+                        rect()
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .spacing(8.)
+                            .child(art)
+                            .child(
+                                label()
+                                    .text(title)
+                                    .font_size(17.)
+                                    .font_weight(FontWeight::BOLD)
+                                    .color(WHITE),
+                            )
+                            .child(
+                                label()
+                                    .text(format!(
+                                        "{} 個已加入的渠道 · {}",
+                                        p.len(),
+                                        if group_for(m).as_deref() == Some(n.as_str()) {
+                                            "目前選擇"
+                                        } else {
+                                            "選擇遊戲"
+                                        }
+                                    ))
+                                    .font_size(12.)
+                                    .color(MUTED),
+                            ),
+                    )
+                    .on_press(move |_| choose_group(overlay, model, n.clone(), p.clone())),
+            );
+        }
+        if pair.len() == 1 {
+            row = row.child(rect().width(Size::flex(1.)));
+        }
+        list = list.child(row);
+    }
+    if rows.is_empty() {
         list = list.child(
             rect()
                 .width(Size::fill())
-                .padding(20.)
-                .spacing(8.)
+                .padding(18.)
                 .corner_radius(12.)
-                .background(PANEL)
+                .background((41, 44, 49))
+                .spacing(8.)
                 .child(
                     label()
                         .text("尚未加入遊戲")
@@ -1036,153 +1266,344 @@ fn library_view(
                 )
                 .child(
                     label()
-                        .text("在下方定位已安裝的遊戲資料夾，Griffr 會讀取版本和發行渠道。")
+                        .text("定位現有的遊戲資料夾即可讀取版本與渠道。")
                         .font_size(14.)
                         .color(MUTED),
                 ),
         );
     }
-    if let Some(name) = &selected {
-        list = list.child(
-            utility("返回所有遊戲", !m.busy).on_press(move |_| *selected_group.write() = None),
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .padding(22.)
+        .spacing(12.)
+        .content(Content::Flex)
+        .child(modal_header("所有遊戲", overlay))
+        .child(
+            label()
+                .text("選擇遊戲，或加入另一個安裝。")
+                .font_size(13.)
+                .color(MUTED),
+        )
+        .child(ScrollView::new().height(Size::flex(1.)).child(list))
+        .child(
+            utility("管理遊戲庫／加入安裝", !m.busy)
+                .on_press(move |_| *overlay.write() = Overlay::Settings(SettingsPage::Library)),
+        )
+}
+fn settings_dialog(
+    m: &Model,
+    mut model: State<Model>,
+    mut overlay: State<Overlay>,
+    draft: State<String>,
+    page: SettingsPage,
+) -> impl IntoElement {
+    let mut nav = rect()
+        .width(Size::px(158.))
+        .height(Size::fill())
+        .padding(14.)
+        .spacing(6.)
+        .background((23, 25, 28))
+        .child(
+            label()
+                .text("設定")
+                .font_size(22.)
+                .font_weight(FontWeight::BOLD),
         );
-        if let Some(items) = groups.get(name) {
-            for target in items {
-                let p = target.clone();
-                let desc = m
-                    .labels
-                    .get(target)
-                    .cloned()
-                    .unwrap_or_else(|| target.display().to_string());
-                list = list.child(
-                    Button::new()
-                        .flat()
+    for (p, name) in [
+        (SettingsPage::Launcher, "啟動器"),
+        (SettingsPage::Library, "遊戲庫"),
+        (SettingsPage::About, "關於"),
+    ] {
+        nav = nav.child(
+            Button::new()
+                .flat()
+                .width(Size::fill())
+                .height(Size::px(40.))
+                .corner_radius(8.)
+                .padding((0., 10.))
+                .background(if page == p {
+                    (255, 255, 255, 28)
+                } else {
+                    (255, 255, 255, 0)
+                })
+                .hover_background((255, 255, 255, 24))
+                .child(
+                    rect()
                         .width(Size::fill())
-                        .height(Size::px(62.))
-                        .enabled(!m.busy)
-                        .background((40, 43, 47))
-                        .on_press(move |_| {
-                            *open.write() = false;
-                            *options.write() = false;
-                            inspect(model, p.clone());
-                        })
+                        .child(label().text(name).font_size(14.).color(WHITE)),
+                )
+                .on_press(move |_| *overlay.write() = Overlay::Settings(p)),
+        );
+    }
+    let mut body = rect().width(Size::fill()).spacing(10.);
+    match page {
+        SettingsPage::Launcher => {
+            let resume = m.preferences.resume_last_game;
+            let version = m.preferences.show_version;
+            body = body
+                .child(
+                    setting_toggle(
+                        "開啟時回到上次遊戲",
+                        "啟動器只會讀取安裝狀態，不會自動啟動或更新遊戲。",
+                        resume,
+                    )
+                    .on_press(move |_| {
+                        let mut m = model.write();
+                        m.preferences.resume_last_game = !resume;
+                        m.remember_preferences();
+                    }),
+                )
+                .child(
+                    setting_toggle(
+                        "顯示遊戲版本",
+                        "於左下安裝資訊顯示目前版本；發行渠道始終可見。",
+                        version,
+                    )
+                    .on_press(move |_| {
+                        let mut m = model.write();
+                        m.preferences.show_version = !version;
+                        m.remember_preferences();
+                    }),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(14.)
+                        .background((39, 41, 45))
+                        .corner_radius(10.)
+                        .spacing(8.)
                         .child(
-                            rect()
-                                .width(Size::fill())
-                                .spacing(3.)
-                                .child(label().text(desc).font_size(15.))
-                                .child(
-                                    label()
-                                        .text(target.display().to_string())
-                                        .font_size(11.)
-                                        .color(MUTED),
+                            label()
+                                .text("鍵盤操作")
+                                .font_size(16.)
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .child(
+                            label()
+                                .text(
+                                    "Tab / Enter · 選擇與操作
+Esc · 返回
+F2 · 啟動器設定
+F5 · 重新檢查",
+                                )
+                                .font_size(13.)
+                                .color(MUTED),
+                        ),
+                );
+        }
+        SettingsPage::Library => {
+            body = body.child(
+                rect()
+                    .width(Size::fill())
+                    .background((39, 41, 45))
+                    .corner_radius(10.)
+                    .padding(14.)
+                    .spacing(10.)
+                    .child(
+                        label()
+                            .text("加入已安裝的遊戲")
+                            .font_size(16.)
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(
+                        label()
+                            .text("輸入安裝資料夾；Griffr 只讀取身份與版本，不搬動檔案。")
+                            .font_size(12.)
+                            .color(MUTED),
+                    )
+                    .child(
+                        rect()
+                            .width(Size::fill())
+                            .horizontal()
+                            .content(Content::Flex)
+                            .spacing(8.)
+                            .child(
+                                rect().width(Size::flex(1.)).child(
+                                    Input::new(draft)
+                                        .expanded()
+                                        .width(Size::fill())
+                                        .placeholder("遊戲安裝資料夾"),
                                 ),
+                            )
+                            .child(
+                                utility("定位", !m.busy && !draft.read().trim().is_empty())
+                                    .on_press(move |_| {
+                                        choose_install(
+                                            overlay,
+                                            model,
+                                            PathBuf::from(draft.read().trim()),
+                                        )
+                                    }),
+                            ),
+                    ),
+            );
+            for path in &m.paths {
+                let p = path.clone();
+                body = body.child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(12.)
+                        .corner_radius(10.)
+                        .background((39, 41, 45))
+                        .spacing(6.)
+                        .child(
+                            label()
+                                .text(m.labels.get(path).cloned().unwrap_or("未辨識的安裝".into()))
+                                .font_size(15.)
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .child(
+                            label()
+                                .text(path.display().to_string())
+                                .font_size(11.)
+                                .max_lines(2)
+                                .color(MUTED),
+                        )
+                        .child(
+                            utility("從遊戲庫移除", !m.busy)
+                                .on_press(move |_| model.write().forget_entry(&p)),
+                        ),
+                );
+            }
+            if m.removed_entry.is_some() {
+                body = body.child(
+                    rect()
+                        .width(Size::fill())
+                        .horizontal()
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .padding(12.)
+                        .corner_radius(8.)
+                        .background((37, 68, 62))
+                        .child(
+                            rect().width(Size::flex(1.)).child(
+                                label()
+                                    .text("已移出遊戲庫，遊戲檔案未刪除。")
+                                    .font_size(13.),
+                            ),
+                        )
+                        .child(
+                            utility("撤銷", true).on_press(move |_| model.write().undo_forget()),
                         ),
                 );
             }
         }
-    } else {
-        for (name, paths) in groups {
-            let n = name.clone();
-            let label_text = match name.as_str() {
-                "Arknights" => "明日方舟".into(),
-                "Endfield" => "明日方舟：終末地".into(),
-                _ => name.clone(),
-            };
-            list = list.child(
-                Button::new()
-                    .filled()
+        SettingsPage::About => {
+            body = body.child(
+                rect()
                     .width(Size::fill())
-                    .height(Size::px(76.))
-                    .enabled(!m.busy)
-                    .background((40, 43, 47))
-                    .hover_background((52, 55, 59))
-                    .on_press(move |_| {
-                        if paths.len() == 1 {
-                            *open.write() = false;
-                            *options.write() = false;
-                            inspect(model, paths[0].clone())
-                        } else {
-                            *selected_group.write() = Some(n.clone())
-                        }
-                    })
+                    .padding(18.)
+                    .corner_radius(10.)
+                    .background((39, 41, 45))
+                    .spacing(8.)
                     .child(
                         label()
-                            .text(label_text)
-                            .font_size(19.)
+                            .text("Griffr")
+                            .font_size(24.)
                             .font_weight(FontWeight::BOLD),
+                    )
+                    .child(
+                        label()
+                            .text(env!("CARGO_PKG_VERSION"))
+                            .font_size(14.)
+                            .color(MUTED),
+                    )
+                    .child(
+                        label()
+                            .text("獨立遊戲啟動器。資料來自已驗證的發行渠道；不需要登入 Griffr。")
+                            .font_size(13.)
+                            .color(MUTED),
                     ),
             );
         }
     }
+    if let Some(e) = &m.preference_error {
+        body = body.child(
+            label()
+                .text(e.clone())
+                .font_size(12.)
+                .color((255, 175, 165)),
+        );
+    }
     rect()
         .width(Size::fill())
         .height(Size::fill())
-        .padding((72., 30., 30., 30.))
-        .spacing(18.)
+        .horizontal()
         .content(Content::Flex)
-        .background((24, 26, 30))
-        .color(WHITE)
+        .child(nav)
         .child(
             rect()
-                .horizontal()
-                .width(Size::fill())
+                .width(Size::flex(1.))
+                .height(Size::fill())
+                .padding(18.)
+                .spacing(12.)
                 .content(Content::Flex)
+                .child(modal_header(
+                    match page {
+                        SettingsPage::Launcher => "啟動器設定",
+                        SettingsPage::Library => "遊戲庫",
+                        SettingsPage::About => "關於",
+                    },
+                    overlay,
+                ))
+                .child(ScrollView::new().height(Size::flex(1.)).child(body)),
+        )
+}
+fn setting_toggle(title: &'static str, desc: &'static str, value: bool) -> Button {
+    Button::new()
+        .flat()
+        .width(Size::fill())
+        .height(Size::px(88.))
+        .padding(14.)
+        .corner_radius(10.)
+        .background((39, 41, 45))
+        .hover_background((48, 50, 54))
+        .child(
+            rect()
+                .width(Size::fill())
+                .horizontal()
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(12.)
                 .child(
-                    label()
-                        .text(
-                            selected
-                                .map(|name| match name.as_str() {
-                                    "Arknights" => "明日方舟".into(),
-                                    "Endfield" => "明日方舟：終末地".into(),
-                                    _ => name,
-                                })
-                                .unwrap_or("所有遊戲".into()),
+                    rect()
+                        .width(Size::flex(1.))
+                        .spacing(6.)
+                        .child(
+                            label()
+                                .text(title)
+                                .font_size(16.)
+                                .font_weight(FontWeight::BOLD)
+                                .color(WHITE),
                         )
-                        .font_size(28.)
-                        .font_weight(FontWeight::BOLD),
+                        .child(label().text(desc).font_size(12.).color(MUTED).max_lines(2)),
                 )
-                .child(rect().width(Size::flex(1.)))
                 .child(
-                    utility("關閉", m.snapshot.is_some() && !m.busy)
-                        .on_press(move |_| *open.write() = false),
+                    rect()
+                        .width(Size::px(53.))
+                        .height(Size::px(29.))
+                        .corner_radius(15.)
+                        .center()
+                        .background(if value { (56, 142, 120) } else { (69, 72, 77) })
+                        .child(
+                            label()
+                                .text(if value { "開啟" } else { "關閉" })
+                                .font_size(12.)
+                                .color(WHITE),
+                        ),
                 ),
         )
-        .child(if m.busy {
-            label().text("Checking installation…").into_element()
-        } else {
-            ScrollView::new()
-                .height(Size::flex(1.))
-                .child(list)
-                .into_element()
-        })
-        .child(if let Some(e) = &m.error {
-            label().text(e.clone()).font_size(13.).into_element()
-        } else {
-            rect().into_element()
-        })
+}
+fn metric(name: &'static str, value: String) -> impl IntoElement {
+    rect()
+        .spacing(4.)
+        .child(label().text(name).font_size(12.).color(MUTED))
         .child(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .spacing(8.)
-                .content(Content::Flex)
-                .child(
-                    rect().width(Size::flex(1.)).child(
-                        Input::new(draft)
-                            .expanded()
-                            .width(Size::fill())
-                            .placeholder("既有遊戲安裝路徑"),
-                    ),
-                )
-                .child(
-                    utility("定位", !m.busy && !draft.read().trim().is_empty()).on_press(
-                        move |_| {
-                            *open.write() = false;
-                            inspect(model, PathBuf::from(draft.read().trim()));
-                        },
-                    ),
-                ),
+            label()
+                .text(value)
+                .font_size(18.)
+                .font_weight(FontWeight::BOLD),
         )
 }
 fn progress(lane: &LaneView, accent: Rgb) -> impl IntoElement {
