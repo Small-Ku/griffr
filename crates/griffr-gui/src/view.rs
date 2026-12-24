@@ -491,69 +491,56 @@ fn home(
                 ),
         );
     }
-    if visible_art {
+    if !visible_art {
         screen = screen.child(
             rect()
-                .position(Position::new_absolute().top(0.).left(0.))
-                .width(Size::fill())
-                .height(Size::px(210.))
-                .background(
-                    LinearGradient::new()
-                        .angle(0.)
-                        .dither(true)
-                        .stop(((8, 10, 14, 123), 0.))
-                        .stop(((8, 10, 14, 0), 100.)),
+                .position(Position::new_absolute().top(45.).left(38.))
+                .spacing(4.)
+                .maybe_child((group == "Endfield").then(|| {
+                    label()
+                        .text("明日方舟")
+                        .font_size(13.)
+                        .font_weight(FontWeight::BOLD)
+                        .color(WHITE)
+                }))
+                .child(
+                    label()
+                        .text(title.to_owned())
+                        .font_size(if group == "Endfield" { 44. } else { 34. })
+                        .font_weight(FontWeight::BOLD)
+                        .color(WHITE),
+                )
+                .child(
+                    label()
+                        .text(match group.as_str() {
+                            "Arknights" => "ARKNIGHTS",
+                            "Endfield" => "ARKNIGHTS: ENDFIELD",
+                            _ => "GRIFFR",
+                        })
+                        .font_size(11.)
+                        .font_weight(FontWeight::BOLD)
+                        .color(MUTED),
+                )
+                .child(
+                    label()
+                        .text(if m.busy && !current {
+                            "正在切換遊戲…"
+                        } else if !has_backdrop && awaiting {
+                            "正在載入背景…"
+                        } else if !has_backdrop && !group.is_empty() {
+                            "目前無可用的官方背景"
+                        } else {
+                            ""
+                        })
+                        .font_size(12.)
+                        .color(MUTED),
                 ),
         );
     }
-    screen = screen.child(
-        rect()
-            .position(Position::new_absolute().top(45.).left(38.))
-            .spacing(4.)
-            .maybe_child((group == "Endfield").then(|| {
-                label()
-                    .text("明日方舟")
-                    .font_size(13.)
-                    .font_weight(FontWeight::BOLD)
-                    .color(WHITE)
-            }))
-            .child(
-                label()
-                    .text(title.to_owned())
-                    .font_size(if group == "Endfield" { 44. } else { 34. })
-                    .font_weight(FontWeight::BOLD)
-                    .color(WHITE),
-            )
-            .child(
-                label()
-                    .text(match group.as_str() {
-                        "Arknights" => "ARKNIGHTS",
-                        "Endfield" => "ARKNIGHTS: ENDFIELD",
-                        _ => "GRIFFR",
-                    })
-                    .font_size(11.)
-                    .font_weight(FontWeight::BOLD)
-                    .color(MUTED),
-            )
-            .child(
-                label()
-                    .text(if m.busy && !current {
-                        "正在切換遊戲…"
-                    } else if !has_backdrop && awaiting {
-                        "正在載入背景…"
-                    } else if !has_backdrop && !group.is_empty() {
-                        "目前無可用的官方背景"
-                    } else {
-                        ""
-                    })
-                    .font_size(12.)
-                    .color(MUTED),
-            ),
-    );
     if fixture() {
         screen = screen.child(
             rect()
-                .position(Position::new_absolute().top(122.).left(38.))
+                .position(Position::new_absolute().top(166.).left(38.))
                 .padding(4.)
                 .corner_radius(3.)
                 .background((10, 12, 14))
@@ -621,7 +608,7 @@ fn home(
             if primary == Some(Primary::PreviewUpdate) {
                 format!("可更新至 {}", remote.version)
             } else {
-                "可以啟動遊戲".into()
+                "已核對發行渠道版本".into()
             }
         } else if primary == Some(Primary::Launch) {
             "無法查詢線上版本，仍可啟動本機遊戲".into()
@@ -643,7 +630,11 @@ fn home(
                 .cross_align(Alignment::Center)
                 .child(
                     label()
-                        .text(status)
+                        .text(if visible_art && !group.is_empty() {
+                            game_title(&group).to_owned()
+                        } else {
+                            status.into()
+                        })
                         .font_size(17.)
                         .font_weight(FontWeight::BOLD)
                         .color(WHITE),
@@ -651,7 +642,13 @@ fn home(
                 .child(rect().width(Size::flex(1.)))
                 .child(
                     label()
-                        .text(if m.busy { "處理中" } else { "" })
+                        .text(if visible_art {
+                            status
+                        } else if m.busy {
+                            "處理中"
+                        } else {
+                            ""
+                        })
                         .font_size(11.)
                         .color(MUTED),
                 ),
