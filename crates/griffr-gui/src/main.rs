@@ -63,6 +63,7 @@ struct Confirmation {
 struct Model {
     paths: Vec<PathBuf>,
     media: HashMap<PathBuf, PathBuf>,
+    previous_media: Option<PathBuf>,
     icons: HashMap<String, PathBuf>,
     media_checked: HashSet<PathBuf>,
     labels: HashMap<PathBuf, String>,
@@ -178,6 +179,14 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
     {
         let mut m = model.write();
         m.busy = true;
+        if let Some(image) = m
+            .snapshot
+            .as_ref()
+            .and_then(|s| m.media.get(&s.local.path))
+            .cloned()
+        {
+            m.previous_media = Some(image);
+        }
         // Retain the last verified snapshot for visual continuity. The requested
         // path is independent and gates all actions until inspection succeeds.
         m.snapshot_verified = false;

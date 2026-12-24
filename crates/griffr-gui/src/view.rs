@@ -64,6 +64,18 @@ fn concise_identity(s: &Snapshot) -> String {
         s.local.version.as_deref().unwrap_or("—")
     )
 }
+fn action_status(a: Action) -> &'static str {
+    match a {
+        Action::Launch => "正在啟動遊戲",
+        Action::LaunchPreflight => "正在檢查啟動條件",
+        Action::UpdatePreview => "正在計算更新內容",
+        Action::VerifyPreview => "正在計算驗證內容",
+        Action::Update => "正在更新遊戲",
+        Action::Recover => "正在繼續更新",
+        Action::Verify => "正在驗證遊戲",
+        Action::Repair => "正在修復遊戲",
+    }
+}
 fn action_text(p: Primary) -> &'static str {
     match p {
         Primary::Launch => "開始遊戲",
@@ -182,8 +194,13 @@ pub(super) fn app() -> impl IntoElement {
             .into_element()
     } else {
         let s = m.snapshot.as_ref().unwrap();
-        let backdrop = m.media.get(&s.local.path).cloned();
-        let has_backdrop = backdrop.is_some();
+        let own_backdrop = m.media.get(&s.local.path).cloned();
+        let has_backdrop = own_backdrop.is_some();
+        let backdrop = own_backdrop.or_else(|| {
+            (!m.media_checked.contains(&s.local.path))
+                .then(|| m.previous_media.clone())
+                .flatten()
+        });
         let current = m.snapshot_is_current();
         let requested = m.selected.clone().unwrap_or_else(|| s.local.path.clone());
         let pending_label = m
@@ -229,9 +246,9 @@ pub(super) fn app() -> impl IntoElement {
                     .child(
                         label()
                             .text(if m.media_checked.contains(&s.local.path) {
-                                "Background unavailable"
+                                "背景暫不可用"
                             } else {
-                                "Loading background…"
+                                "正在載入背景…"
                             })
                             .font_size(12.)
                             .color(MUTED),
@@ -392,12 +409,12 @@ pub(super) fn app() -> impl IntoElement {
                 shown = true;
                 notice = notice.child(
                     label()
-                        .text(m.running.map(|a| a.name()).unwrap_or("Checking…"))
+                        .text(m.running.map(action_status).unwrap_or("正在檢查安裝"))
                         .font_size(16.)
                         .font_weight(FontWeight::BOLD),
                 );
                 if m.lanes.is_empty() {
-                    notice = notice.child(label().text("Preparing…").font_size(12.).color(MUTED))
+                    notice = notice.child(label().text("正在準備…").font_size(12.).color(MUTED))
                 }
                 for lane in &m.lanes {
                     notice = notice.child(progress(lane, accent));
@@ -513,12 +530,23 @@ pub(super) fn app() -> impl IntoElement {
                 .child(
                     rect()
                         .horizontal()
-                        .spacing(8.)
+                        .spacing(0.)
                         .cross_align(Alignment::Center)
+                        .padding((0., 4., 0., 0.))
+                        .corner_radius(30.)
+                        .background(accent)
                         .child(button)
                         .child(
                             TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
-                                chrome_button(SETTINGS_ICON, "遊戲設定", current && !m.busy, false)
+                                Button::new()
+                                    .filled()
+                                    .width(Size::px(52.))
+                                    .height(Size::px(52.))
+                                    .corner_radius(26.)
+                                    .background((20, 22, 25, 215))
+                                    .hover_background((48, 50, 55))
+                                    .enabled(current && !m.busy)
+                                    .child(icon(SETTINGS_ICON, "遊戲設定"))
                                     .on_press(move |_| {
                                         let was = *options.read();
                                         *options.write() = !was;
@@ -536,6 +564,27 @@ pub(super) fn app() -> impl IntoElement {
         .horizontal()
         .content(Content::Flex)
         .background((19, 21, 24))
+        .on_global_key_down(move |e: Event<KeyboardEventData>| {
+            if model.read().busy {
+                return;
+            }
+            if e.key == Key::Named(NamedKey::Escape) {
+                if model.read().confirmation.is_some() {
+                    model.write().confirmation = None;
+                } else if *options.read() {
+                    *options.write() = false;
+                } else if *library_open.read() && model.read().snapshot.is_some() {
+                    *library_open.write() = false;
+                }
+            } else if e.key == Key::Named(NamedKey::F5) {
+                let target = model.read().selected.clone();
+                if let Some(path) = target {
+                    *options.write() = false;
+                    *library_open.write() = false;
+                    inspect(model, path);
+                }
+            }
+        })
         .child(game_rail(
             &m,
             model,
@@ -912,7 +961,7 @@ fn footer_frame(width: f32) -> Rect {
         .padding((12., 16.))
         .spacing(12.)
         .corner_radius(18.)
-        .background(PANEL)
+        .background((20, 22, 25, 154))
 }
 
 fn sheet() -> Rect {

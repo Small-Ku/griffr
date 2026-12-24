@@ -64,6 +64,7 @@ public static class LauncherProbe {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr z, int x, int y, int w, int ht, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out IntPtr res);
 }
@@ -241,8 +242,20 @@ try {
     Activate-Element $settings
     $null = Wait-Name '管理遊戲'
     Capture 'game-settings'
-    Activate-Element (Wait-Name '遊戲設定')
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    Wait-For { !(Find-Name '管理遊戲') } 'Escape dismisses settings'
     Capture 'ready'
+    $saved = New-Object LauncherProbe+Rect
+    [LauncherProbe]::GetWindowRect($h,[ref]$saved) | Out-Null
+    [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,10,10,820,620,4) | Out-Null
+    Start-Sleep -Milliseconds 350
+    $narrowPrimary = (Wait-Name '開始遊戲').Current.BoundingRectangle
+    $narrowSettings = (Wait-Name '遊戲設定').Current.BoundingRectangle
+    Assert-True ($narrowSettings.Left -ge $narrowPrimary.Left -and [Math]::Abs($narrowSettings.Top-$narrowPrimary.Top) -lt 60) 'narrow action cluster stays coherent'
+    Capture 'ready-narrow'
+    [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
+    Start-Sleep -Milliseconds 300
     Activate-Element (Wait-Name '終末地')
     Activate-Element (Wait-Name 'Endfield · Update')
     $null = Wait-Name '更新遊戲'
