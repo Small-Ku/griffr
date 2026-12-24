@@ -133,6 +133,13 @@ try {
         Wait-For { $null -ne (Find-Name $Name $Chrome) } "accessible element $Name"
         return Find-Name $Name $Chrome
     }
+    function Wait-Channel([string]$Group,[string]$Visible) {
+        $full="$Group · $Visible"
+        Wait-For { $null -ne (Find-Name $full) -or $null -ne (Find-Name $Visible) } "channel $full"
+        $el=Find-Name $full
+        if ($null -eq $el) { $el=Find-Name $Visible }
+        return $el
+    }
     function Capture-Accessibility([string]$Name) {
         $elements = Get-Elements
         $items = foreach($el in $elements) {
@@ -242,7 +249,8 @@ try {
     [LauncherProbe]::SetForegroundWindow($h) | Out-Null
     Wait-For { ![LauncherProbe]::IsIconic($h) -and [LauncherProbe]::GetForegroundWindow() -eq $h } 'restore after minimize'
     Activate-Element (Wait-Name '明日方舟')
-    $ready = Wait-Name 'Arknights · Ready'
+    $null = Wait-Name '明日方舟 · 選擇渠道'
+    $ready = Wait-Channel 'Arknights' 'Ready'
     Capture 'arknights-group'
     Capture-Accessibility 'arknights-group'
     Activate-Element $ready
@@ -254,6 +262,9 @@ try {
     Activate-Element $settings
     $null = Wait-Name '管理遊戲'
     Capture 'game-settings'
+    $popupHit=[IntPtr]::Zero
+    if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$lp,2,2000,[ref]$popupHit) -eq 0) { throw 'popover WM_NCHITTEST timed out' }
+    Assert-True ($popupHit.ToInt64() -ne 9) 'popover disables native caption target behind dismiss layer'
     [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
     Wait-For { !(Find-Name '管理遊戲') } 'Escape dismisses settings'
@@ -283,7 +294,8 @@ try {
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
     Start-Sleep -Milliseconds 300
     Activate-Element (Wait-Name '明日方舟：終末地')
-    Activate-Element (Wait-Name 'Endfield · Update')
+    $null = Wait-Name '明日方舟：終末地 · 選擇渠道'
+    Activate-Element (Wait-Channel 'Endfield' 'Update')
     $null = Wait-Name '更新遊戲'
     Capture 'update'
     # Preview is entirely synthetic and never commits any file changes.

@@ -193,12 +193,12 @@ impl Model {
                 .entry(group)
                 .or_insert_with(|| entry.path.clone());
         }
+        self.preference_error = None;
         if removed.was_last_game && self.preferences.last_game.is_none() {
             self.preferences.last_game = Some(entry.path.clone());
             self.remember_preferences();
         }
         self.removed_entries.pop();
-        self.preference_error = None;
         (removed.was_selected && self.selected.is_none()).then(|| entry.path.clone())
     }
     fn initial() -> Self {
