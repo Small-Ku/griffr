@@ -1,10 +1,12 @@
 use super::chrome::{CAPTION_GAP, CAPTION_SIZE, INSET};
-use super::{ask_operation, client, fixture, inspect, perform, Model, ACTIVE_JOB};
+use super::{
+    ask_operation, cancel_inspection, client, fixture, inspect, perform, Model, ACTIVE_JOB,
+};
 use freya::prelude::*;
 use freya::winit::window::ResizeDirection;
 use griffr_core::{ProgressPhase, ProgressScope};
 use griffr_gui::{
-    client::{Action, Primary, Snapshot},
+    client::{Action, Local, Primary, Snapshot},
     presentation::{byte_label, LaneStatus, LaneView},
 };
 use std::sync::atomic::Ordering;
@@ -102,11 +104,11 @@ fn menu_item(text: &'static str, enabled: bool) -> Button {
                 .child(label().text(text).font_size(14.)),
         )
 }
-fn concise_identity(s: &Snapshot) -> String {
+fn concise_identity(local: &Local) -> String {
     format!(
         "{} · {}",
-        s.local.display_channel(),
-        s.local.version.as_deref().unwrap_or("—")
+        local.display_channel(),
+        local.version.as_deref().unwrap_or("—")
     )
 }
 fn action_status(a: Action) -> &'static str {
@@ -177,12 +179,13 @@ fn game_title(group: &str) -> &str {
     }
 }
 fn group_for(m: &Model) -> Option<String> {
-    if m.snapshot_is_current() {
-        return match m
-            .snapshot
+    if let Some(local) = m.checking_local.as_ref().or_else(|| {
+        m.snapshot
             .as_ref()
-            .and_then(|s| s.local.known_game.as_deref())
-        {
+            .filter(|_| m.snapshot_is_current())
+            .map(|s| &s.local)
+    }) {
+        return match local.known_game.as_deref() {
             Some("endfield") => Some("Endfield".into()),
             Some("arknights") => Some("Arknights".into()),
             _ => None,
@@ -466,7 +469,7 @@ fn home(
         .as_ref()
         .is_some_and(|s| !m.media_checked.contains(&s.local.path));
     let backdrop = own_backdrop.or_else(|| {
-        (awaiting || m.busy)
+        (awaiting || m.busy || m.checking)
             .then(|| m.previous_media.clone())
             .flatten()
     });
@@ -523,7 +526,7 @@ fn home(
                 )
                 .child(
                     label()
-                        .text(if m.busy && !current {
+                        .text(if m.checking && !current {
                             "正在切換遊戲…"
                         } else if !has_backdrop && awaiting {
                             "正在載入背景…"
@@ -555,16 +558,27 @@ fn home(
         .filter(|_| current)
         .map(|s| {
             if m.preferences.show_version {
-                concise_identity(s)
+                concise_identity(&s.local)
             } else {
                 s.local.display_channel()
             }
+        })
+        .or_else(|| {
+            m.checking_local.as_ref().map(|l| {
+                if m.preferences.show_version {
+                    concise_identity(l)
+                } else {
+                    l.display_channel()
+                }
+            })
         })
         .or_else(|| selected.as_ref().and_then(|p| m.labels.get(p)).cloned())
         .unwrap_or_else(|| "尚未選擇遊戲".into());
     let primary = m.snapshot.as_ref().map(Snapshot::primary);
     let status = if m.busy {
         m.running.map(action_status).unwrap_or("正在檢查安裝")
+    } else if m.checking {
+        "正在檢查安裝"
     } else if !current && selected.is_some() {
         "無法讀取遊戲"
     } else {
@@ -615,8 +629,18 @@ fn home(
         } else {
             "請先處理目前狀態".into()
         }
+    } else if m.checking {
+        if m.checking_local.is_none() {
+            "正在讀取本機安裝資訊。".into()
+        } else if m.launch_checked && !m.update_checked {
+            "本機檢查完成，正在查詢發行版本。".into()
+        } else if m.update_checked && !m.launch_checked {
+            "發行資訊已讀取，正在檢查啟動條件。".into()
+        } else {
+            "同步檢查啟動條件與發行版本，未變更檔案。".into()
+        }
     } else if m.busy {
-        "正在讀取版本與發行渠道，尚未更改任何檔案。".into()
+        "正在處理所選的遊戲操作。".into()
     } else {
         "遊戲庫僅包含你已加入的安裝。".into()
     };
@@ -642,7 +666,7 @@ fn home(
                 .child(rect().width(Size::flex(1.)))
                 .child(
                     label()
-                        .text(if visible_art {
+                        .text(if visible_art && !m.checking {
                             status
                         } else if m.busy {
                             "處理中"
@@ -810,7 +834,7 @@ fn home(
                 accent,
                 hover,
             )
-        } else if m.busy {
+        } else if m.busy || m.checking {
             pill(status, false, accent, hover)
         } else if !current {
             if let Some(path) = selected {
@@ -1024,6 +1048,7 @@ fn window_controls(
                 |_| {
                     // Freya programmatic close bypasses its native on_close hook.
                     if !ACTIVE_JOB.load(Ordering::Acquire) {
+                        cancel_inspection();
                         Platform::get().close_window(Platform::window_id());
                     }
                 },

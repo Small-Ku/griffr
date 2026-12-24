@@ -10,7 +10,10 @@ mod native_windows;
 mod view;
 use griffr_core::{LauncherEvent, UpdatePreview};
 use griffr_gui::{
-    client::{fixture_paths, Action, Client, Primary, Snapshot},
+    client::{
+        fixture_paths, Action, Client, InspectProgress, InspectionReporter, Local, Primary,
+        Snapshot,
+    },
     library,
     presentation::{apply_progress, LaneView},
 };
@@ -19,13 +22,19 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        OnceLock,
+        Arc, Mutex, OnceLock,
     },
 };
 use view::app;
 
 static CLIENT: OnceLock<Client> = OnceLock::new();
 static ACTIVE_JOB: AtomicBool = AtomicBool::new(false);
+static ACTIVE_INSPECT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+fn cancel_inspection() {
+    if let Some(token) = ACTIVE_INSPECT.lock().unwrap().take() {
+        token.store(true, Ordering::Release);
+    }
+}
 #[cfg(target_os = "windows")]
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 struct ActiveJobGuard;
@@ -48,6 +57,7 @@ fn main() {
             if ACTIVE_JOB.load(Ordering::Acquire) {
                 CloseDecision::KeepOpen
             } else {
+                cancel_inspection();
                 CloseDecision::Close
             }
         });
@@ -87,6 +97,11 @@ struct Model {
     selected: Option<PathBuf>,
     snapshot: Option<Snapshot>,
     snapshot_verified: bool,
+    checking: bool,
+    checking_local: Option<Local>,
+    launch_checked: bool,
+    update_checked: bool,
+    inspection_generation: u64,
     busy: bool,
     running: Option<Action>,
     confirmation: Option<Confirmation>,
@@ -100,8 +115,12 @@ struct Model {
     preference_error: Option<String>,
 }
 impl Model {
+    fn accepts_inspection(&self, generation: u64) -> bool {
+        self.inspection_generation == generation
+    }
     fn snapshot_is_current(&self) -> bool {
-        self.snapshot_verified
+        !self.checking
+            && self.snapshot_verified
             && self
                 .snapshot
                 .as_ref()
@@ -150,6 +169,10 @@ impl Model {
         self.labels.remove(path);
         self.last_by_game.retain(|_, p| p != path);
         if self.selected.as_deref() == Some(path) {
+            cancel_inspection();
+            self.inspection_generation = self.inspection_generation.wrapping_add(1);
+            self.checking = false;
+            self.checking_local = None;
             self.previous_media = self.media.get(path).cloned();
             self.selected = None;
             self.snapshot = None;
@@ -303,9 +326,16 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
     if model.read().busy {
         return;
     }
-    {
+    cancel_inspection();
+    let token = Arc::new(AtomicBool::new(false));
+    *ACTIVE_INSPECT.lock().unwrap() = Some(token.clone());
+    let generation = {
         let mut m = model.write();
-        m.busy = true;
+        m.inspection_generation = m.inspection_generation.wrapping_add(1);
+        m.checking = true;
+        m.checking_local = None;
+        m.launch_checked = false;
+        m.update_checked = false;
         if let Some(image) = m
             .snapshot
             .as_ref()
@@ -314,8 +344,6 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
         {
             m.previous_media = Some(image);
         }
-        // Retain the last verified snapshot for visual continuity. The requested
-        // path is independent and gates all actions until inspection succeeds.
         m.snapshot_verified = false;
         m.error = None;
         m.log = None;
@@ -324,38 +352,58 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
         m.latest_plan = None;
         m.lanes.clear();
         m.integrity = None;
-    }
-    let (sender, receiver) = async_channel::bounded(1);
+        m.inspection_generation
+    };
+    let (reporter, receiver) = InspectionReporter::channel();
     let (media_sender, media_receiver) = async_channel::bounded(1);
     let source = client().clone();
     std::thread::spawn(move || {
-        let result = source.inspect(&path);
+        let result = source.inspect_progress(&path, &token, &reporter);
         let local = result.as_ref().ok().map(|s| s.local.clone());
-        let _ = sender.send_blocking(result);
-        if let Some(local) = local {
-            let image = source.background(&local);
-            let _ = media_sender.send_blocking((local.path, image));
+        reporter.complete(result);
+        if !token.load(Ordering::Acquire) {
+            if let Some(local) = local {
+                let image = source.background(&local);
+                let _ = media_sender.send_blocking((local.path, image));
+            }
         }
     });
     spawn_in_window(async move {
-        let result = receiver
-            .recv()
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|x| x);
+        while let Ok(message) = receiver.recv().await {
+            let mut m = model.write();
+            if !m.accepts_inspection(generation) {
+                return;
+            }
+            match message {
+                InspectProgress::Local(local) => m.checking_local = Some(*local),
+                InspectProgress::LaunchChecked => m.launch_checked = true,
+                InspectProgress::UpdateChecked => m.update_checked = true,
+                InspectProgress::Complete(result) => {
+                    m.checking = false;
+                    m.checking_local = None;
+                    match result {
+                        Ok(s) => m.install_snapshot(*s),
+                        Err(e) => m.error = Some(e),
+                    }
+                    return;
+                }
+            }
+        }
         let mut m = model.write();
-        m.busy = false;
-        match result {
-            Ok(s) => m.install_snapshot(s),
-            Err(e) => m.error = Some(e),
+        if m.accepts_inspection(generation) {
+            m.checking = false;
+            m.checking_local = None;
+            m.error = Some("Inspection ended unexpectedly. Retry the selected game.".into());
         }
     });
     spawn_in_window(async move {
         if let Ok((path, image)) = media_receiver.recv().await {
             let mut m = model.write();
-            m.media_checked.insert(path.clone());
-            if let Some(image) = image {
-                m.media.insert(path, image);
+            if m.accepts_inspection(generation) && m.selected.as_ref() == Some(&path) {
+                m.media_checked.insert(path.clone());
+                if let Some(image) = image {
+                    m.media.insert(path, image);
+                }
             }
         }
     });
@@ -510,6 +558,19 @@ mod tests {
             ..Model::default()
         };
         assert!(model.snapshot_is_current());
+        model.checking = true;
+        assert!(!model.snapshot_is_current());
+        assert!(
+            !model.busy,
+            "background check must not lock launcher navigation"
+        );
+        model.inspection_generation = 2;
+        assert!(
+            !model.accepts_inspection(1),
+            "superseded result must not become action authority"
+        );
+        assert!(model.accepts_inspection(2));
+        model.checking = false;
         model.snapshot_verified = false;
         assert!(!model.snapshot_is_current());
         model.snapshot_verified = true;

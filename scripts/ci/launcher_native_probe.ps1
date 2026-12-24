@@ -84,6 +84,7 @@ function Assert-True([bool]$Value, [string]$Description) {
 foreach ($name in 'GRIFFR_FIXTURE_MEDIA_DIR','GRIFFR_FIXTURE_ICON_CLI','GRIFFR_FIXTURE_ICON_CACHE') {
     Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
+$env:GRIFFR_FIXTURE_INSPECT_DELAY_MS = '5000'
 $started = Get-Date
 $p = Start-Process -FilePath $Binary -ArgumentList '--fixture' -PassThru -RedirectStandardError (Join-Path $Output 'fixture-stderr.txt') -RedirectStandardOutput (Join-Path $Output 'fixture-stdout.txt')
 # Retain the actual process handle while it is alive; do not infer clean exit
@@ -296,6 +297,25 @@ try {
     Activate-Element (Wait-Name '明日方舟：終末地')
     $null = Wait-Name '明日方舟：終末地 · 選擇渠道'
     Activate-Element (Wait-Channel 'Endfield' 'Update')
+    # Slow read-only inspection must not lock the shell; deliberate native
+    # navigation supersedes the old request while the action is still disabled.
+    Wait-For { @(Get-Elements | Where-Object { $_.Current.Name -eq '正在檢查安裝' }).Count -gt 0 } 'checking state visible'
+    Capture 'checking'
+    $null = Wait-Name '啟動器設定' $true
+    [LauncherProbe]::keybd_event(113,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(113,0,2,[UIntPtr]::Zero)
+    $null = Wait-Name '開啟時回到上次遊戲'
+    Capture 'checking-settings'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    Activate-Element (Wait-Name '明日方舟')
+    $null = Wait-Name '開始遊戲'
+    Start-Sleep -Milliseconds 5200
+    $null = Wait-Name '開始遊戲'
+    Assert-True (!(Find-Name '更新遊戲')) 'superseded inspection cannot replace selected game'
+    Activate-Element (Wait-Name '明日方舟：終末地')
+    Activate-Element (Wait-Channel 'Endfield' 'Update')
+
     $null = Wait-Name '更新遊戲'
     Capture 'update'
     # Preview is entirely synthetic and never commits any file changes.

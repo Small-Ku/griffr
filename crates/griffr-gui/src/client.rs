@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -144,6 +145,28 @@ struct Report {
     remote_error: Option<String>,
 }
 #[derive(Debug, Clone)]
+pub enum InspectProgress {
+    Local(Box<Local>),
+    LaunchChecked,
+    UpdateChecked,
+    Complete(Result<Box<Snapshot>, String>),
+}
+#[cfg(feature = "gui")]
+pub struct InspectionReporter(async_channel::Sender<InspectProgress>);
+#[cfg(feature = "gui")]
+impl InspectionReporter {
+    pub fn channel() -> (Self, async_channel::Receiver<InspectProgress>) {
+        let (sender, receiver) = async_channel::unbounded();
+        (Self(sender), receiver)
+    }
+    fn send(&self, event: InspectProgress) {
+        let _ = self.0.send_blocking(event);
+    }
+    pub fn complete(&self, result: Result<Snapshot, String>) {
+        self.send(InspectProgress::Complete(result.map(Box::new)));
+    }
+}
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     pub local: Local,
     pub update: Result<Remote, String>,
@@ -279,17 +302,85 @@ impl Client {
         Ok(Self::Cli(path))
     }
     pub fn inspect(&self, path: &Path) -> Result<Snapshot, String> {
+        self.inspect_inner(path, &AtomicBool::new(false), |_| {})
+    }
+
+    /// Local identity is published first. Independent launch and release queries
+    /// then run concurrently, and only their matching complete snapshot grants actions.
+    #[cfg(feature = "gui")]
+    pub fn inspect_progress(
+        &self,
+        path: &Path,
+        cancelled: &AtomicBool,
+        progress: &InspectionReporter,
+    ) -> Result<Snapshot, String> {
+        self.inspect_inner(path, cancelled, |event| progress.send(event))
+    }
+    fn inspect_inner(
+        &self,
+        path: &Path,
+        cancelled: &AtomicBool,
+        progress: impl Fn(InspectProgress) + Sync,
+    ) -> Result<Snapshot, String> {
         #[cfg(any(test, feature = "fixture"))]
         if let Self::Fixture(done) = self {
-            return fixture(path, done.lock().unwrap().contains(path));
+            let result = fixture(path, done.lock().unwrap().contains(path));
+            if let Ok(s) = &result {
+                progress(InspectProgress::Local(Box::new(s.local.clone())));
+                #[cfg(feature = "fixture")]
+                if path.ends_with("endfield-update") {
+                    let milliseconds = std::env::var("GRIFFR_FIXTURE_INSPECT_DELAY_MS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(8000);
+                    let until = Instant::now() + Duration::from_millis(milliseconds);
+                    while Instant::now() < until {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err("Inspection superseded".into());
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                progress(InspectProgress::LaunchChecked);
+                progress(InspectProgress::UpdateChecked);
+            }
+            return result;
         }
-        let report = self.report(path, false)?;
+        let report = self.report_cancel(path, false, Some(cancelled))?;
         let local = report.local.ok_or("No recognized install in CLI result")?;
         let launch_state = report.launch_state;
-        let preflight = self
-            .execute(Action::LaunchPreflight, &local.path)
-            .map(|_| ());
-        let update = match self.report(&local.path, true) {
+        progress(InspectProgress::Local(Box::new(local.clone())));
+        let exe = match self {
+            Self::Cli(exe) => exe,
+            #[cfg(any(test, feature = "fixture"))]
+            Self::Fixture(_) => unreachable!(),
+        };
+        let (preflight, update) = thread::scope(|scope| {
+            let launch = scope.spawn(|| {
+                let result = run_cancellable(
+                    exe,
+                    &Action::LaunchPreflight.args(&local.path),
+                    Duration::from_secs(90),
+                    cancelled,
+                )
+                .map(|_| ());
+                progress(InspectProgress::LaunchChecked);
+                result
+            });
+            let result = self.report_cancel(&local.path, true, Some(cancelled));
+            progress(InspectProgress::UpdateChecked);
+            (
+                launch
+                    .join()
+                    .unwrap_or_else(|_| Err("Launch inspection failed".into())),
+                result,
+            )
+        });
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Inspection superseded".into());
+        }
+        let update = match update {
             Err(e) => Err(e),
             Ok(report) => {
                 if report.local.as_ref() != Some(&local) {
@@ -308,6 +399,8 @@ impl Client {
                 }
             }
         };
+        // Both read-only checks pertain to the same local state. The live
+        // action path independently rechecks identity and recovery before execution.
         Ok(Snapshot {
             local,
             update,
@@ -408,12 +501,26 @@ impl Client {
         (path.parent() == Some(cache.as_path()) && path.is_file()).then_some(path)
     }
     fn report(&self, path: &Path, remote: bool) -> Result<Report, String> {
+        self.report_cancel(path, remote, None)
+    }
+    fn report_cancel(
+        &self,
+        path: &Path,
+        remote: bool,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Report, String> {
         let exe = match self {
             Self::Cli(exe) => exe,
             #[cfg(any(test, feature = "fixture"))]
             Self::Fixture(_) => return Err("no fixture process".into()),
         };
-        let stdout = run(exe, &info_args(path, remote), Duration::from_secs(45))?;
+        let args = info_args(path, remote);
+        let timeout = Duration::from_secs(45);
+        let stdout = if let Some(cancelled) = cancelled {
+            run_cancellable(exe, &args, timeout, cancelled)?
+        } else {
+            run(exe, &args, timeout)?
+        };
         serde_json::from_str(&stdout)
             .map_err(|e| format!("CLI did not return a valid info report: {e}"))
     }
@@ -571,12 +678,32 @@ fn read_pipe(mut input: impl Read) -> Vec<u8> {
 fn run(exe: &Path, args: &[OsString], timeout: Duration) -> Result<String, String> {
     run_observed(exe, args, Some(timeout), None)
 }
+fn run_cancellable(
+    exe: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    run_observed_inner(exe, args, Some(timeout), None, Some(cancelled))
+}
 fn run_observed(
     exe: &Path,
     args: &[OsString],
     timeout: Option<Duration>,
-    mut observation: Option<(&Path, &mut dyn FnMut(LauncherEvent))>,
+    observation: Option<(&Path, &mut dyn FnMut(LauncherEvent))>,
 ) -> Result<String, String> {
+    run_observed_inner(exe, args, timeout, observation, None)
+}
+fn run_observed_inner(
+    exe: &Path,
+    args: &[OsString],
+    timeout: Option<Duration>,
+    mut observation: Option<(&Path, &mut dyn FnMut(LauncherEvent))>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
+    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Inspection superseded".into());
+    }
     let mut command = Command::new(exe);
     command
         .args(args)
@@ -598,6 +725,12 @@ fn run_observed(
     let start = Instant::now();
     let mut tail = EventTail::default();
     let status = loop {
+        // Cancellation is only supplied to read-only inspection invocations.
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Inspection superseded".into());
+        }
         if let Some((path, observe)) = observation.as_mut() {
             tail.poll(path, observe);
         }
@@ -949,6 +1082,18 @@ esac
         tail.poll(&path, &mut |e| observations.push(e));
         tail.finish(&mut |e| observations.push(e));
         assert_eq!(observations, vec![event.clone(), event]);
+    }
+    #[test]
+    fn cancelled_read_never_spawns_cli() {
+        let token = AtomicBool::new(true);
+        let error = run_cancellable(
+            Path::new("never-start-this-cli"),
+            &[],
+            Duration::from_secs(1),
+            &token,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Inspection superseded");
     }
     #[cfg(unix)]
     #[test]
