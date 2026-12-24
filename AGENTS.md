@@ -17,7 +17,7 @@ Primary workspace crates:
 - `crates/griffr-yostar-api`: YoStar launcher protocol, targets, and client.
 - `crates/griffr-runtime`: frontend-neutral filesystem, task DAG, download, install/update/verify, VFS, patch, reuse, and launch execution.
 - `crates/griffr-cli`: command parsing, terminal presentation, and CLI-specific orchestration.
-- `crates/griffr-gui` / `crates/griffr-gui-macros`: GUI frontend and code generation.
+- `crates/griffr-gui`: Freya launcher frontend, consuming CLI operations.
 
 Dependency direction is one-way:
 

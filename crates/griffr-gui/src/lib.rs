@@ -1,3 +1,4 @@
-pub mod ui;
-pub mod widget;
-pub use griffr_gui_macros::widget_tree;
+pub mod client;
+pub mod library;
+
+pub mod presentation;

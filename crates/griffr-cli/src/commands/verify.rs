@@ -415,8 +415,8 @@ async fn verify_one(
         .await
         .context("Failed to fetch the integrity manifest snapshot")?;
 
-    let progress =
-        (text_output).then(|| CountAndByteProgress::new("verify", "repair.download", opts.verbose));
+    let progress = (text_output || crate::launcher_events::enabled())
+        .then(|| CountAndByteProgress::new("verify", "repair.download", opts.verbose));
     let progress_session = progress.as_ref().map(|progress| {
         progress.start(
             ProgressLane::INTEGRITY_VERIFY,
@@ -678,6 +678,10 @@ async fn verify_one(
             })
         })
         .collect::<Vec<_>>();
+    crate::launcher_events::emit(griffr_core::LauncherEvent::Verification {
+        issues: summary.issues.len(),
+        repaired: execute_repairs,
+    });
     let report = json!({
         "path": local.install_path.display().to_string(),
         "game": game_id.to_string(),

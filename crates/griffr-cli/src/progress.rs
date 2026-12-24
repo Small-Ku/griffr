@@ -290,6 +290,8 @@ struct ProgressRoute {
 }
 
 fn render_updates(receiver: ProgressReceiver, routes: Vec<ProgressRoute>) {
+    let mut last_observation = std::collections::HashMap::<ProgressLane, std::time::Instant>::new();
+    let mut buffered = std::collections::HashMap::<ProgressLane, ProgressUpdate>::new();
     while let Some(update) = receiver.recv() {
         let lane = match &update {
             ProgressUpdate::Started { lane, .. }
@@ -297,10 +299,34 @@ fn render_updates(receiver: ProgressReceiver, routes: Vec<ProgressRoute>) {
             | ProgressUpdate::Finished { lane }
             | ProgressUpdate::Failed { lane, .. } => *lane,
         };
+        if crate::launcher_events::enabled() {
+            let may_emit = !matches!(&update, ProgressUpdate::Advanced { .. })
+                || last_observation
+                    .get(&lane)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+            if may_emit {
+                if let Some(previous) = buffered.remove(&lane) {
+                    // Preserve the last observed position at terminal events; never infer completion.
+                    crate::launcher_events::emit(griffr_core::LauncherEvent::Progress {
+                        update: previous,
+                    });
+                }
+                crate::launcher_events::emit(griffr_core::LauncherEvent::Progress {
+                    update: update.clone(),
+                });
+                last_observation.insert(lane, std::time::Instant::now());
+            } else {
+                buffered.insert(lane, update.clone());
+            }
+        }
         let Some(route) = routes.iter().find(|route| route.lane == lane) else {
             continue;
         };
         apply_update(route, update);
+    }
+    // A producer can close without a terminal lane event; preserve the last real sample.
+    for update in buffered.into_values() {
+        crate::launcher_events::emit(griffr_core::LauncherEvent::Progress { update });
     }
 }
 

@@ -496,6 +496,10 @@ pub async fn verify(
         }
     }
 
+    crate::launcher_events::emit(griffr_core::LauncherEvent::Verification {
+        issues: summary.issues.len(),
+        repaired: repair,
+    });
     Ok(json!({
         "backend": "yostar",
         "region": region.to_string(),

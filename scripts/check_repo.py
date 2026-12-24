@@ -280,7 +280,7 @@ class Checker:
                         text,
                         match.start(),
                         "Progress lane is constructed outside the shared lane catalog",
-                        "Add a named ProgressLane constant in griffr-runtime/src/progress.rs.",
+                        "Add a named ProgressLane constant in griffr-core/src/progress.rs.",
                     )
 
             for start, signature in _public_function_signatures(masked):

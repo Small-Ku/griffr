@@ -217,6 +217,20 @@ pub(crate) enum DebugCommands {
         /// Optional output file path for JSON payload
         #[arg(long = "output-file", id = "fetch_media_output")]
         output: Option<std::path::PathBuf>,
+
+        /// Cache the verified public static launcher background in this directory
+        #[arg(long)]
+        background_cache: Option<std::path::PathBuf>,
+    },
+    /// Cache a pinned, public official game identity image (not an installation asset)
+    GetGameIcon {
+        #[arg(long)]
+        game: GameId,
+        #[arg(long)]
+        cache_dir: std::path::PathBuf,
+        /// Only use a valid existing local cache; never perform a request
+        #[arg(long)]
+        offline: bool,
     },
     /// Inspect the YoStar Arknights launcher protocol directly
     Yostar {

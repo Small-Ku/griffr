@@ -6,7 +6,6 @@ members = [
   "crates/griffr-runtime",
   "crates/griffr-cli",
   "crates/griffr-gui",
-  "crates/griffr-gui-macros",
 ]
 resolver = "2"
 

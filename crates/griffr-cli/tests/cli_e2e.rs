@@ -762,6 +762,17 @@ fn push_path(values: &mut Vec<OsString>, flag: &str, path: &Path) {
     values.push(path.as_os_str().to_owned());
 }
 
+fn read_launcher_events(path: &Path) -> Vec<griffr_core::LauncherEventRecord> {
+    let records = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<griffr_core::LauncherEventRecord>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(records
+        .iter()
+        .all(|r| r.schema_version == griffr_core::LauncherEventRecord::SCHEMA_VERSION));
+    records
+}
 #[test]
 fn every_command_surface_has_a_working_help_contract() {
     let commands: &[&[&str]] = &[
@@ -867,7 +878,33 @@ fn manifest_update_uses_official_deletes_without_inferring_obsolete_files() {
             &server.base,
         ]);
         push_path(&mut update, "--path", &install);
+        let before_config = fs::read(install.join("config.ini")).unwrap();
+        let before_core = fs::read(install.join("core.bin")).unwrap();
+        let preview_events = install.with_extension("preview.jsonl");
+        let mut preview = update.clone();
+        preview.push("--dry-run".into());
+        push_path(&mut preview, "--events-out", &preview_events);
+        command(preview);
+        let preview_records = read_launcher_events(&preview_events);
+        assert!(preview_records.iter().any(|r| matches!(&r.event,griffr_core::LauncherEvent::UpdatePlan {plan} if plan.target_version=="1.1.0" && plan.from_version=="1.0.0")));
+        assert_eq!(fs::read(install.join("config.ini")).unwrap(), before_config);
+        assert_eq!(fs::read(install.join("core.bin")).unwrap(), before_core);
+        let update_events = install.with_extension("update.jsonl");
+        push_path(&mut update, "--events-out", &update_events);
         let output = command(update);
+        let records = read_launcher_events(&update_events);
+        assert!(records.iter().any(|r| matches!(
+            &r.event,
+            griffr_core::LauncherEvent::Progress {
+                update: griffr_core::ProgressUpdate::Started { .. }
+            }
+        )));
+        assert!(records.iter().any(|r| matches!(
+            &r.event,
+            griffr_core::LauncherEvent::Progress {
+                update: griffr_core::ProgressUpdate::Finished { .. }
+            }
+        )));
         assert!(String::from_utf8_lossy(&output.stdout).contains("Using target-manifest update"));
         assert_eq!(fs::read(install.join("core.bin")).unwrap(), b"new");
         assert_eq!(install.join("listed.bin").exists(), !with_list);
