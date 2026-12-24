@@ -149,9 +149,17 @@ pub async fn fetch_media(
 }
 
 const MEDIA_LIMIT: usize = 16 * 1024 * 1024;
+// Provider-issued static background origins for CN Hypergryph and global
+// GRYPHLINE respectively. Keep exact HTTPS authorities; redirects stay disabled.
+const PUBLIC_MEDIA_ORIGINS: [&str; 2] = [
+    "https://hg-utils-public.hycdn.cn/",
+    "https://gl-utils-public.hg-cdn.com/",
+];
 
 fn image_type(url: &str, digest: &str) -> Result<&'static str> {
-    if !url.starts_with("https://hg-utils-public.hycdn.cn/")
+    if !PUBLIC_MEDIA_ORIGINS
+        .iter()
+        .any(|origin| url.starts_with(origin))
         || digest.len() != 32
         || !digest.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -323,6 +331,23 @@ mod background_tests {
             image_type("https://hg-utils-public.hycdn.cn/a.png", &digest).unwrap(),
             "png"
         );
+        // Global launcher uses an opaque CDN object key, not the published MD5.
+        assert_eq!(
+            image_type(
+                "https://gl-utils-public.hg-cdn.com/hg-utils/prod/key/b7/c2/object.webp",
+                &digest
+            )
+            .unwrap(),
+            "webp"
+        );
+        assert!(image_type("https://gl-utils-public.hg-cdn.com.evil/a.webp", &digest).is_err());
+        assert!(image_type(
+            "https://gl-utils-public.hg-cdn.com@evil.test/a.webp",
+            &digest
+        )
+        .is_err());
+        assert!(image_type("http://gl-utils-public.hg-cdn.com/a.webp", &digest).is_err());
+        assert!(image_type("https://gl-utils-public.hg-cdn.com/a.webp", "invalid").is_err());
         assert!(image_type("https://hg-utils-public.hycdn.cn.evil/a.png", &digest).is_err());
         assert!(image_type("http://hg-utils-public.hycdn.cn/a.png", &digest).is_err());
         assert!(image_type("https://hg-utils-public.hycdn.cn/a.mp4", &digest).is_err());
