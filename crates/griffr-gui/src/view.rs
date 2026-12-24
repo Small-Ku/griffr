@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, path::PathBuf};
 
 type Rgb = (u8, u8, u8);
-const PANEL: (u8, u8, u8, u8) = (15, 17, 20, 230);
+const PANEL: (u8, u8, u8, u8) = (20, 22, 25, 190);
 const WHITE: Rgb = (250, 250, 250);
 const MUTED: Rgb = (200, 203, 208);
 
@@ -26,8 +26,8 @@ fn pill(text: impl Into<String>, enabled: bool, accent: Rgb, hover: Rgb) -> Butt
     Button::new()
         .filled()
         .width(Size::px(232.))
-        .height(Size::px(48.))
-        .corner_radius(24.)
+        .height(Size::px(60.))
+        .corner_radius(30.)
         .enabled(enabled)
         .background(accent)
         .hover_background(hover)
@@ -111,7 +111,7 @@ pub(super) fn app() -> impl IntoElement {
             }
         });
     });
-    let in_library = *library_open.read() || m.snapshot.is_none();
+    let in_library = *library_open.read() || (m.snapshot.is_none() && m.selected.is_none());
     let size = *Platform::get().current_window().root_size.read();
     let mut maximized = use_state(|| false);
     use_side_effect_with_deps(&size, move |_| {
@@ -121,13 +121,80 @@ pub(super) fn app() -> impl IntoElement {
     });
     let page = if in_library {
         library_view(&m, model, draft, library_open, options, group).into_element()
+    } else if m.snapshot.is_none() {
+        let selected = m.selected.clone();
+        let retry = selected.clone();
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .background((28, 30, 32))
+            .child(
+                rect()
+                    .position(Position::new_absolute().bottom(40.).left(40.))
+                    .width(Size::px((size.width - RAIL_WIDTH - 80.).max(0.)))
+                    .padding(20.)
+                    .spacing(8.)
+                    .corner_radius(16.)
+                    .background(PANEL)
+                    .child(
+                        label()
+                            .text(if m.busy {
+                                "正在檢查遊戲"
+                            } else {
+                                "無法讀取遊戲"
+                            })
+                            .font_size(24.)
+                            .font_weight(FontWeight::BOLD)
+                            .color(WHITE),
+                    )
+                    .child(
+                        label()
+                            .text(
+                                selected
+                                    .as_ref()
+                                    .map(|p| {
+                                        m.labels
+                                            .get(p)
+                                            .cloned()
+                                            .unwrap_or_else(|| p.display().to_string())
+                                    })
+                                    .unwrap_or_default(),
+                            )
+                            .font_size(14.)
+                            .color(MUTED),
+                    )
+                    .child(
+                        label()
+                            .text(
+                                m.error
+                                    .clone()
+                                    .unwrap_or_else(|| "正在讀取安裝狀態與版本…".into()),
+                            )
+                            .font_size(13.)
+                            .color(MUTED),
+                    )
+                    .child(utility("重試", !m.busy).on_press(move |_| {
+                        if let Some(p) = &retry {
+                            inspect(model, p.clone());
+                        }
+                    })),
+            )
+            .into_element()
     } else {
         let s = m.snapshot.as_ref().unwrap();
         let backdrop = m.media.get(&s.local.path).cloned();
         let has_backdrop = backdrop.is_some();
+        let current = m.snapshot_is_current();
+        let requested = m.selected.clone().unwrap_or_else(|| s.local.path.clone());
+        let pending_label = m
+            .labels
+            .get(&requested)
+            .cloned()
+            .unwrap_or_else(|| requested.display().to_string());
         let (accent, hover) = colors(s);
         let p = s.primary();
         let path = s.local.path.clone();
+        let retry_path = path.clone();
         let mut screen = rect()
             .width(Size::fill())
             .height(Size::fill())
@@ -182,11 +249,11 @@ pub(super) fn app() -> impl IntoElement {
             );
         }
         let mut content = rect()
-            .position(Position::new_absolute().bottom(24.).right(24.))
+            .position(Position::new_absolute().bottom(124.).right(44.))
             .width(Size::px(360.))
             .spacing(8.)
             .cross_align(Alignment::End);
-        if *options.read() {
+        if *options.read() && current && !m.busy {
             let can_repair = matches!(
                 p,
                 Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair
@@ -288,13 +355,36 @@ pub(super) fn app() -> impl IntoElement {
                         .color(MUTED),
                 );
             }
-            content = content
-                .child(panel.child(
-                    utility("取消", !m.busy).on_press(move |_| model.write().confirmation = None),
-                ))
-                .child(
-                    pill("確認", !m.busy, accent, hover).on_press(move |_| perform(model, action)),
-                );
+            content = content.child(panel);
+            screen = screen.child(
+                footer_frame(size.width)
+                    .child(
+                        rect()
+                            .width(Size::flex(1.))
+                            .spacing(5.)
+                            .child(
+                                label()
+                                    .text(game_name(s))
+                                    .font_size(18.)
+                                    .font_weight(FontWeight::BOLD)
+                                    .color(WHITE),
+                            )
+                            .child(
+                                label()
+                                    .text(concise_identity(s))
+                                    .font_size(12.)
+                                    .color(MUTED),
+                            ),
+                    )
+                    .child(
+                        utility("取消", !m.busy)
+                            .on_press(move |_| model.write().confirmation = None),
+                    )
+                    .child(
+                        pill("確認", !m.busy, accent, hover)
+                            .on_press(move |_| perform(model, action)),
+                    ),
+            );
         } else {
             let mut notice = sheet();
             let mut shown = false;
@@ -327,13 +417,15 @@ pub(super) fn app() -> impl IntoElement {
                         .text(format!("{issues} integrity issue(s) remaining"))
                         .font_size(14.),
                 );
-            } else if matches!(
-                p,
-                Primary::ResumePatch
-                    | Primary::ResumeUpdate
-                    | Primary::ResumeRepair
-                    | Primary::Blocked
-            ) {
+            } else if current
+                && matches!(
+                    p,
+                    Primary::ResumePatch
+                        | Primary::ResumeUpdate
+                        | Primary::ResumeRepair
+                        | Primary::Blocked
+                )
+            {
                 shown = true;
                 notice = notice.child(
                     label()
@@ -344,7 +436,7 @@ pub(super) fn app() -> impl IntoElement {
                         })
                         .font_size(13.),
                 );
-            } else if p == Primary::Launch && s.update.is_err() {
+            } else if current && p == Primary::Launch && s.update.is_err() {
                 shown = true;
                 notice = notice.child(label().text("離線 · 可啟動").font_size(12.).color(MUTED));
             }
@@ -353,6 +445,9 @@ pub(super) fn app() -> impl IntoElement {
             }
             let button = if m.busy {
                 pill("處理中…", false, accent, hover)
+            } else if !current {
+                pill("重新檢查", true, accent, hover)
+                    .on_press(move |_| inspect(model, requested.clone()))
             } else {
                 match p {
                     Primary::Launch => pill(action_text(p), true, accent, hover)
@@ -365,7 +460,9 @@ pub(super) fn app() -> impl IntoElement {
                         .on_press(move |_| ask_operation(model, Action::Update)),
                     Primary::ResumeRepair => pill(action_text(p), true, accent, hover)
                         .on_press(move |_| ask_operation(model, Action::Repair)),
-                    _ => pill(action_text(p), false, accent, hover),
+                    Primary::Retry => pill(action_text(p), true, accent, hover)
+                        .on_press(move |_| inspect(model, retry_path.clone())),
+                    Primary::Blocked => pill(action_text(p), false, accent, hover),
                 }
             };
             let game = if s.local.known_game.as_deref() == Some("endfield") {
@@ -374,25 +471,62 @@ pub(super) fn app() -> impl IntoElement {
                 "Arknights"
             }
             .to_owned();
-            content = content
+            let identity = if current {
+                concise_identity(s)
+            } else {
+                pending_label
+            };
+            let title = if current {
+                game_name(s)
+            } else if m.busy {
+                "正在切換遊戲"
+            } else {
+                "無法讀取遊戲"
+            };
+            let footer = footer_frame(size.width)
                 .child(
-                    Button::new()
-                        .filled()
-                        .height(Size::px(28.))
-                        .corner_radius(14.)
-                        .padding((2., 10.))
-                        .background((10, 12, 14, 210))
-                        .hover_background((50, 53, 58))
-                        .color(WHITE)
-                        .enabled(!m.busy)
-                        .child(label().text(concise_identity(s)).font_size(12.))
-                        .on_press(move |_| {
-                            *group.write() = Some(game.clone());
-                            *library_open.write() = true;
-                            *options.write() = false;
-                        }),
+                    rect()
+                        .width(Size::flex(1.))
+                        .spacing(5.)
+                        .child(
+                            label()
+                                .text(title)
+                                .font_size(18.)
+                                .font_weight(FontWeight::BOLD)
+                                .color(WHITE),
+                        )
+                        .child(
+                            Button::new()
+                                .flat()
+                                .height(Size::px(28.))
+                                .padding((2., 4.))
+                                .color(MUTED)
+                                .enabled(current && !m.busy)
+                                .child(label().text(identity).font_size(12.).max_lines(1))
+                                .on_press(move |_| {
+                                    *group.write() = Some(game.clone());
+                                    *library_open.write() = true;
+                                    *options.write() = false;
+                                }),
+                        ),
                 )
-                .child(button);
+                .child(
+                    rect()
+                        .horizontal()
+                        .spacing(8.)
+                        .cross_align(Alignment::Center)
+                        .child(button)
+                        .child(
+                            TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
+                                chrome_button(SETTINGS_ICON, "遊戲設定", current && !m.busy, false)
+                                    .on_press(move |_| {
+                                        let was = *options.read();
+                                        *options.write() = !was;
+                                    }),
+                            ),
+                        ),
+                );
+            screen = screen.child(footer);
         }
         screen.child(content).into_element()
     };
@@ -425,12 +559,7 @@ pub(super) fn app() -> impl IntoElement {
                 .layer(10)
                 .window_drag(),
         )
-        .child(window_controls(
-            options,
-            !in_library && !m.busy,
-            *maximized.read(),
-            !m.busy,
-        ));
+        .child(window_controls(*maximized.read(), !m.busy));
     if !*maximized.read() {
         for (direction, pos, w, h) in resize_regions(size.width, size.height) {
             root = root.child(
@@ -477,23 +606,12 @@ fn chrome_button(data: &'static [u8], name: &'static str, enabled: bool, close: 
         .enabled(enabled)
         .child(icon(data, name))
 }
-fn window_controls(
-    mut options: State<bool>,
-    settings_enabled: bool,
-    maximized: bool,
-    close_enabled: bool,
-) -> impl IntoElement {
+fn window_controls(maximized: bool, close_enabled: bool) -> impl IntoElement {
     rect()
         .position(Position::new_global().top(INSET).right(INSET))
         .layer(30)
         .horizontal()
         .spacing(CAPTION_GAP)
-        .child(TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
-            chrome_button(SETTINGS_ICON, "遊戲設定", settings_enabled, false).on_press(move |_| {
-                let was = *options.read();
-                *options.write() = !was;
-            }),
-        ))
         .child(TooltipContainer::new(Tooltip::new_text("最小化")).child(
             chrome_button(MIN_ICON, "最小化", true, false).on_press(|_| {
                 Platform::get().with_window(Platform::window_id(), |w| w.set_minimized(true))
@@ -604,13 +722,20 @@ fn game_rail(
     mut group: State<Option<String>>,
     in_library: bool,
 ) -> impl IntoElement {
-    let selected = m.snapshot.as_ref().map(|s| {
-        if s.local.known_game.as_deref() == Some("endfield") {
-            "Endfield"
-        } else {
-            "Arknights"
-        }
-    });
+    let selected = m
+        .selected
+        .as_ref()
+        .and_then(|p| m.labels.get(p))
+        .and_then(|s| s.split_once(" · ").map(|(name, _)| name))
+        .or_else(|| {
+            m.snapshot.as_ref().map(|s| {
+                if s.local.known_game.as_deref() == Some("endfield") {
+                    "Endfield"
+                } else {
+                    "Arknights"
+                }
+            })
+        });
     let selected_group = group.read().clone();
     let mut items = rect().width(Size::fill()).spacing(8.);
     for (name, paths) in grouped_paths(m) {
@@ -775,6 +900,19 @@ fn game_rail(
                     ),
             ),
         )
+}
+
+fn footer_frame(width: f32) -> Rect {
+    rect()
+        .position(Position::new_absolute().bottom(28.).left(32.))
+        .width(Size::px((width - RAIL_WIDTH - 76.).max(0.)))
+        .horizontal()
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .padding((12., 16.))
+        .spacing(12.)
+        .corner_radius(18.)
+        .background(PANEL)
 }
 
 fn sheet() -> Rect {

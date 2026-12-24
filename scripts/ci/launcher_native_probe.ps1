@@ -233,7 +233,15 @@ try {
     Capture 'arknights-group'
     Capture-Accessibility 'arknights-group'
     Activate-Element $ready
-    $null = Wait-Name '開始遊戲'
+    $primary = Wait-Name '開始遊戲'
+    $settings = Wait-Name '遊戲設定'
+    $pb = $primary.Current.BoundingRectangle
+    $sb = $settings.Current.BoundingRectangle
+    Assert-True ($sb.X -ge $pb.X -and [Math]::Abs($sb.Y-$pb.Y) -lt 60) 'game settings belongs to bottom primary action cluster'
+    Activate-Element $settings
+    $null = Wait-Name '管理遊戲'
+    Capture 'game-settings'
+    Activate-Element (Wait-Name '遊戲設定')
     Capture 'ready'
     Activate-Element (Wait-Name '終末地')
     Activate-Element (Wait-Name 'Endfield · Update')

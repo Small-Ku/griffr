@@ -69,6 +69,7 @@ struct Model {
     last_by_game: HashMap<String, PathBuf>,
     selected: Option<PathBuf>,
     snapshot: Option<Snapshot>,
+    snapshot_verified: bool,
     busy: bool,
     running: Option<Action>,
     confirmation: Option<Confirmation>,
@@ -79,6 +80,13 @@ struct Model {
     log: Option<String>,
 }
 impl Model {
+    fn snapshot_is_current(&self) -> bool {
+        self.snapshot_verified
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| self.selected.as_ref() == Some(&s.local.path))
+    }
     fn initial() -> Self {
         if fixture() {
             let paths: Vec<_> = fixture_paths().iter().map(PathBuf::from).collect();
@@ -160,6 +168,7 @@ impl Model {
         }
         self.selected = Some(path);
         self.snapshot = Some(s);
+        self.snapshot_verified = true;
     }
 }
 fn inspect(mut model: State<Model>, path: PathBuf) {
@@ -169,7 +178,9 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
     {
         let mut m = model.write();
         m.busy = true;
-        m.snapshot = None;
+        // Retain the last verified snapshot for visual continuity. The requested
+        // path is independent and gates all actions until inspection succeeds.
+        m.snapshot_verified = false;
         m.error = None;
         m.log = None;
         m.selected = Some(path.clone());
@@ -215,7 +226,7 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
 }
 fn ask_operation(mut model: State<Model>, action: Action) {
     let mut m = model.write();
-    if m.busy || m.snapshot.is_none() {
+    if m.busy || !m.snapshot_is_current() {
         return;
     }
     m.confirmation = Some(Confirmation { action, plan: None });
@@ -230,7 +241,7 @@ enum JobMessage {
 fn perform(mut model: State<Model>, action: Action) {
     let snapshot = {
         let m = model.read();
-        if m.busy {
+        if m.busy || !m.snapshot_is_current() {
             return;
         }
         let Some(s) = &m.snapshot else {
@@ -307,7 +318,8 @@ fn perform(mut model: State<Model>, action: Action) {
                         match refreshed {
                             Ok(s) => m.install_snapshot(*s),
                             Err(e) => {
-                                m.snapshot = None;
+                                // Keep the underlying artwork but invalidate action authority.
+                                m.snapshot_verified = false;
                                 m.error = Some(format!("Refresh after operation failed: {e}"));
                             }
                         }
@@ -317,4 +329,45 @@ fn perform(mut model: State<Model>, action: Action) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use griffr_gui::client::Local;
+
+    #[test]
+    fn retained_artwork_does_not_authorize_stale_installation() {
+        let path = PathBuf::from("game");
+        let s = Snapshot {
+            local: Local {
+                path: path.clone(),
+                backend: "hypergryph".into(),
+                region: None,
+                channel: None,
+                sub_channel: None,
+                version: Some("1".into()),
+                known_game: None,
+                known_region: None,
+                known_channel: None,
+                known_sub_channel: None,
+            },
+            update: Err("offline".into()),
+            preflight: Ok(()),
+            launch_state: None,
+        };
+        let mut model = Model {
+            snapshot: Some(s),
+            selected: Some(path.clone()),
+            snapshot_verified: true,
+            ..Model::default()
+        };
+        assert!(model.snapshot_is_current());
+        model.snapshot_verified = false;
+        assert!(!model.snapshot_is_current());
+        model.snapshot_verified = true;
+        model.selected = Some(PathBuf::from("other-game"));
+        assert!(!model.snapshot_is_current());
+        assert!(model.snapshot.is_some());
+    }
 }
