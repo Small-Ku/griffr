@@ -1,0 +1,176 @@
+﻿# Native fixture only. The Windows runner is disposable and owns the desktop.
+param(
+    [Parameter(Mandatory = $true)][string]$Binary,
+    [Parameter(Mandatory = $true)][string]$Output
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') {
+    throw 'This probe is for the isolated GitHub-hosted Windows runner only.'
+}
+$Binary = (Resolve-Path -LiteralPath $Binary).Path
+New-Item -ItemType Directory -Path $Output -Force | Out-Null
+$Output = (Resolve-Path -LiteralPath $Output).Path
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class LauncherProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr z, int x, int y, int w, int ht, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out IntPtr res);
+}
+'@
+function Wait-For([scriptblock]$Condition, [string]$Description) {
+    for ($i = 0; $i -lt 50; ++$i) {
+        if (& $Condition) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "Timeout: $Description"
+}
+function Assert-True([bool]$Value, [string]$Description) {
+    if (!$Value) { throw $Description }
+    Write-Host "PASS: $Description"
+}
+# Ignore inherited fixture media/icon settings: no CLI or game file access.
+foreach ($name in 'GRIFFR_FIXTURE_MEDIA_DIR','GRIFFR_FIXTURE_ICON_CLI','GRIFFR_FIXTURE_ICON_CACHE') {
+    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+}
+$p = Start-Process -FilePath $Binary -ArgumentList '--fixture' -PassThru
+$h = [IntPtr]::Zero
+try {
+    Wait-For {
+        $p.Refresh()
+        if ($p.HasExited) { throw "Fixture exited prematurely: $($p.ExitCode)" }
+        $script:h = $p.MainWindowHandle
+        $h -ne [IntPtr]::Zero
+    } 'native HWND'
+    $r = New-Object LauncherProbe+Rect
+    [LauncherProbe]::GetWindowRect($h, [ref]$r) | Out-Null
+    Write-Host "Session=$($p.SessionId) Interactive=$([Environment]::UserInteractive) HWND=$h DPI=$([LauncherProbe]::GetDpiForWindow($h)) window=$($r.Right-$r.Left)x$($r.Bottom-$r.Top)"
+    Assert-True ([LauncherProbe]::GetDpiForWindow($h) -gt 0) 'DPI is available for native window'
+    $workspace = [System.Windows.Forms.Screen]::FromHandle($h).WorkingArea
+    $w = [Math]::Min($r.Right - $r.Left, $workspace.Width)
+    $height = [Math]::Min($r.Bottom - $r.Top, $workspace.Height)
+    [LauncherProbe]::SetWindowPos($h, [IntPtr]::Zero, $workspace.X, $workspace.Y, $w, $height, 0x0004) | Out-Null
+    [LauncherProbe]::SetForegroundWindow($h) | Out-Null
+    Wait-For { [LauncherProbe]::GetForegroundWindow() -eq $h } 'fixture owns foreground'
+    function Get-Elements {
+        $root = [Windows.Automation.AutomationElement]::FromHandle($h)
+        return $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    }
+    function Find-Name([string]$Name, [bool]$Chrome = $false) {
+        $elements = Get-Elements
+        $wr = New-Object LauncherProbe+Rect
+        [LauncherProbe]::GetWindowRect($h, [ref]$wr) | Out-Null
+        foreach ($el in $elements) {
+            $c = $el.Current
+            $rect = $c.BoundingRectangle
+            if ($c.Name -ne $Name -or $rect.IsEmpty -or !$c.IsEnabled) { continue }
+            if ($Chrome -and ($rect.Top -gt ($wr.Top + 80) -or $rect.Left -lt ($wr.Right - 250))) { continue }
+            return $el
+        }
+        return $null
+    }
+    function Wait-Name([string]$Name, [bool]$Chrome = $false) {
+        Wait-For { $null -ne (Find-Name $Name $Chrome) } "accessible element $Name"
+        return Find-Name $Name $Chrome
+    }
+    function Activate-Element($el) {
+        $rect = $el.Current.BoundingRectangle
+        $x = [int]($rect.Left + $rect.Width / 2)
+        $y = [int]($rect.Top + $rect.Height / 2)
+        # Click the actual accessible target in the foreground fixture, not an
+        # unrelated desktop application and not a fake button callback.
+        Assert-True ([LauncherProbe]::GetForegroundWindow() -eq $h) 'fixture still owns foreground before click'
+        [LauncherProbe]::SetCursorPos($x, $y) | Out-Null
+        [LauncherProbe]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        [LauncherProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    }
+    function Capture([string]$Name) {
+        Assert-True ([LauncherProbe]::GetForegroundWindow() -eq $h) 'fixture owns foreground before capture'
+        $wr = New-Object LauncherProbe+Rect
+        [LauncherProbe]::GetWindowRect($h, [ref]$wr) | Out-Null
+        $rect = [System.Drawing.Rectangle]::Intersect([System.Drawing.Rectangle]::FromLTRB($wr.Left,$wr.Top,$wr.Right,$wr.Bottom),[System.Windows.Forms.SystemInformation]::VirtualScreen)
+        if ($rect.IsEmpty) { throw 'Fixture is not visible' }
+        $bmp = New-Object System.Drawing.Bitmap $rect.Width,$rect.Height
+        $graphics = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $graphics.CopyFromScreen($rect.Location,[System.Drawing.Point]::Empty,$rect.Size)
+            $bmp.Save((Join-Path $Output "$Name.png"),[System.Drawing.Imaging.ImageFormat]::Png)
+            $colors = New-Object 'System.Collections.Generic.HashSet[int]'
+            for ($y = 0; $y -lt $bmp.Height; $y += 11) {
+                for ($x = 0; $x -lt $bmp.Width; $x += 11) { $null = $colors.Add($bmp.GetPixel($x,$y).ToArgb()) }
+            }
+            Assert-True ($colors.Count -gt 8) "$Name capture contains varied pixels"
+            Write-Host "Capture=$Name size=$($rect.Width)x$($rect.Height) sampledColors=$($colors.Count)"
+        } finally { $graphics.Dispose(); $bmp.Dispose() }
+    }
+    Start-Sleep -Seconds 2
+    Capture 'library'
+    $elements = Get-Elements
+    $items = foreach($el in $elements) {
+        $c = $el.Current
+        if ($c.Name) { [pscustomobject]@{ Name=$c.Name; Type=$c.ControlType.ProgrammaticName; Enabled=$c.IsEnabled; Rect=$c.BoundingRectangle.ToString() } }
+    }
+    $items | ConvertTo-Json -Depth 3 | Out-File (Join-Path $Output 'accessibility.json') -Encoding utf8
+    $max = Wait-Name '最大化' $true
+    $null = Wait-Name '最小化' $true
+    $null = Wait-Name '關閉' $true
+    $null = Wait-Name '明日方舟'
+    $null = Wait-Name '終末地'
+    # WM_NCHITTEST observes native Windows Snap affordance. HTMAXBUTTON=9.
+    $rect = $max.Current.BoundingRectangle
+    $x = [int]($rect.Left+$rect.Width/2); $y = [int]($rect.Top+$rect.Height/2)
+    $lp = [IntPtr](($x -band 0xffff) -bor (($y -band 0xffff) -shl 16))
+    $hit = [IntPtr]::Zero
+    if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$lp,2,2000,[ref]$hit) -eq 0) { throw 'WM_NCHITTEST timed out' }
+    Write-Host "Maximize hit test=$hit (9 = HTMAXBUTTON; otherwise no native Snap assertion)"
+    Activate-Element $max
+    Wait-For { [LauncherProbe]::IsZoomed($h) } 'custom maximize'
+    Assert-True ([LauncherProbe]::IsZoomed($h)) 'custom maximize changed native HWND state'
+    $restore = Wait-Name '還原' $true
+    Capture 'maximized'
+    Activate-Element $restore
+    Wait-For { ![LauncherProbe]::IsZoomed($h) } 'custom restore'
+    Assert-True (![LauncherProbe]::IsZoomed($h)) 'custom restore changed native HWND state'
+    $min = Wait-Name '最小化' $true
+    Activate-Element $min
+    Wait-For { [LauncherProbe]::IsIconic($h) } 'custom minimize'
+    Assert-True ([LauncherProbe]::IsIconic($h)) 'custom minimize changed native HWND state'
+    [LauncherProbe]::ShowWindow($h,9) | Out-Null
+    [LauncherProbe]::SetForegroundWindow($h) | Out-Null
+    Wait-For { ![LauncherProbe]::IsIconic($h) -and [LauncherProbe]::GetForegroundWindow() -eq $h } 'restore after minimize'
+    Activate-Element (Wait-Name '明日方舟')
+    Activate-Element (Wait-Name 'Arknights · Ready')
+    $null = Wait-Name '開始遊戲'
+    Capture 'ready'
+    Activate-Element (Wait-Name '終末地')
+    Activate-Element (Wait-Name 'Endfield · Update')
+    $null = Wait-Name '更新遊戲'
+    Capture 'update'
+    # Preview is entirely synthetic and never commits any file changes.
+    Activate-Element (Wait-Name '更新遊戲')
+    $null = Wait-Name '確認更新'
+    Capture 'update-preview'
+    Activate-Element (Wait-Name '取消')
+    $null = Wait-Name '更新遊戲'
+    $close = Wait-Name '關閉' $true
+    Activate-Element $close
+    Assert-True ($p.WaitForExit(10000)) 'custom close exits fixture'
+    Assert-True ($p.ExitCode -eq 0) 'fixture exits cleanly'
+} finally {
+    if (!$p.HasExited) {
+        $p.CloseMainWindow() | Out-Null
+        if (!$p.WaitForExit(5000)) { Stop-Process -Id $p.Id }
+    }
+}

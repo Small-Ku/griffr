@@ -180,6 +180,50 @@ jobs:
           overwrite: true
           retention-days: 1
 
+      - name: Build feature-gated launcher fixture
+        run: cargo build --profile ci --locked -p griffr-gui --bin griffr-gui --features fixture
+      - name: Stage launcher fixture and provenance
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path launcher-fixture -Force | Out-Null
+          Copy-Item target/ci/griffr-gui.exe launcher-fixture/
+          git rev-parse HEAD | Out-File launcher-fixture/commit.txt -Encoding utf8
+          git rev-parse 'HEAD^{tree}' | Out-File launcher-fixture/tree.txt -Encoding utf8
+          (Get-FileHash launcher-fixture/griffr-gui.exe -Algorithm SHA256).Hash | Out-File launcher-fixture/fixture.sha256 -Encoding utf8
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: launcher-fixture-windows-${{ github.sha }}
+          path: launcher-fixture/
+          if-no-files-found: error
+          retention-days: 7
+
+  launcher-native-windows:
+    name: Launcher native fixture / Windows
+    needs: build-tests-windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: launcher-fixture-windows-${{ github.sha }}
+          path: launcher-fixture
+      - name: Probe native launcher window
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Content launcher-fixture/commit.txt).Trim() -ne (git rev-parse HEAD).Trim()) { throw 'fixture commit mismatch' }
+          if ((Get-Content launcher-fixture/tree.txt).Trim() -ne (git rev-parse 'HEAD^{tree}').Trim()) { throw 'fixture tree mismatch' }
+          if ((Get-FileHash launcher-fixture/griffr-gui.exe -Algorithm SHA256).Hash -ne (Get-Content launcher-fixture/fixture.sha256).Trim()) { throw 'fixture hash mismatch' }
+          & ./scripts/ci/launcher_native_probe.ps1 -Binary launcher-fixture/griffr-gui.exe -Output launcher-native-evidence
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: launcher-native-windows-${{ github.sha }}
+          path: launcher-native-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+
   quality-linux:
     name: Check + Clippy / Linux
     needs: [repository-policy, formatting]
@@ -287,6 +331,7 @@ jobs:
       - quality-windows
       - test-linux
       - test-windows
+      - launcher-native-windows
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -302,6 +347,7 @@ jobs:
           QUALITY_WINDOWS: ${{ needs.quality-windows.result }}
           TEST_LINUX: ${{ needs.test-linux.result }}
           TEST_WINDOWS: ${{ needs.test-windows.result }}
+          LAUNCHER_NATIVE_WINDOWS: ${{ needs.launcher-native-windows.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -314,7 +360,8 @@ jobs:
             "quality-linux=$QUALITY_LINUX" \
             "quality-windows=$QUALITY_WINDOWS" \
             "test-linux=$TEST_LINUX" \
-            "test-windows=$TEST_WINDOWS"; do
+            "test-windows=$TEST_WINDOWS" \
+            "launcher-native-windows=$LAUNCHER_NATIVE_WINDOWS"; do
             name=${entry%%=*}
             result=${entry#*=}
             printf '%-24s %s\n' "$name" "$result"
