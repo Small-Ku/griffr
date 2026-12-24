@@ -8,7 +8,7 @@ pub(super) const CAPTION_GAP: f32 = 7.;
 pub(super) fn maximize_contains(client_width: f32, x: f32, y: f32) -> bool {
     // Maximize/restore is second from the right, immediately before Close.
     let right = client_width - INSET - CAPTION_SIZE - CAPTION_GAP;
-    x >= right - CAPTION_SIZE && x < right && y >= INSET && y < INSET + CAPTION_SIZE
+    (right - CAPTION_SIZE..right).contains(&x) && (INSET..INSET + CAPTION_SIZE).contains(&y)
 }
 
 #[cfg(test)]

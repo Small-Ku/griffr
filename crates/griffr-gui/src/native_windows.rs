@@ -1,17 +1,23 @@
 //! Windows caption integration. Winit already supplies the resizable window
-//! style and native frame lifecycle; only the maximize/restore hit target is
-//! missing for drawn caption buttons.
+//! style and native frame lifecycle; only the maximize/restore hit target and
+//! its non-client mouse handling are needed for drawn caption buttons.
 use freya::winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
+use std::cell::Cell;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::ScreenToClient,
     UI::{
         HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{GetClientRect, HTCLIENT, HTMAXBUTTON, WM_NCDESTROY, WM_NCHITTEST},
+        WindowsAndMessaging::{
+            GetClientRect, IsWindow, IsZoomed, PostMessageW, HTCLIENT, HTMAXBUTTON, SC_MAXIMIZE,
+            SC_RESTORE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST,
+            WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSCOMMAND,
+        },
     },
 };
 
@@ -27,9 +33,21 @@ pub(super) fn install(window: &mut Window) {
         return;
     };
     let hwnd = handle.hwnd.get() as HWND;
+    // The subclass owns its per-window capture state until WM_NCDESTROY.
+    let pressed = Box::into_raw(Box::new(Cell::new(false)));
     // SAFETY: Freya calls this on the creating thread while the HWND is valid.
-    // No borrowed or owned pointer is stored; the callback detaches at destruction.
-    if unsafe { SetWindowSubclass(hwnd, Some(caption_proc), CAPTION_SUBCLASS_ID, 0) } == 0 {
+    // The private state stays on that thread and is released at destruction.
+    if unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(caption_proc),
+            CAPTION_SUBCLASS_ID,
+            pressed as usize,
+        )
+    } == 0
+    {
+        // SAFETY: registration failed, so the callback did not take ownership.
+        unsafe { drop(Box::from_raw(pressed)) };
         eprintln!("Could not install native maximize hit testing");
     }
 }
@@ -40,37 +58,95 @@ unsafe extern "system" fn caption_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
-    // SAFETY: HWND, message and parameters are provided by the same-thread
-    // subclass dispatcher. Windows owns the chain; remove just our entry.
-    if message == WM_NCDESTROY {
-        unsafe { RemoveWindowSubclass(hwnd, Some(caption_proc), id) };
-    }
-    let hit = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
-    if message == WM_NCHITTEST && hit == HTCLIENT as LRESULT && maximize_at(hwnd, lparam) {
-        // Native Windows Snap Layouts identify custom maximize/restore controls
-        // through HTMAXBUTTON. Non-client button messages remain owned by Win32.
-        HTMAXBUTTON as LRESULT
-    } else {
-        hit
+    let pressed = data as *mut Cell<bool>;
+    // SAFETY: HWND and parameters come from the same-thread subclass
+    // dispatcher. `pressed` is the state installed above; do not keep a
+    // reference across Win32 calls that can dispatch re-entrant messages.
+    unsafe {
+        match message {
+            WM_NCDESTROY => {
+                if RemoveWindowSubclass(hwnd, Some(caption_proc), id) != 0 {
+                    drop(Box::from_raw(pressed));
+                }
+            }
+            WM_NCHITTEST => {
+                let hit = DefSubclassProc(hwnd, message, wparam, lparam);
+                if hit == HTCLIENT as LRESULT && maximize_at_screen(hwnd, lparam) {
+                    // The shell observes native hover over HTMAXBUTTON.
+                    return HTMAXBUTTON as LRESULT;
+                }
+                return hit;
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam == HTMAXBUTTON as WPARAM => {
+                // A drawn maximize button has no default non-client action.
+                // Capture its press and complete only if release is inside.
+                SetCapture(hwnd);
+                if GetCapture() == hwnd {
+                    (*pressed).set(true);
+                }
+                return 0;
+            }
+            WM_NCLBUTTONUP | WM_LBUTTONUP if (*pressed).replace(false) => {
+                let inside = if message == WM_NCLBUTTONUP {
+                    maximize_at_screen(hwnd, lparam)
+                } else {
+                    maximize_at_client(hwnd, packed_point(lparam))
+                };
+                let captured = GetCapture() == hwnd;
+                if captured {
+                    ReleaseCapture();
+                }
+                // Deliver one native action on release, not on press. Freya's
+                // keyboard/UIA action path remains independent and unchanged.
+                if inside && captured && IsWindow(hwnd) != 0 {
+                    let command = if IsZoomed(hwnd) != 0 {
+                        SC_RESTORE
+                    } else {
+                        SC_MAXIMIZE
+                    };
+                    PostMessageW(hwnd, WM_SYSCOMMAND, command as WPARAM, 0);
+                }
+                return 0;
+            }
+            WM_NCLBUTTONUP if wparam == HTMAXBUTTON as WPARAM => return 0,
+            WM_CAPTURECHANGED => (*pressed).set(false),
+            WM_CANCELMODE => {
+                if (*pressed).replace(false) && GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+            _ => {}
+        }
+        // Hover, system Snap, resize, and unrelated window messages continue
+        // through Winit/AccessKit and the original native window procedure.
+        DefSubclassProc(hwnd, message, wparam, lparam)
     }
 }
 
-fn maximize_at(hwnd: HWND, lparam: LPARAM) -> bool {
-    // Sign-extend the packed screen coordinates (secondary monitors can have
-    // negative origins). Convert to logical client coordinates at the HWND DPI.
-    let mut point = POINT {
+fn packed_point(lparam: LPARAM) -> POINT {
+    // Sign-extend the packed coordinates: a monitor can have a negative origin.
+    POINT {
         x: lparam as i16 as i32,
         y: (lparam >> 16) as i16 as i32,
-    };
+    }
+}
+
+fn maximize_at_screen(hwnd: HWND, lparam: LPARAM) -> bool {
+    let mut point = packed_point(lparam);
+    // SAFETY: the subclass receives a live HWND and point is an output struct.
+    if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
+        return false;
+    }
+    maximize_at_client(hwnd, point)
+}
+
+fn maximize_at_client(hwnd: HWND, point: POINT) -> bool {
     let mut rect = RECT::default();
-    // SAFETY: the callback supplies a live HWND and both output structs exist.
+    // SAFETY: the callback supplies a live HWND and rect is an output struct.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0
-        || unsafe { ScreenToClient(hwnd, &mut point) } == 0
-        || unsafe { GetClientRect(hwnd, &mut rect) } == 0
-    {
+    if dpi == 0 || unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
         return false;
     }
     let scale = dpi as f32 / 96.;
@@ -79,4 +155,16 @@ fn maximize_at(hwnd: HWND, lparam: LPARAM) -> bool {
         point.x as f32 / scale,
         point.y as f32 / scale,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_words_sign_extend_negative_coordinates() {
+        let packed = ((-400i16 as u16 as u32) | ((-30i16 as u16 as u32) << 16)) as LPARAM;
+        let point = packed_point(packed);
+        assert_eq!((point.x, point.y), (-400, -30));
+    }
 }

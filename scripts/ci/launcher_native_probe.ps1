@@ -196,6 +196,17 @@ try {
     $hit = [IntPtr]::Zero
     if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$lp,2,2000,[ref]$hit) -eq 0) { throw 'WM_NCHITTEST timed out' }
     Assert-True ($hit.ToInt64() -eq 9) 'native maximize hit target returns HTMAXBUTTON'
+    # Press then drag outside the caption target. Release must cancel, not
+    # maximize. Exercise the real Win32 capture path on the isolated desktop.
+    [LauncherProbe]::SetCursorPos($x,$y) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [LauncherProbe]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+    [LauncherProbe]::SetCursorPos(($x-100),($y+70)) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [LauncherProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    Assert-True (![LauncherProbe]::IsZoomed($h)) 'release outside maximize cancels the press'
     Activate-Element $max
     Wait-For { [LauncherProbe]::IsZoomed($h) } 'custom maximize'
     Assert-True ([LauncherProbe]::IsZoomed($h)) 'custom maximize changed native HWND state'
