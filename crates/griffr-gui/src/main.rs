@@ -4,6 +4,9 @@
 )]
 
 use freya::prelude::*;
+mod chrome;
+#[cfg(target_os = "windows")]
+mod native_windows;
 mod view;
 use griffr_core::{LauncherEvent, UpdatePreview};
 use griffr_gui::{
@@ -28,22 +31,21 @@ fn main() {
     CLIENT
         .set(Client::from_args().expect("Locate sibling CLI"))
         .unwrap();
-    launch(
-        LaunchConfig::new().with_window(
-            WindowConfig::new(app)
-                .with_title("Griffr")
-                .with_size(1164., 648.)
-                .with_decorations(false)
-                .with_min_size(820., 620.)
-                .with_on_close(|_, _| {
-                    if ACTIVE_JOB.load(Ordering::Acquire) {
-                        CloseDecision::KeepOpen
-                    } else {
-                        CloseDecision::Close
-                    }
-                }),
-        ),
-    );
+    let window = WindowConfig::new(app)
+        .with_title("Griffr")
+        .with_size(1164., 648.)
+        .with_decorations(false)
+        .with_min_size(820., 620.)
+        .with_on_close(|_, _| {
+            if ACTIVE_JOB.load(Ordering::Acquire) {
+                CloseDecision::KeepOpen
+            } else {
+                CloseDecision::Close
+            }
+        });
+    #[cfg(target_os = "windows")]
+    let window = window.with_window_handle(native_windows::install);
+    launch(LaunchConfig::new().with_window(window));
 }
 fn client() -> &'static Client {
     CLIENT.get().expect("client initialized")

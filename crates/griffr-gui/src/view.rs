@@ -1,3 +1,4 @@
+use super::chrome::{CAPTION_GAP, CAPTION_SIZE, INSET};
 use super::{ask_operation, client, fixture, inspect, perform, Model, ACTIVE_JOB};
 use freya::prelude::*;
 use freya::winit::window::ResizeDirection;
@@ -468,9 +469,9 @@ fn icon(data: &'static [u8], name: &'static str) -> SvgViewer {
 fn chrome_button(data: &'static [u8], name: &'static str, enabled: bool, close: bool) -> Button {
     Button::new()
         .filled()
-        .width(Size::px(38.))
-        .height(Size::px(38.))
-        .corner_radius(19.)
+        .width(Size::px(CAPTION_SIZE))
+        .height(Size::px(CAPTION_SIZE))
+        .corner_radius(CAPTION_SIZE / 2.)
         .background((14, 16, 18, 215))
         .hover_background(if close { (190, 43, 54) } else { (58, 60, 64) })
         .enabled(enabled)
@@ -483,10 +484,10 @@ fn window_controls(
     close_enabled: bool,
 ) -> impl IntoElement {
     rect()
-        .position(Position::new_global().top(14.).right(14.))
+        .position(Position::new_global().top(INSET).right(INSET))
         .layer(30)
         .horizontal()
-        .spacing(7.)
+        .spacing(CAPTION_GAP)
         .child(TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
             chrome_button(SETTINGS_ICON, "遊戲設定", settings_enabled, false).on_press(move |_| {
                 let was = *options.read();

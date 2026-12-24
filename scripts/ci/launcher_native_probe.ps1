@@ -127,15 +127,39 @@ try {
         Wait-For { $null -ne (Find-Name $Name $Chrome) } "accessible element $Name"
         return Find-Name $Name $Chrome
     }
+    function Capture-Accessibility([string]$Name) {
+        $elements = Get-Elements
+        $items = foreach($el in $elements) {
+            try {
+                $c = $el.Current
+                if ($c.Name) { [pscustomobject]@{ Name=$c.Name; Type=$c.ControlType.ProgrammaticName; Enabled=$c.IsEnabled; Rect=$c.BoundingRectangle.ToString() } }
+            } catch [Windows.Automation.ElementNotAvailableException] { }
+        }
+        $items | ConvertTo-Json -Depth 3 | Out-File (Join-Path $Output "$Name.json") -Encoding utf8
+    }
     function Activate-Element($el) {
-        $rect = $el.Current.BoundingRectangle
+        # Click the semantic Button owner, rather than an individual text or
+        # image child inside its changing layout.
+        $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+        $target = $el
+        for ($i = 0; $i -lt 6 -and $target; ++$i) {
+            if ($target.Current.ControlType -eq [Windows.Automation.ControlType]::Button) { break }
+            $target = $walker.GetParent($target)
+        }
+        if (!$target -or $target.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or !$target.Current.IsEnabled) {
+            throw "No enabled Button owner for $($el.Current.Name)"
+        }
+        $rect = $target.Current.BoundingRectangle
+        Write-Host "Activate $($el.Current.Name) owner=$($target.Current.Name) rect=$rect"
         $x = [int]($rect.Left + $rect.Width / 2)
         $y = [int]($rect.Top + $rect.Height / 2)
         # Click the actual accessible target in the foreground fixture, not an
         # unrelated desktop application and not a fake button callback.
         Assert-True ([LauncherProbe]::GetForegroundWindow() -eq $h) 'fixture still owns foreground before click'
         [LauncherProbe]::SetCursorPos($x, $y) | Out-Null
+        Start-Sleep -Milliseconds 100
         [LauncherProbe]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
         [LauncherProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     }
     function Capture([string]$Name) {
@@ -159,12 +183,7 @@ try {
     }
     Start-Sleep -Seconds 2
     Capture 'library'
-    $elements = Get-Elements
-    $items = foreach($el in $elements) {
-        $c = $el.Current
-        if ($c.Name) { [pscustomobject]@{ Name=$c.Name; Type=$c.ControlType.ProgrammaticName; Enabled=$c.IsEnabled; Rect=$c.BoundingRectangle.ToString() } }
-    }
-    $items | ConvertTo-Json -Depth 3 | Out-File (Join-Path $Output 'accessibility.json') -Encoding utf8
+    Capture-Accessibility 'accessibility'
     $max = Wait-Name '最大化' $true
     $null = Wait-Name '最小化' $true
     $null = Wait-Name '關閉' $true
@@ -176,7 +195,7 @@ try {
     $lp = [IntPtr](($x -band 0xffff) -bor (($y -band 0xffff) -shl 16))
     $hit = [IntPtr]::Zero
     if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$lp,2,2000,[ref]$hit) -eq 0) { throw 'WM_NCHITTEST timed out' }
-    Write-Host "Maximize hit test=$hit (9 = HTMAXBUTTON; otherwise no native Snap assertion)"
+    Assert-True ($hit.ToInt64() -eq 9) 'native maximize hit target returns HTMAXBUTTON'
     Activate-Element $max
     Wait-For { [LauncherProbe]::IsZoomed($h) } 'custom maximize'
     Assert-True ([LauncherProbe]::IsZoomed($h)) 'custom maximize changed native HWND state'
@@ -193,7 +212,10 @@ try {
     [LauncherProbe]::SetForegroundWindow($h) | Out-Null
     Wait-For { ![LauncherProbe]::IsIconic($h) -and [LauncherProbe]::GetForegroundWindow() -eq $h } 'restore after minimize'
     Activate-Element (Wait-Name '明日方舟')
-    Activate-Element (Wait-Name 'Arknights · Ready')
+    $ready = Wait-Name 'Arknights · Ready'
+    Capture 'arknights-group'
+    Capture-Accessibility 'arknights-group'
+    Activate-Element $ready
     $null = Wait-Name '開始遊戲'
     Capture 'ready'
     Activate-Element (Wait-Name '終末地')
@@ -210,6 +232,12 @@ try {
     Activate-Element $close
     Assert-True ($p.WaitForExit(10000)) 'custom close exits fixture'
     Assert-True ($p.ExitCode -eq 0) 'fixture exits cleanly'
+} catch {
+    if (!$p.HasExited -and $h -ne [IntPtr]::Zero) {
+        try { Capture-Accessibility 'failure' } catch { Write-Host "Failure accessibility unavailable: $_" }
+        try { Capture 'failure' } catch { Write-Host "Failure capture unavailable: $_" }
+    }
+    throw
 } finally {
     if (!$p.HasExited) {
         if ($h -ne [IntPtr]::Zero) {
