@@ -13,11 +13,48 @@ $Output = (Resolve-Path -LiteralPath $Output).Path
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms
 Add-Type @'
 using System;
+using System.Collections.Generic;
+using System.Text;
 using System.Runtime.InteropServices;
 public static class LauncherProbe {
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder title, int max);
+    private delegate bool WindowCallback(IntPtr h, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback cb, IntPtr data);
+    public static IntPtr FindLauncher(int pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, _) => {
+            uint owner; GetWindowThreadProcessId(h, out owner);
+            if (owner != (uint)pid || !IsWindowVisible(h)) return true;
+            var title = new StringBuilder(512);
+            GetWindowText(h, title, title.Capacity);
+            Rect client;
+            if (title.ToString() == "Griffr" && GetClientRect(h, out client) &&
+                client.Right-client.Left >= 600 && client.Bottom-client.Top >= 400) {
+                found = h; return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static string[] DescribeOwned(int pid) {
+        var rows = new List<string>();
+        EnumWindows((h, _) => {
+            uint owner; GetWindowThreadProcessId(h, out owner);
+            if (owner != (uint)pid) return true;
+            var title = new StringBuilder(512);
+            GetWindowText(h,title,title.Capacity);
+            Rect r; GetClientRect(h,out r);
+            rows.Add(String.Format("HWND={0} title={1} visible={2} client={3}x{4}",h,title,IsWindowVisible(h),r.Right-r.Left,r.Bottom-r.Top));
+            return true;
+        },IntPtr.Zero);
+        return rows.ToArray();
+    }
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -45,15 +82,20 @@ function Assert-True([bool]$Value, [string]$Description) {
 foreach ($name in 'GRIFFR_FIXTURE_MEDIA_DIR','GRIFFR_FIXTURE_ICON_CLI','GRIFFR_FIXTURE_ICON_CACHE') {
     Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
-$p = Start-Process -FilePath $Binary -ArgumentList '--fixture' -PassThru
+$p = Start-Process -FilePath $Binary -ArgumentList '--fixture' -PassThru -RedirectStandardError (Join-Path $Output 'fixture-stderr.txt') -RedirectStandardOutput (Join-Path $Output 'fixture-stdout.txt')
 $h = [IntPtr]::Zero
 try {
-    Wait-For {
+    # Process.MainWindowHandle can return a tiny Winit internal owner window.
+    # Only the actual visible, titled launcher HWND is an acceptance target.
+    for ($i = 0; $i -lt 60; ++$i) {
         $p.Refresh()
         if ($p.HasExited) { throw "Fixture exited prematurely: $($p.ExitCode)" }
-        $script:h = $p.MainWindowHandle
-        $h -ne [IntPtr]::Zero
-    } 'native HWND'
+        $h = [LauncherProbe]::FindLauncher($p.Id)
+        if ($h -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    [LauncherProbe]::DescribeOwned($p.Id) | Write-Host
+    if ($h -eq [IntPtr]::Zero) { throw 'No visible Griffr launcher HWND after 30 seconds' }
     $r = New-Object LauncherProbe+Rect
     [LauncherProbe]::GetWindowRect($h, [ref]$r) | Out-Null
     Write-Host "Session=$($p.SessionId) Interactive=$([Environment]::UserInteractive) HWND=$h DPI=$([LauncherProbe]::GetDpiForWindow($h)) window=$($r.Right-$r.Left)x$($r.Bottom-$r.Top)"
@@ -170,7 +212,10 @@ try {
     Assert-True ($p.ExitCode -eq 0) 'fixture exits cleanly'
 } finally {
     if (!$p.HasExited) {
-        $p.CloseMainWindow() | Out-Null
+        if ($h -ne [IntPtr]::Zero) {
+            $result = [IntPtr]::Zero
+            [LauncherProbe]::SendMessageTimeout($h,0x10,[IntPtr]::Zero,[IntPtr]::Zero,2,2000,[ref]$result) | Out-Null
+        }
         if (!$p.WaitForExit(5000)) { Stop-Process -Id $p.Id }
     }
 }
