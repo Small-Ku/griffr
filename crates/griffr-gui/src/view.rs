@@ -174,7 +174,7 @@ pub(super) fn app() -> impl IntoElement {
         if fixture() {
             screen = screen.child(
                 rect()
-                    .position(Position::new_absolute().top(24.).left(150.))
+                    .position(Position::new_absolute().top(72.).left(24.))
                     .padding(4.)
                     .background((10, 12, 14))
                     .corner_radius(3.)

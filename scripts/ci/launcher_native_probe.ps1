@@ -19,6 +19,7 @@ using System.Runtime.InteropServices;
 public static class LauncherProbe {
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -82,7 +83,11 @@ function Assert-True([bool]$Value, [string]$Description) {
 foreach ($name in 'GRIFFR_FIXTURE_MEDIA_DIR','GRIFFR_FIXTURE_ICON_CLI','GRIFFR_FIXTURE_ICON_CACHE') {
     Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
+$started = Get-Date
 $p = Start-Process -FilePath $Binary -ArgumentList '--fixture' -PassThru -RedirectStandardError (Join-Path $Output 'fixture-stderr.txt') -RedirectStandardOutput (Join-Path $Output 'fixture-stdout.txt')
+# Retain the actual process handle while it is alive; do not infer clean exit
+# from a managed Process.ExitCode property that can be unavailable after exit.
+$processHandle = $p.Handle
 $h = [IntPtr]::Zero
 try {
     # Process.MainWindowHandle can return a tiny Winit internal owner window.
@@ -163,6 +168,7 @@ try {
         [LauncherProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     }
     function Capture([string]$Name) {
+        Start-Sleep -Milliseconds 250
         Assert-True ([LauncherProbe]::GetForegroundWindow() -eq $h) 'fixture owns foreground before capture'
         $wr = New-Object LauncherProbe+Rect
         [LauncherProbe]::GetWindowRect($h, [ref]$wr) | Out-Null
@@ -242,7 +248,20 @@ try {
     $close = Wait-Name '關閉' $true
     Activate-Element $close
     Assert-True ($p.WaitForExit(10000)) 'custom close exits fixture'
-    Assert-True ($p.ExitCode -eq 0) 'fixture exits cleanly'
+    $exitCode = [uint32]::MaxValue
+    Assert-True ([LauncherProbe]::GetExitCodeProcess($processHandle,[ref]$exitCode)) 'read native exit code from retained process handle'
+    $hex = '0x{0:X8}' -f $exitCode
+    $managed = try { $p.ExitCode } catch { "unavailable" }
+    Write-Host "Native exit code=$hex; managed ExitCode=$managed"
+    $hex | Out-File (Join-Path $Output 'fixture-exit-code.txt') -Encoding utf8
+    if ($exitCode -ne 0) {
+        Start-Sleep -Milliseconds 750
+        Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000,1001,1026;StartTime=$started} -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'griffr-gui\.exe' } |
+            Select-Object -First 3 TimeCreated,Id,ProviderName,Message |
+            Format-List | Out-File (Join-Path $Output 'fixture-exit-events.txt') -Encoding utf8
+    }
+    Assert-True ($exitCode -eq 0) 'fixture exits cleanly'
 } catch {
     if (!$p.HasExited -and $h -ne [IntPtr]::Zero) {
         try { Capture-Accessibility 'failure' } catch { Write-Host "Failure accessibility unavailable: $_" }

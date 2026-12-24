@@ -112,10 +112,8 @@ unsafe extern "system" fn caption_proc(
             }
             WM_NCLBUTTONUP if wparam == HTMAXBUTTON as WPARAM => return 0,
             WM_CAPTURECHANGED => (*pressed).set(false),
-            WM_CANCELMODE => {
-                if (*pressed).replace(false) && GetCapture() == hwnd {
-                    ReleaseCapture();
-                }
+            WM_CANCELMODE if (*pressed).replace(false) && GetCapture() == hwnd => {
+                ReleaseCapture();
             }
             _ => {}
         }
