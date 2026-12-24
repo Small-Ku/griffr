@@ -50,6 +50,23 @@ fn utility(text: impl Into<String>, enabled: bool) -> Button {
         .color(WHITE)
         .child(label().text(text.into()).font_size(13.))
 }
+fn menu_item(text: &'static str, enabled: bool) -> Button {
+    Button::new()
+        .flat()
+        .width(Size::fill())
+        .height(Size::px(40.))
+        .padding((0., 10.))
+        .corner_radius(6.)
+        .enabled(enabled)
+        .background((20, 22, 25, 0))
+        .hover_background((255, 255, 255, 28))
+        .color(WHITE)
+        .child(
+            rect()
+                .width(Size::fill())
+                .child(label().text(text).font_size(14.)),
+        )
+}
 fn game_name(s: &Snapshot) -> &'static str {
     if s.local.known_game.as_deref() == Some("endfield") {
         "Arknights: Endfield"
@@ -267,7 +284,11 @@ pub(super) fn app() -> impl IntoElement {
         }
         let mut content = rect()
             .position(Position::new_absolute().bottom(124.).right(44.))
-            .width(Size::px(360.))
+            .width(Size::px(if *options.read() && current && !m.busy {
+                236.
+            } else {
+                360.
+            }))
             .spacing(8.)
             .cross_align(Alignment::End);
         if *options.read() && current && !m.busy {
@@ -276,28 +297,32 @@ pub(super) fn app() -> impl IntoElement {
                 Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair
             );
             let mut panel = sheet()
+                .padding(10.)
+                .spacing(3.)
+                .corner_radius(10.)
                 .child(
                     label()
                         .text("管理遊戲")
-                        .font_size(20.)
+                        .font_size(16.)
                         .font_weight(FontWeight::BOLD),
                 )
                 .child(
                     label()
                         .text(s.local.path.display().to_string())
-                        .font_size(12.)
+                        .max_lines(2)
+                        .font_size(11.)
                         .color(MUTED),
                 )
-                .child(utility("重新整理", !m.busy).on_press(move |_| {
+                .child(menu_item("重新整理", !m.busy).on_press(move |_| {
                     *options.write() = false;
                     inspect(model, path.clone());
                 }))
-                .child(utility("驗證檔案", !m.busy).on_press(move |_| {
+                .child(menu_item("驗證檔案", !m.busy).on_press(move |_| {
                     *options.write() = false;
                     perform(model, Action::Verify)
                 }))
                 .child(
-                    utility("修復檔案", !m.busy && can_repair).on_press(move |_| {
+                    menu_item("修復檔案", !m.busy && can_repair).on_press(move |_| {
                         *options.write() = false;
                         ask_operation(model, Action::Repair)
                     }),
@@ -457,7 +482,7 @@ pub(super) fn app() -> impl IntoElement {
                 shown = true;
                 notice = notice.child(label().text("離線 · 可啟動").font_size(12.).color(MUTED));
             }
-            if shown {
+            if shown && !*options.read() {
                 content = content.child(notice)
             }
             let button = if m.busy {
@@ -995,6 +1020,28 @@ fn library_view(
     let groups = grouped_paths(m);
     let selected = selected_group.read().clone();
     let mut list = rect().width(Size::fill()).spacing(12.);
+    if groups.is_empty() {
+        list = list.child(
+            rect()
+                .width(Size::fill())
+                .padding(20.)
+                .spacing(8.)
+                .corner_radius(12.)
+                .background(PANEL)
+                .child(
+                    label()
+                        .text("尚未加入遊戲")
+                        .font_size(20.)
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(
+                    label()
+                        .text("在下方定位已安裝的遊戲資料夾，Griffr 會讀取版本和發行渠道。")
+                        .font_size(14.)
+                        .color(MUTED),
+                ),
+        );
+    }
     if let Some(name) = &selected {
         list = list.child(
             utility("返回所有遊戲", !m.busy).on_press(move |_| *selected_group.write() = None),
