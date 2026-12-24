@@ -222,7 +222,7 @@ enum JobMessage {
     Event(LauncherEvent),
     Complete {
         result: Result<String, String>,
-        refreshed: Option<Result<Snapshot, String>>,
+        refreshed: Option<Result<Box<Snapshot>, String>>,
     },
 }
 fn perform(mut model: State<Model>, action: Action) {
@@ -263,7 +263,7 @@ fn perform(mut model: State<Model>, action: Action) {
         // On success or failure of mutation, re-read persisted reality before permitting any new launch.
         let refreshed = action
             .modifies_install()
-            .then(|| source.inspect(&snapshot.local.path));
+            .then(|| source.inspect(&snapshot.local.path).map(Box::new));
         ACTIVE_JOB.store(false, Ordering::Release);
         let _ = sender.send_blocking(JobMessage::Complete { result, refreshed });
     });
@@ -303,7 +303,7 @@ fn perform(mut model: State<Model>, action: Action) {
                     }
                     if let Some(refreshed) = refreshed {
                         match refreshed {
-                            Ok(s) => m.install_snapshot(s),
+                            Ok(s) => m.install_snapshot(*s),
                             Err(e) => {
                                 m.snapshot = None;
                                 m.error = Some(format!("Refresh after operation failed: {e}"));

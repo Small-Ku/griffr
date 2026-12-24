@@ -1,0 +1,12 @@
+name: Setup native GUI dependencies
+description: Install Linux native libraries needed by the Freya launcher.
+runs:
+  using: composite
+  steps:
+    - name: Install native font libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libfreetype-dev libfontconfig1-dev

@@ -144,6 +144,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-gui-native
       - uses: ./.github/actions/setup-rust
       - uses: taiki-e/install-action@v2.85.13
         with:
@@ -186,6 +187,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-gui-native
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy
