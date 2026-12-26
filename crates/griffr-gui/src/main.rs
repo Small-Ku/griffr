@@ -50,6 +50,7 @@ fn main() {
         .with_title("Griffr")
         .with_size(1164., 648.)
         .with_decorations(false)
+        .with_transparency(true)
         .with_min_size(820., 620.)
         .with_on_close(|_, _| {
             if ACTIVE_JOB.load(Ordering::Acquire) {

@@ -1,4 +1,6 @@
-use super::chrome::{CAPTION_GAP, CAPTION_SIZE, INSET};
+use super::chrome::{
+    CAPTION_GAP, CAPTION_SIZE, INSET, ROOT_GAP, ROOT_PAD, ROOT_RADIUS, STAGE_RADIUS,
+};
 use super::{
     ask_operation, cancel_inspection, client, fixture, inspect, perform, Model, NewsState,
     ACTIVE_JOB,
@@ -76,8 +78,8 @@ fn pill_inner(
     );
     Button::new()
         .filled()
-        .width(Size::px(194.))
-        .height(Size::px(60.))
+        .width(Size::px(CTA_WIDTH))
+        .height(Size::px(CTA_HEIGHT))
         .corner_radius(30.)
         .enabled(enabled)
         .background(if enabled { accent } else { (160, 160, 160) })
@@ -327,6 +329,7 @@ pub(super) fn app() -> impl IntoElement {
     });
     let size = *Platform::get().current_window().root_size.read();
     let mut maximized = use_state(|| false);
+    let square = *maximized.read();
     use_side_effect_with_deps(&size, move |_| {
         Platform::get().with_window(Platform::window_id(), move |w| {
             maximized.set(w.is_maximized())
@@ -338,9 +341,17 @@ pub(super) fn app() -> impl IntoElement {
         .height(Size::fill())
         .horizontal()
         .content(Content::Flex)
-        .padding(9.)
-        .spacing(10.)
-        .background((55, 57, 61))
+        .padding(if square { 0. } else { ROOT_PAD })
+        .spacing(ROOT_GAP)
+        .corner_radius(if square { 0. } else { ROOT_RADIUS })
+        // Restored windows expose the transparent outer shell. A maximized
+        // window must cover its entire monitor, including the rail gutter.
+        .background(if square {
+            (24, 23, 26, 255)
+        } else {
+            (0, 0, 0, 0)
+        })
+        .overflow(Overflow::Clip)
         .on_global_key_down(move |e: Event<KeyboardEventData>| {
             if e.key == Key::Named(NamedKey::Escape) {
                 if model.read().confirmation.is_some() && !model.read().busy {
@@ -367,15 +378,24 @@ pub(super) fn app() -> impl IntoElement {
             rect()
                 .width(Size::flex(1.))
                 .height(Size::fill())
-                .corner_radius(16.)
+                .corner_radius(if square { 0. } else { STAGE_RADIUS })
                 .overflow(Overflow::Clip)
                 .child(home(&m, model, overlay, &visible_overlay, size.width)),
         )
         .child(
             rect()
-                .position(Position::new_global().top(6.).left(RAIL_WIDTH + 20.))
-                .width(Size::px((size.width - RAIL_WIDTH - 230.).max(0.)))
-                .height(Size::px(44.))
+                .position(
+                    Position::new_global()
+                        .top(ROOT_PAD)
+                        .left(ROOT_PAD + RAIL_WIDTH + ROOT_GAP),
+                )
+                .width(Size::px(
+                    (size.width
+                        - (ROOT_PAD + RAIL_WIDTH + ROOT_GAP)
+                        - (INSET + 4. * CAPTION_SIZE + 3. * CAPTION_GAP + 8.))
+                        .max(0.),
+                ))
+                .height(Size::px(INSET - ROOT_PAD + CAPTION_SIZE))
                 .layer(10)
                 .window_drag(),
         )
@@ -613,8 +633,8 @@ fn news_card(m: &Model, mut model: State<Model>, width: f32, accent: Rgb) -> Ele
 }
 
 fn status_width(width: f32) -> f32 {
-    let content = width - 18. - 10. - RAIL_WIDTH;
-    (content - 30. - 34. - 16. - 310.).clamp(220., 365.)
+    let stage = width - 2. * ROOT_PAD - ROOT_GAP - RAIL_WIDTH;
+    (stage - FOOTER_LEFT - FOOTER_RIGHT - 16. - CONFIRMATION_WIDTH).clamp(220., 365.)
 }
 fn home(
     m: &Model,
@@ -625,6 +645,10 @@ fn home(
 ) -> impl IntoElement {
     let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(..));
     let channel_open = matches!(visible, Overlay::Channels(_));
+    let pending_channel_group = match visible {
+        Overlay::Channels(name) => Some(name.as_str()),
+        _ => None,
+    };
     let actions_open = matches!(visible, Overlay::GameActions);
     let group = group_for(m).unwrap_or_default();
     let title = match group.as_str() {
@@ -834,74 +858,31 @@ fn home(
     } else {
         "遊戲庫僅包含你已加入的安裝。".into()
     };
-    let channel_group = group.clone();
+    let failed_lane = m
+        .lanes
+        .iter()
+        .any(|lane| matches!(lane.status, LaneStatus::Failed(_)));
+    let status_needed = m.busy
+        || m.checking
+        || m.error.is_some()
+        || m.integrity.is_some()
+        || failed_lane
+        || (selected.is_some()
+            && (!current
+                || primary != Some(Primary::Launch)
+                || m.snapshot.as_ref().is_some_and(|s| s.update.is_err())));
+    // The CTA and install identity already express the quiet, ready state.
+    // Expose extra context only for work, errors, offline or actionable states.
     let mut status_card = glass()
-        .width(Size::px(left_width))
+        .width(Size::px(ACTION_ROW_WIDTH))
+        .padding((10., 12.))
+        .spacing(4.)
         .child(
-            rect()
-                .horizontal()
-                .content(Content::Flex)
-                .cross_align(Alignment::Center)
-                .child(
-                    label()
-                        .text(if visible_art && !group.is_empty() {
-                            game_title(&group).to_owned()
-                        } else {
-                            status.into()
-                        })
-                        .font_size(17.)
-                        .font_weight(FontWeight::BOLD)
-                        .color(WHITE),
-                )
-                .child(rect().width(Size::flex(1.)))
-                .child(
-                    label()
-                        .text(if visible_art && !m.checking {
-                            status
-                        } else if m.busy {
-                            "處理中"
-                        } else {
-                            ""
-                        })
-                        .font_size(11.)
-                        .color(MUTED),
-                ),
-        )
-        .child(
-            Button::new()
-                .flat()
-                .width(Size::fill())
-                .height(Size::px(32.))
-                .padding((0., 6.))
-                .background((255, 255, 255, 20))
-                .hover_background((255, 255, 255, 45))
-                .enabled(!m.busy && !modal_open && !actions_open && m.confirmation.is_none())
-                .child(
-                    rect()
-                        .horizontal()
-                        .width(Size::fill())
-                        .content(Content::Flex)
-                        .cross_align(Alignment::Center)
-                        .child(
-                            label()
-                                .text(identity)
-                                .font_size(13.)
-                                .color(WHITE)
-                                .max_lines(1),
-                        )
-                        .child(rect().width(Size::flex(1.)))
-                        .child(icon(CHEVRON_ICON, "切換渠道")),
-                )
-                .on_press(move |_| {
-                    let already_open = matches!(*overlay.read(), Overlay::Channels(_));
-                    *overlay.write() = if already_open {
-                        Overlay::None
-                    } else if channel_group.is_empty() {
-                        Overlay::Library
-                    } else {
-                        Overlay::Channels(channel_group.clone())
-                    };
-                }),
+            label()
+                .text(status)
+                .font_size(13.)
+                .font_weight(FontWeight::BOLD)
+                .color(WHITE),
         )
         .child(
             label()
@@ -910,14 +891,16 @@ fn home(
                 .color(MUTED)
                 .max_lines(3),
         );
+    let picker_label = match pending_channel_group {
+        Some(name) if name != group.as_str() => {
+            format!("{} · 選擇渠道", game_title(name))
+        }
+        _ => identity,
+    };
+    let channel_group = group.clone();
     let (accent, hover) = colors(group == "Endfield");
     // Every active phase uses the same context card and primary action coordinates.
-    if !channel_open
-        && (m.busy
-            || m.lanes
-                .iter()
-                .any(|lane| matches!(lane.status, LaneStatus::Failed(_))))
-    {
+    if !channel_open && (m.busy || failed_lane) {
         let mut lanes = rect().width(Size::fill()).spacing(6.);
         for lane in &m.lanes {
             lanes = lanes.child(progress(lane, accent));
@@ -930,30 +913,37 @@ fn home(
             );
         }
     }
-    let mut left = rect()
-        .position(Position::new_absolute().bottom(30.).left(30.))
-        .spacing(8.);
-    if !channel_open && !actions_open && !modal_open {
-        left = left.child(news_card(m, model, left_width, accent));
-    }
-    if let Overlay::Channels(name) = visible {
-        left = left
-            .layer(35)
-            .child(channel_menu(m, model, overlay, name, left_width));
-    }
-    screen = screen.child(left.child(status_card));
+    // The official footer ends both the news and primary action on the
+    // same baseline. Do not place status or server controls under the news.
+    // It remains mounted below the independent right-side overlays.
+    screen = screen.child(
+        rect()
+            .position(
+                Position::new_absolute()
+                    .bottom(FOOTER_BOTTOM)
+                    .left(FOOTER_LEFT),
+            )
+            .child(news_card(m, model, left_width, accent)),
+    );
     let action_area = rect()
-        .position(Position::new_absolute().bottom(30.).right(34.))
+        .position(
+            Position::new_absolute()
+                .bottom(FOOTER_BOTTOM)
+                .right(FOOTER_RIGHT),
+        )
         .spacing(9.)
         .cross_align(Alignment::End);
-    let mut area = if matches!(visible, Overlay::GameActions) {
+    let mut area = if matches!(visible, Overlay::GameActions | Overlay::Channels(_)) {
         action_area.layer(35)
     } else {
         action_area
     };
+    if status_needed && !channel_open && !actions_open && m.confirmation.is_none() {
+        area = area.child(status_card);
+    }
     if let Some(confirm) = &m.confirmation {
         let action = confirm.action;
-        let mut box_ = glass().width(Size::px(310.)).child(
+        let mut box_ = glass().width(Size::px(CONFIRMATION_WIDTH)).child(
             label()
                 .text(match action {
                     Action::Update => "確認更新",
@@ -1121,6 +1111,51 @@ fn home(
             }
             area = area.child(menu);
         }
+        if let Overlay::Channels(name) = visible {
+            area = area.child(channel_menu(m, model, overlay, name, ACTION_ROW_WIDTH));
+        }
+        // Registered installs, not a game config mutation. A pending rail
+        // selection names its own group even before the active install changes.
+        if !channel_group.is_empty() || channel_open {
+            area = area.child(
+                Button::new()
+                    .filled()
+                    .width(Size::px(ACTION_ROW_WIDTH))
+                    .height(Size::px(40.))
+                    .padding((0., 14.))
+                    .corner_radius(20.)
+                    .background((24, 23, 26, 214))
+                    .hover_background((52, 50, 56, 230))
+                    .color(WHITE)
+                    .enabled(!m.busy && !modal_open && !actions_open && m.confirmation.is_none())
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .child(
+                                label()
+                                    .text(picker_label)
+                                    .font_size(13.)
+                                    .color(WHITE)
+                                    .max_lines(1),
+                            )
+                            .child(rect().width(Size::flex(1.)))
+                            .child(icon(CHEVRON_ICON, "切換伺服器與渠道")),
+                    )
+                    .on_press(move |_| {
+                        let already_open = matches!(*overlay.read(), Overlay::Channels(_));
+                        *overlay.write() = if already_open {
+                            Overlay::None
+                        } else if channel_group.is_empty() {
+                            Overlay::Library
+                        } else {
+                            Overlay::Channels(channel_group.clone())
+                        };
+                    }),
+            );
+        }
         area = area.child(
             rect()
                 .horizontal()
@@ -1134,9 +1169,9 @@ fn home(
                     }))
                     .child(
                         rect()
-                            .width(Size::px(52.))
-                            .height(Size::px(52.))
-                            .corner_radius(26.)
+                            .width(Size::px(MENU_DIAMETER))
+                            .height(Size::px(MENU_DIAMETER))
+                            .corner_radius(MENU_DIAMETER / 2.)
                             .border(hairline(0.5))
                             .shadow((0., 2., 6., 0., (0, 0, 0, 140)))
                             .overflow(Overflow::Clip)
@@ -1145,18 +1180,17 @@ fn home(
                                     .filled()
                                     .width(Size::fill())
                                     .height(Size::fill())
-                                    .corner_radius(26.)
+                                    .padding(0.)
+                                    .corner_radius(MENU_DIAMETER / 2.)
                                     .background((24, 23, 26, 199))
                                     .hover_background((52, 50, 56, 224))
                                     .enabled(current && !m.busy && !modal_open && !channel_open)
-                                    .child(icon(
-                                        if actions_open { CLOSE_ICON } else { MENU_ICON },
-                                        if actions_open {
-                                            "關閉遊戲設定"
-                                        } else {
-                                            "遊戲設定"
-                                        },
-                                    ))
+                                    .child(centered_glyph(if actions_open {
+                                        icon_sized(CLOSE_ICON, "關閉遊戲設定", 24.)
+                                    } else {
+                                        // 18 logical optical width of the 14/24 menu glyph.
+                                        icon_sized(MENU_ICON, "遊戲設定", MENU_GLYPH_BOX)
+                                    }))
                                     .on_press(move |_| {
                                         let was = matches!(*overlay.read(), Overlay::GameActions);
                                         *overlay.write() = if was {
@@ -1181,6 +1215,16 @@ fn home(
     screen
 }
 const RAIL_WIDTH: f32 = 88.;
+/// Official footer insets inside the stage: pl40 / pr60 / pb40, CTA 220x60.
+const FOOTER_LEFT: f32 = 40.;
+const FOOTER_RIGHT: f32 = 60.;
+const FOOTER_BOTTOM: f32 = 40.;
+const CTA_WIDTH: f32 = 220.;
+const CTA_HEIGHT: f32 = 60.;
+const MENU_DIAMETER: f32 = 52.;
+const MENU_GLYPH_BOX: f32 = 18. * 24. / 14.;
+const ACTION_ROW_WIDTH: f32 = MENU_DIAMETER + 12. + CTA_WIDTH;
+const CONFIRMATION_WIDTH: f32 = 310.;
 const MIN_ICON: &[u8] = include_bytes!("../assets/chrome/minimize.svg");
 const MAX_ICON: &[u8] = include_bytes!("../assets/chrome/maximize.svg");
 const RESTORE_ICON: &[u8] = include_bytes!("../assets/chrome/restore.svg");
@@ -1195,15 +1239,27 @@ const EF_FALLBACK: &[u8] = include_bytes!("../assets/chrome/ef-fallback.svg");
 const UNKNOWN_FALLBACK: &[u8] = include_bytes!("../assets/chrome/unknown-fallback.svg");
 const CHEVRON_ICON: &[u8] = include_bytes!("../assets/chrome/chevron.svg");
 fn icon(data: &'static [u8], name: &'static str) -> SvgViewer {
+    icon_sized(data, name, 19.)
+}
+fn icon_sized(data: &'static [u8], name: &'static str, px: f32) -> SvgViewer {
     SvgViewer::new(data)
-        .width(Size::px(19.))
-        .height(Size::px(19.))
+        .width(Size::px(px))
+        .height(Size::px(px))
         .show_loader(false)
         .a11y_alt(name)
+}
+/// Centers a glyph in a zero-padding box so it never inherits button padding.
+fn centered_glyph(glyph: SvgViewer) -> Rect {
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .center()
+        .child(glyph)
 }
 fn chrome_button(
     data: &'static [u8],
     name: &'static str,
+    glyph_px: f32,
     enabled: bool,
     close: bool,
     on_press: impl FnMut(Event<PressEventData>) + 'static,
@@ -1223,8 +1279,9 @@ fn chrome_button(
                 .corner_radius(CAPTION_SIZE / 2.)
                 .background((24, 23, 26, 242))
                 .hover_background(if close { (190, 43, 54) } else { (58, 56, 62) })
+                .padding(0.)
                 .enabled(enabled)
-                .child(icon(data, name))
+                .child(centered_glyph(icon_sized(data, name, glyph_px)))
                 .on_press(on_press),
         )
 }
@@ -1244,6 +1301,7 @@ fn window_controls(
             TooltipContainer::new(Tooltip::new_text("啟動器設定（F2）")).child(chrome_button(
                 SETTINGS_ICON,
                 "啟動器設定",
+                16.,
                 caption_enabled && close_enabled && settings_allowed,
                 false,
                 move |_| open_settings(overlay, SettingsPage::Launcher),
@@ -1253,6 +1311,7 @@ fn window_controls(
             TooltipContainer::new(Tooltip::new_text("最小化")).child(chrome_button(
                 MIN_ICON,
                 "最小化",
+                14.,
                 caption_enabled,
                 false,
                 |_| Platform::get().with_window(Platform::window_id(), |w| w.set_minimized(true)),
@@ -1267,6 +1326,7 @@ fn window_controls(
             .child(chrome_button(
                 if maximized { RESTORE_ICON } else { MAX_ICON },
                 if maximized { "還原" } else { "最大化" },
+                16.,
                 caption_enabled,
                 false,
                 |_| {
@@ -1280,6 +1340,7 @@ fn window_controls(
             TooltipContainer::new(Tooltip::new_text("關閉")).child(chrome_button(
                 CLOSE_ICON,
                 "關閉",
+                24.,
                 close_enabled && caption_enabled,
                 true,
                 |_| {
@@ -1467,7 +1528,8 @@ fn game_rail(
         .padding((20., 6.))
         .spacing(12.)
         .content(Content::Flex)
-        .corner_radius(18.)
+        .cross_align(Alignment::Center)
+        .corner_radius(STAGE_RADIUS)
         .border(hairline(1.))
         .shadow((0., 2., 8., 0., (0, 0, 0, 115)))
         .background((24, 23, 26, 230))
@@ -1515,10 +1577,11 @@ fn game_rail(
                             .width(Size::fill())
                             .height(Size::fill())
                             .corner_radius(6.)
+                            .padding(0.)
                             .enabled(!m.busy && !modal_open && m.confirmation.is_none())
                             .background((255, 255, 255, 0))
                             .hover_background((255, 255, 255, 36))
-                            .child(icon(LIBRARY_ICON, "所有遊戲"))
+                            .child(centered_glyph(icon_sized(LIBRARY_ICON, "所有遊戲", 24.)))
                             .on_press(move |_| *overlay.write() = Overlay::Library),
                     ),
             ),
@@ -2207,8 +2270,10 @@ mod tests {
     #[test]
     fn local_status_and_confirmation_do_not_overlap_at_minimum_width() {
         let width = 820.;
-        let content = width - 18. - 10. - RAIL_WIDTH;
-        assert!(30. + status_width(width) + 16. <= content - 34. - 310.);
+        let stage = width - 2. * ROOT_PAD - ROOT_GAP - RAIL_WIDTH;
+        assert!(
+            FOOTER_LEFT + status_width(width) + 16. <= stage - FOOTER_RIGHT - CONFIRMATION_WIDTH
+        );
     }
     #[test]
     fn resize_regions_cover_corners_and_edges() {

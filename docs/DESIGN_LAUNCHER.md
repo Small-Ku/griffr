@@ -51,7 +51,7 @@ The Freya desktop launcher (`crates/griffr-gui`) is a self-contained product fro
 ### 2.3 Shell Layout, Spacing & Alignment
 
 - **Default viewport**: `1164×648` logical px (near `16:9`/`5:3` art ratio), resizable down to `820×620` min. *(Design choice: reference Qt window is non-resizable; Griffr adds OS resize handles when restored.)*
-- **Outer shell**: `9px` padding, `10px` gap between persistent left rail and rounded artwork viewport (`corner_radius: 16px`, `Overflow::Clip`).
+- **Outer shell** (reference-proven from the installed bundle's root classes): transparent `rounded-3xl` (24px), `p-3` (12px padding), `gap-2` (8px between rail and stage); artwork viewport is `rounded-[18px]` with clipped overflow. Griffr uses this geometry in restored windows and an opaque square base and square artwork viewport when maximized (native-resize adaptation).
 - **Left game rail** (reference-proven):
   - Width `88px`, full height, `py 20px`, `bg rgba(24, 23, 26, 0.90)`, `1px` hairline border `rgba(255, 255, 255, 0.10)`, `rounded-[18px]`, shadow `0 2px 8px rgba(0, 0, 0, 0.45)`.
   - Game icon tile: `48×48` inner image (`rounded-[8px]`, `0.5px` border `rgba(255, 255, 255, 0.10)`, shadow `0 2px 6px rgba(0, 0, 0, 0.55)`) inside `58×58` frame (`padding 3px`, `rounded-[12px]`, `2px` border).
@@ -62,19 +62,21 @@ The Freya desktop launcher (`crates/griffr-gui`) is a self-contained product fro
   - Unavailable media falls back to a calm game-tinted gradient plus clean typographic fallback (never blank black).
   - Reference `switch-bar` (top center hover control for static/dynamic **video** artwork toggle — verified in `index.5f36e0.js` `gy.DYNAMIC`/`gy.STATIC` handler, not a region switch) and `right-sidebar-container` (third-party social/survey links) are **intentionally omitted** in Griffr.
 - **Top-right header & window controls** (reference-proven geometry, adapted for resizable window):
-  - Buttons are `40×40` circular (`rounded-full`), `bg rgba(24, 23, 26, 0.95)`, `0.5px` border `rgba(255, 255, 255, 0.10)`, shadow `0 2px 6px rgba(0, 0, 0, 0.55)`, `gap 12px`, `inset 16px` from top-right edge.
+  - The official `header-icon` CSS is 40×40 content-box (plus 0.5px border on each side), a centered flex child, transparent-dark circular surface and 12px gap. The header's `top-3 right-3 p-4` yields a 28px inset from the outer window (16px from the stage). Griffr uses a 40px logical circular hit target with an inner hairline; `chrome.rs` shares its inset/size with native hit testing.
+  - Reference SVG viewport sizes are 16px (settings), 14px (minimize), and 24px (close), rather than one universal glyph size. Griffr sizes its own vector glyphs per role and explicitly centers them; maximize/restore uses a 16px adapted glyph.
   - Order left-to-right: Settings (`F2`), Minimize, Maximize/Restore, Close.
   - *Design choice*: Official launcher omits Maximize; Griffr exposes native Maximize/Restore via `chrome.rs` shared metrics so Winit `WM_NCHITTEST` (`HTMAXBUTTON`) and Freya drawing stay locked to the exact same logical coordinates.
   - Account login pill / top-up center / message center are intentionally omitted (no Griffr account layer).
 - **Bottom footer & CTA cluster** (reference-proven):
-  - Reference footer insets: `pl-10` (`40px`), `pr-[60px]`, `pb-10` (`40px`). *(Griffr scales slightly tighter at `bottom: 30px, left: 30px, right: 34px` to preserve zero-overlap at the `820px` minimum width.)*
-  - Bottom-left footer stack (reference placement: `banner-announcement-container` on the left of the footer):
+  - Reference footer insets: `pl-10` (40px), `pr-[60px]` (60px), `pb-10` (40px). The official footer is a horizontal `flex justify-between items-end`: news and the primary action share the same bottom baseline. Griffr keeps these insets and baseline at its 820px minimum by bounding the news width against the wider confirmation cluster.
+  - Bottom-left news (reference placement: `banner-announcement-container`, anchored independently at the footer baseline):
     - **Official news card** (`146px` high, `left_width` wide, `rounded-[16px]`, `0.5px` border `rgba(255,255,255,0.10)`, shadow `0 2px 8px rgba(0,0,0,0.65)`, `bg rgba(24,23,26,0.90)`): authentic Hypergryph/Gryphline media API `get_media` announcement tabs and items (fetched via `griffr_runtime::fetch_news`, never invented). Tab headers (`13px` bold, active accent pill) switch among the first 3 non-empty tabs; up to 3 rows show `13px` title + right-aligned `11px` `YYYY-MM-DD` date. Explicit `Loading`, `Unavailable` (with error summary), `Empty`, and `Idle` states are rendered. Clicking a row opens it in the default browser via `ShellExecuteW("open", ...)` **only** if `safe_external_url` re-validates `https:` with no embedded credentials and the API item does not require an account token (`need_token == false`); non-HTTPS, credentialed, `javascript:`/`file:` and token-bound URLs are never made clickable.
-    - **Status & channel card** (directly below the news card with `8px` spacing, anchored `bottom: 30, left: 30`): translucent `#18171A`, `backdrop_blur(6.)`, `rounded-[16px]`, `0.5px` hairline, authoritative install identity, channel/install picker, status summary, and live progress lanes. Total left stack height stays below the artwork title and never overlaps the bottom-right CTA at the `820px` minimum width (`30 + 365 + 8 + 310 + 34 = 747 < 820`).
+    - News remains mounted when the independent game action or install/channel popovers open. Global modal/popover input shields still govern interaction.
+  - Griffr's registered-install identity/selector is an independent 40px-high control above the right CTA row; a rail-initiated pending selection names the pending game instead of the previous active install. Only existing registered installs are selected. A context/status card above the right action cluster discloses progress, checking, offline/error or actionable state; a quiet ready state needs only the visible identity and launch action. No status/selector card displaces the news. Empty-library state has no duplicate selector.
   - **Bottom-right CTA & adjacent game settings button** (reference-proven):
     - Two **separate** sibling controls separated by `gap-3` (`12px`) — **not** merged into one accent pill:
       1. **Left**: `52×52` circular dark translucent button (`rgba(24, 23, 26, 0.78)`, `0.5px` border `rgba(255, 255, 255, 0.10)`, shadow `0 2px 6px rgba(0, 0, 0, 0.55)`). Uses a 3-bar menu icon at rest and transitions to a close (`X`) icon while `Overlay::GameActions` is open.
-      2. **Right**: Standalone primary CTA pill (`194×60`, `rounded-[30px]`, game accent fill, `#18171A` bold `16px` label, shadow `0 3px 10px rgba(0, 0, 0, 0.55)`).
+      2. **Right**: Standalone primary CTA pill (60px height, round end-caps, game accent fill, 16px bold label). The source accepts a native-supplied `main_btn_width` and falls back to 220px; Griffr uses the 220×60 fallback. The 52px menu circle centers its own vector glyph; the official menu is 18px wide with three 2px bars spaced 3px apart.
     - Game actions popover (`Overlay::GameActions`): `w-[220px]`, `bg rgba(24, 23, 26, 0.90)`, `backdrop_blur(6.)`, `0.5px` border `rgba(255, 255, 255, 0.10)`, `rounded-[12px]`, anchored directly above the CTA cluster. Items: Refresh (`F5`), Verify files, Repair files, Install location & library.
 - **Modals & popovers**:
   - Reference dialog: `w-[470px]`, `p-[24px]`, `rounded-[16px]`, `1px` border `rgba(255, 255, 255, 0.10)`, `bg #18171A`, `gap-[24px]`, shadow `0 2px 8px rgba(0, 0, 0, 0.65)`.
@@ -104,7 +106,7 @@ Local-only JSON `info` exposes a `launch_state` projection with available instal
 | --- | --- | --- | --- |
 | Loading / inspecting | Disabled (`正在檢查安裝`) | Disabled | Shows which check is still running (local / launch / update) |
 | Empty library | `選擇遊戲` (opens Library) | Disabled | Prompts user to add an existing install folder |
-| Ready (online or offline) | `開始遊戲` (accent pill + play icon) | Enabled | Quiet identity, channel/version, ready status |
+| Ready (online or offline) | `開始遊戲` (accent pill + play icon) | Enabled | Quiet registered-install identity; disclose offline version status when relevant |
 | Update available | `更新遊戲` (opens preview + confirm) | Enabled | Target version summary |
 | Interrupted patch / update | `繼續更新` (confirm required) | Enabled | Explains pending transaction |
 | Interrupted repair | `繼續修復` (confirm required) | Enabled | Prompts resume |
@@ -114,9 +116,9 @@ Local-only JSON `info` exposes a `launch_state` projection with available instal
 ### 3.3 Keyboard-First, Spatial Continuity & Edge States
 
 - Shortcuts: `Esc` dismisses the active popover/modal/confirmation (when not busy), `F2` opens Launcher Settings, `F5` re-inspects the active installation, `Tab`/`Enter` navigate and activate controls.
-- Spatial continuity: background artwork stays mounted across overlays and during inspection; status card and CTA remain anchored in the bottom corners across ready, update, confirmation, and progress phases.
+- Spatial continuity: background and news stay mounted across overlays and inspection, the news and primary CTA share the same fixed footer baseline, and actionable context/progress appears above the right action cluster instead of displacing either.
 - Optimistic/reversible: removing an installation from the library does not delete game files and displays an undo toast (`撤銷`) restoring the exact index and selection metadata.
-- Narrow window (`820×620`): `status_width()` clamps down cleanly so the bottom-left status card and bottom-right confirmation/CTA cluster never overlap (`30 + status_width + 16 <= content_width - 34 - 310`).
+- Narrow window (820×620): the left news width is bounded by `status_width()` against the same wider confirmation width used by the right cluster. With restored shell geometry the stage is 700px wide: 40px left + 274px news + 16px gap + 310px confirmation + 60px right = 700px.
 - Undecorated window close: the explicit custom close path enforces the same `ACTIVE_JOB` guard because Freya's programmatic close bypasses the `WindowConfig` native close hook.
 
 ## 4. Media & Identity Cache
@@ -138,7 +140,8 @@ Read-only inspection of the installed `GRYPHLINK` `1.7.4` client (`G:\Games\Libr
 1. **Left game rail is an install/game switcher, not a server switcher.** Items in `Jm` (`downloaded_game_list_req` / `all_game_list_req`) call `switch_game_req { from: uuid, to: uuid }` (`switch_game_rsp` swaps the active game context). Each item renders a `48×48` (`3rem`) rounded `[8px]` icon with `0.5px` `white/10` border and shadow inside a `58×58` (`p-[3px] rounded-[12px] border-[2px]`) frame whose border transitions from transparent to `rgba(255,255,255,0.75)` when active and `rgba(255,255,255,0.35)` on hover. Griffr's rail already follows this model (`grouped_paths` groups installed paths by game, `choose_group` / `choose_install` switches the active registered install).
 2. **Top `switch-bar` is only a background video toggle.** `_y` / `gy.DYNAMIC` vs `gy.STATIC` renders two `20px` icons in a `switch-tabs` pill (`bg #bdbdbd4d`, `blur(4px)`, `border .5px #fff3`) that appears only on top hover when `video_url` exists.
 3. **No in-place CN Official/Bilibili region switch exists in the reference UI.** Channel identity is fixed per launcher build/install: `launcher_channel_name` (`official` vs `bilibili`) and `channel`/`sub_channel` come from native metadata (`config.ini` / `channel` IDs, e.g. Official `6/6` for SG or `1/1` vs Bilibili `2/2` for CN). Neither `index.5f36e0.js`, the Bilibili `index.ff0a17.js`, nor `Games.exe` strings expose a server/channel switch control (`dashboard.server_label` is only for character-binding dashboard filters).
-4. **Decision for Griffr**: Do **not** add a synthetic in-place `config.ini` region mutator (which would desynchronize channel IDs, appcode, and local metadata identity). Keep switching limited to real registered installs via the existing status-card channel/install row (`Overlay::Channels`) and game rail. This preserves channel identity authority while matching the reference's actual placement and semantics.
+4. The similarly named `launcher_game_channel_link_click` is the POPUCOM external store-link picker, not an Arknights region control; `launcher_server_aggregation` is the network batch-fetch event.
+5. **Decision for Griffr (adaptation, not a verified official selector location)**: do **not** add an in-place `config.ini` region mutator. Keep registered-install selection (`Overlay::Channels`) separate from the official-news card and expose its dedicated control just above the right game action / CTA row. The rail may open a pending group's menu; its trigger names that group until an actual registered install is selected. Channel IDs, appcode and local metadata remain authoritative.
 
 ## 7. Self-Contained Execution & Privilege Boundaries
 
