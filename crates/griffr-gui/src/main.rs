@@ -323,7 +323,9 @@ impl Model {
     }
 }
 fn inspect(mut model: State<Model>, path: PathBuf) {
-    if model.read().busy {
+    // `inspect` is called from side-effect callbacks; subscribing to `model`
+    // here would make its own `model.write()` retrigger the effect in a loop.
+    if model.peek().busy {
         return;
     }
     cancel_inspection();
