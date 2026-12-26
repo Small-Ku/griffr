@@ -280,10 +280,13 @@ impl Client {
     }
     pub fn is_fixture(&self) -> bool {
         #[cfg(any(test, feature = "fixture"))]
-        if matches!(self, Self::Fixture(_)) {
-            return true;
+        {
+            matches!(self, Self::Fixture(_))
         }
-        false
+        #[cfg(not(any(test, feature = "fixture")))]
+        {
+            false
+        }
     }
     pub fn from_args() -> Result<Self, String> {
         #[cfg(feature = "fixture")]

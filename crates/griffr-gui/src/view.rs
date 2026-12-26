@@ -15,12 +15,20 @@ use std::{collections::BTreeMap, path::PathBuf};
 type Rgb = (u8, u8, u8);
 const WHITE: Rgb = (250, 250, 250);
 const MUTED: Rgb = (200, 203, 208);
+const SURFACE_DARK: Rgb = (24, 23, 26);
+
+fn hairline(width: f32) -> Border {
+    Border::new()
+        .width(width)
+        .fill((255, 255, 255, 26))
+        .alignment(BorderAlignment::Inner)
+}
 
 fn colors(endfield: bool) -> (Rgb, Rgb) {
     if endfield {
-        ((246, 207, 84), (255, 226, 119))
+        ((253, 252, 0), (254, 253, 77))
     } else {
-        ((35, 186, 239), (97, 211, 247))
+        ((34, 187, 255), (56, 194, 255))
     }
 }
 fn pill(text: impl Into<String>, enabled: bool, accent: Rgb, hover: Rgb) -> Button {
@@ -71,9 +79,9 @@ fn pill_inner(
         .height(Size::px(60.))
         .corner_radius(30.)
         .enabled(enabled)
-        .background(if enabled { accent } else { (112, 119, 122) })
-        .hover_background(if enabled { hover } else { (112, 119, 122) })
-        .color((18, 23, 26))
+        .background(if enabled { accent } else { (160, 160, 160) })
+        .hover_background(if enabled { hover } else { (160, 160, 160) })
+        .color(SURFACE_DARK)
         .child(content)
 }
 fn utility(text: impl Into<String>, enabled: bool) -> Button {
@@ -213,10 +221,11 @@ fn glass() -> Rect {
     rect()
         .padding(14.)
         .spacing(8.)
-        .corner_radius(14.)
-        .background((20, 22, 26, 181))
-        .backdrop_blur(7.)
-        .shadow((0., 4., 14., 0., (0, 0, 0, 82)))
+        .corner_radius(16.)
+        .background((24, 23, 26, 212))
+        .backdrop_blur(6.)
+        .border(hairline(0.5))
+        .shadow((0., 2., 8., 0., (0, 0, 0, 166)))
         .color(WHITE)
 }
 fn choose_install(mut overlay: State<Overlay>, model: State<Model>, path: PathBuf) {
@@ -494,6 +503,21 @@ fn home(
                 ),
         );
     }
+    // Subtle translucent bottom scrim so floating controls stay legible over bright art
+    // without introducing an opaque bottom bar.
+    screen = screen.child(
+        rect()
+            .position(Position::new_absolute().bottom(0.).left(0.))
+            .width(Size::fill())
+            .height(Size::px(180.))
+            .background(
+                LinearGradient::new()
+                    .angle(0.)
+                    .stop(((24, 23, 26, 132), 0.))
+                    .stop(((24, 23, 26, 56), 45.))
+                    .stop(((24, 23, 26, 0), 100.)),
+            ),
+    );
     if !visible_art {
         screen = screen.child(
             rect()
@@ -873,9 +897,10 @@ fn home(
                 Some(Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair)
             );
             let mut menu = glass()
-                .width(Size::px(236.))
+                .width(Size::px(220.))
                 .padding(10.)
                 .spacing(3.)
+                .background((24, 23, 26, 230))
                 .child(
                     label()
                         .text("管理遊戲")
@@ -930,32 +955,55 @@ fn home(
         area = area.child(
             rect()
                 .horizontal()
-                .padding((0., 4., 0., 0.))
+                .spacing(12.)
                 .cross_align(Alignment::Center)
-                .corner_radius(30.)
-                .background(accent)
-                .shadow((0., 3., 12., 0., (0, 0, 0, 100)))
-                .child(btn)
                 .child(
-                    TooltipContainer::new(Tooltip::new_text("遊戲設定")).child(
-                        Button::new()
-                            .filled()
+                    TooltipContainer::new(Tooltip::new_text(if actions_open {
+                        "關閉遊戲設定"
+                    } else {
+                        "遊戲設定"
+                    }))
+                    .child(
+                        rect()
                             .width(Size::px(52.))
                             .height(Size::px(52.))
                             .corner_radius(26.)
-                            .background((20, 22, 25, 215))
-                            .hover_background((48, 50, 55))
-                            .enabled(current && !m.busy && !modal_open && !channel_open)
-                            .child(icon(MENU_ICON, "遊戲設定"))
-                            .on_press(move |_| {
-                                let was = matches!(*overlay.read(), Overlay::GameActions);
-                                *overlay.write() = if was {
-                                    Overlay::None
-                                } else {
-                                    Overlay::GameActions
-                                };
-                            }),
+                            .border(hairline(0.5))
+                            .shadow((0., 2., 6., 0., (0, 0, 0, 140)))
+                            .overflow(Overflow::Clip)
+                            .child(
+                                Button::new()
+                                    .filled()
+                                    .width(Size::fill())
+                                    .height(Size::fill())
+                                    .corner_radius(26.)
+                                    .background((24, 23, 26, 199))
+                                    .hover_background((52, 50, 56, 224))
+                                    .enabled(current && !m.busy && !modal_open && !channel_open)
+                                    .child(icon(
+                                        if actions_open { CLOSE_ICON } else { MENU_ICON },
+                                        if actions_open {
+                                            "關閉遊戲設定"
+                                        } else {
+                                            "遊戲設定"
+                                        },
+                                    ))
+                                    .on_press(move |_| {
+                                        let was = matches!(*overlay.read(), Overlay::GameActions);
+                                        *overlay.write() = if was {
+                                            Overlay::None
+                                        } else {
+                                            Overlay::GameActions
+                                        };
+                                    }),
+                            ),
                     ),
+                )
+                .child(
+                    rect()
+                        .corner_radius(30.)
+                        .shadow((0., 3., 10., 0., (0, 0, 0, 140)))
+                        .child(btn),
                 ),
         );
     }
@@ -963,7 +1011,7 @@ fn home(
 
     screen
 }
-const RAIL_WIDTH: f32 = 84.;
+const RAIL_WIDTH: f32 = 88.;
 const MIN_ICON: &[u8] = include_bytes!("../assets/chrome/minimize.svg");
 const MAX_ICON: &[u8] = include_bytes!("../assets/chrome/maximize.svg");
 const RESTORE_ICON: &[u8] = include_bytes!("../assets/chrome/restore.svg");
@@ -984,16 +1032,32 @@ fn icon(data: &'static [u8], name: &'static str) -> SvgViewer {
         .show_loader(false)
         .a11y_alt(name)
 }
-fn chrome_button(data: &'static [u8], name: &'static str, enabled: bool, close: bool) -> Button {
-    Button::new()
-        .filled()
+fn chrome_button(
+    data: &'static [u8],
+    name: &'static str,
+    enabled: bool,
+    close: bool,
+    on_press: impl FnMut(Event<PressEventData>) + 'static,
+) -> Rect {
+    rect()
         .width(Size::px(CAPTION_SIZE))
         .height(Size::px(CAPTION_SIZE))
         .corner_radius(CAPTION_SIZE / 2.)
-        .background((14, 16, 18, 215))
-        .hover_background(if close { (190, 43, 54) } else { (58, 60, 64) })
-        .enabled(enabled)
-        .child(icon(data, name))
+        .border(hairline(0.5))
+        .shadow((0., 2., 6., 0., (0, 0, 0, 140)))
+        .overflow(Overflow::Clip)
+        .child(
+            Button::new()
+                .filled()
+                .width(Size::fill())
+                .height(Size::fill())
+                .corner_radius(CAPTION_SIZE / 2.)
+                .background((24, 23, 26, 242))
+                .hover_background(if close { (190, 43, 54) } else { (58, 56, 62) })
+                .enabled(enabled)
+                .child(icon(data, name))
+                .on_press(on_press),
+        )
 }
 fn window_controls(
     maximized: bool,
@@ -1008,43 +1072,47 @@ fn window_controls(
         .horizontal()
         .spacing(CAPTION_GAP)
         .child(
-            TooltipContainer::new(Tooltip::new_text("啟動器設定（F2）")).child(
-                chrome_button(
-                    SETTINGS_ICON,
-                    "啟動器設定",
-                    caption_enabled && close_enabled && settings_allowed,
-                    false,
-                )
-                .on_press(move |_| open_settings(overlay, SettingsPage::Launcher)),
-            ),
+            TooltipContainer::new(Tooltip::new_text("啟動器設定（F2）")).child(chrome_button(
+                SETTINGS_ICON,
+                "啟動器設定",
+                caption_enabled && close_enabled && settings_allowed,
+                false,
+                move |_| open_settings(overlay, SettingsPage::Launcher),
+            )),
         )
-        .child(TooltipContainer::new(Tooltip::new_text("最小化")).child(
-            chrome_button(MIN_ICON, "最小化", caption_enabled, false).on_press(|_| {
-                Platform::get().with_window(Platform::window_id(), |w| w.set_minimized(true))
-            }),
-        ))
+        .child(
+            TooltipContainer::new(Tooltip::new_text("最小化")).child(chrome_button(
+                MIN_ICON,
+                "最小化",
+                caption_enabled,
+                false,
+                |_| Platform::get().with_window(Platform::window_id(), |w| w.set_minimized(true)),
+            )),
+        )
         .child(
             TooltipContainer::new(Tooltip::new_text(if maximized {
                 "還原"
             } else {
                 "最大化"
             }))
-            .child(
-                chrome_button(
-                    if maximized { RESTORE_ICON } else { MAX_ICON },
-                    if maximized { "還原" } else { "最大化" },
-                    caption_enabled,
-                    false,
-                )
-                .on_press(|_| {
+            .child(chrome_button(
+                if maximized { RESTORE_ICON } else { MAX_ICON },
+                if maximized { "還原" } else { "最大化" },
+                caption_enabled,
+                false,
+                |_| {
                     Platform::get().with_window(Platform::window_id(), |w| {
                         w.set_maximized(!w.is_maximized())
                     })
-                }),
-            ),
+                },
+            )),
         )
-        .child(TooltipContainer::new(Tooltip::new_text("關閉")).child(
-            chrome_button(CLOSE_ICON, "關閉", close_enabled && caption_enabled, true).on_press(
+        .child(
+            TooltipContainer::new(Tooltip::new_text("關閉")).child(chrome_button(
+                CLOSE_ICON,
+                "關閉",
+                close_enabled && caption_enabled,
+                true,
                 |_| {
                     // Freya programmatic close bypasses its native on_close hook.
                     if !ACTIVE_JOB.load(Ordering::Acquire) {
@@ -1052,8 +1120,8 @@ fn window_controls(
                         Platform::get().close_window(Platform::window_id());
                     }
                 },
-            ),
-        ))
+            )),
+        )
 }
 fn resize_regions(w: f32, h: f32) -> [(ResizeDirection, Position, f32, f32); 8] {
     use ResizeDirection::*;
@@ -1171,7 +1239,7 @@ fn game_rail(
         Overlay::Library | Overlay::Settings(..) | Overlay::Channels(_) | Overlay::GameActions
     );
     let selected = group_for(m);
-    let mut items = rect().width(Size::fill()).spacing(14.).center();
+    let mut items = rect().width(Size::fill()).spacing(10.).center();
     for (name, paths) in grouped_paths(m) {
         let active = selected.as_deref() == Some(name.as_str())
             || matches!(visible,Overlay::Channels(group) if group==&name);
@@ -1180,44 +1248,64 @@ fn game_rail(
         let art = game_icon(m, &name, 48.);
         items = items.child(
             TooltipContainer::new(Tooltip::new_text(title.clone())).child(
-                Button::new()
-                    .flat()
-                    .width(Size::px(60.))
-                    .height(Size::px(60.))
-                    .padding(0.)
-                    .corner_radius(13.)
-                    .background(if active {
-                        (228, 230, 231, 210)
-                    } else {
-                        (255, 255, 255, 0)
-                    })
-                    .hover_background((255, 255, 255, 45))
-                    .enabled(!m.busy && !modal_open && m.confirmation.is_none())
+                rect()
+                    .width(Size::px(58.))
+                    .height(Size::px(58.))
+                    .corner_radius(12.)
+                    .border(
+                        Border::new()
+                            .width(2.)
+                            .fill(if active {
+                                (255, 255, 255, 191)
+                            } else {
+                                (255, 255, 255, 0)
+                            })
+                            .alignment(BorderAlignment::Inner),
+                    )
+                    .center()
                     .child(
-                        rect()
+                        Button::new()
+                            .flat()
                             .width(Size::px(54.))
                             .height(Size::px(54.))
+                            .padding(3.)
                             .corner_radius(10.)
-                            .background((23, 25, 28))
-                            .center()
-                            .child(art),
-                    )
-                    .on_press(move |_| choose_group(overlay, model, n.clone(), paths.clone())),
+                            .background((255, 255, 255, 0))
+                            .hover_background((255, 255, 255, 36))
+                            .enabled(!m.busy && !modal_open && m.confirmation.is_none())
+                            .child(
+                                rect()
+                                    .width(Size::px(48.))
+                                    .height(Size::px(48.))
+                                    .corner_radius(8.)
+                                    .border(hairline(0.5))
+                                    .shadow((0., 2., 6., 0., (0, 0, 0, 140)))
+                                    .background(SURFACE_DARK)
+                                    .overflow(Overflow::Clip)
+                                    .center()
+                                    .child(art),
+                            )
+                            .on_press(move |_| {
+                                choose_group(overlay, model, n.clone(), paths.clone())
+                            }),
+                    ),
             ),
         );
     }
     rect()
         .width(Size::px(RAIL_WIDTH))
         .height(Size::fill())
-        .padding((12., 6.))
-        .spacing(10.)
+        .padding((20., 6.))
+        .spacing(12.)
         .content(Content::Flex)
-        .corner_radius(16.)
-        .background((25, 26, 29))
+        .corner_radius(18.)
+        .border(hairline(1.))
+        .shadow((0., 2., 8., 0., (0, 0, 0, 115)))
+        .background((24, 23, 26, 230))
         .child(
             rect()
                 .width(Size::fill())
-                .height(Size::px(56.))
+                .height(Size::px(48.))
                 .window_drag()
                 .center()
                 .child(
@@ -1237,20 +1325,33 @@ fn game_rail(
         )
         .child(
             TooltipContainer::new(Tooltip::new_text("所有遊戲")).child(
-                Button::new()
-                    .flat()
-                    .width(Size::fill())
-                    .height(Size::px(50.))
-                    .corner_radius(12.)
-                    .enabled(!m.busy && !modal_open && m.confirmation.is_none())
-                    .background(if matches!(visible, Overlay::Library) {
-                        (255, 255, 255, 32)
-                    } else {
-                        (255, 255, 255, 0)
-                    })
-                    .hover_background((255, 255, 255, 35))
-                    .child(icon(LIBRARY_ICON, "所有遊戲"))
-                    .on_press(move |_| *overlay.write() = Overlay::Library),
+                rect()
+                    .width(Size::px(52.))
+                    .height(Size::px(52.))
+                    .corner_radius(8.)
+                    .border(
+                        Border::new()
+                            .width(2.)
+                            .fill(if matches!(visible, Overlay::Library) {
+                                (255, 255, 255, 191)
+                            } else {
+                                (255, 255, 255, 0)
+                            })
+                            .alignment(BorderAlignment::Inner),
+                    )
+                    .center()
+                    .child(
+                        Button::new()
+                            .flat()
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .corner_radius(6.)
+                            .enabled(!m.busy && !modal_open && m.confirmation.is_none())
+                            .background((255, 255, 255, 0))
+                            .hover_background((255, 255, 255, 36))
+                            .child(icon(LIBRARY_ICON, "所有遊戲"))
+                            .on_press(move |_| *overlay.write() = Overlay::Library),
+                    ),
             ),
         )
 }
@@ -1357,10 +1458,11 @@ fn modal_frame(w: f32, h: f32, width: f32, height: f32) -> Rect {
         .layer(41)
         .width(Size::px(width))
         .height(Size::px(height))
-        .corner_radius(18.)
+        .corner_radius(16.)
+        .border(hairline(1.))
         .overflow(Overflow::Clip)
-        .background((28, 29, 32))
-        .shadow((0., 8., 28., 0., (0, 0, 0, 140)))
+        .background((24, 23, 26, 246))
+        .shadow((0., 2., 8., 0., (0, 0, 0, 166)))
         .color(WHITE)
         .a11y_role(AccessibilityRole::Dialog)
         .a11y_alt("啟動器對話框")
