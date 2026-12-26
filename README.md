@@ -153,5 +153,6 @@ cargo test -p griffr-runtime real_wine_launch_smoke -- --ignored --nocapture
 ## Documentation
 - API/protocol docs: [`docs/API.md`](docs/API.md)
 - Design & architecture docs: [`docs/DESIGN.md`](docs/DESIGN.md)
+- Launcher frontend design & reference spec: [`docs/DESIGN_LAUNCHER.md`](docs/DESIGN_LAUNCHER.md)
 - Resource ownership and scope: [`docs/DESIGN_resources.md`](docs/DESIGN_resources.md)
 - Deterministic and official-server testing: [`docs/TESTING.md`](docs/TESTING.md)
