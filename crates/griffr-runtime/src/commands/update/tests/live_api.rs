@@ -1,5 +1,5 @@
 use super::*;
-use griffr_runtime::{select_archive_package, ArchivePackageKind};
+use crate::{select_archive_package, ArchivePackageKind};
 #[compio::test]
 #[ignore = "Makes real network request"]
 async fn real_cn_endfield_patch_and_full_fallback_selection() {

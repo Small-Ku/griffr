@@ -57,16 +57,19 @@ pub async fn install(
             .await
         }
         RemoteTarget::Yostar { game, region } => {
-            crate::commands::yostar::install(
-                game,
-                region,
-                install_path,
-                install_path_had_entries,
-                reuse_paths,
-                force_copy,
-                overrides,
-                opts,
-            )
+            super::run_operation(opts, ("install", "install.download"), async move |ctx| {
+                griffr_runtime::commands::yostar::install(
+                    game,
+                    region,
+                    install_path,
+                    install_path_had_entries,
+                    reuse_paths,
+                    force_copy,
+                    crate::commands::update::to_runtime_overrides(overrides),
+                    ctx,
+                )
+                .await
+            })
             .await
         }
     }

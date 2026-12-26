@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
+use crate::{detect_local_install, LocalInstall};
 use anyhow::{Context, Result};
 use futures_util::{stream, stream::FuturesUnordered, StreamExt, TryStreamExt};
 use griffr_core::GameId;
-use griffr_runtime::{detect_local_install, LocalInstall};
 
 const PATH_INSPECTION_CONCURRENCY: usize = 8;
 
@@ -15,7 +15,7 @@ pub(crate) struct BatchFailure {
     pub(crate) error: String,
 }
 
-pub(crate) fn validate_batch_options(batch: crate::BatchArgs) -> Result<()> {
+pub(crate) fn validate_batch_options(batch: crate::commands::BatchArgs) -> Result<()> {
     if !(1..=16).contains(&batch.jobs) {
         anyhow::bail!("--jobs must be between 1 and 16");
     }
@@ -139,17 +139,22 @@ where
     results
 }
 
-pub(crate) fn print_batch_summary(operation: &str, total: usize, failures: &[BatchFailure]) {
+pub(crate) fn print_batch_summary(
+    opts: &crate::commands::OperationContext,
+    operation: &str,
+    total: usize,
+    failures: &[BatchFailure],
+) {
     if total <= 1 {
         return;
     }
     let succeeded = total.saturating_sub(failures.len());
-    crate::ui::print_info(format!(
+    opts.events.info(format!(
         "{operation} batch: {succeeded} succeeded, {} failed, {total} total",
         failures.len()
     ));
     for failure in failures {
-        crate::ui::print_warning(format!(
+        opts.events.warning(format!(
             "{} failed for {}: {}",
             operation,
             failure.path.display(),
@@ -302,7 +307,7 @@ fn path_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use griffr_runtime::{LocalInstallMetadata, ParsedConfigIni};
+    use crate::{LocalInstallMetadata, ParsedConfigIni};
     use std::collections::BTreeMap;
 
     fn local(path: &str, game: GameId) -> LocalInstall {

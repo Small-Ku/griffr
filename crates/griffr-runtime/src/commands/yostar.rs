@@ -1,18 +1,17 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use griffr_core::{BackendKind, GameId, RegionId};
-use griffr_runtime::task_pool::TaskPoolRunner;
-use griffr_runtime::{
+use crate::task_pool::TaskPoolRunner;
+use crate::{
     cleanup_yostar_obsolete_files, ensure_yostar_files_with_pool, finish_install_change,
     start_install_change, verify_yostar_files_with_pool, write_yostar_metadata, InstallChangeKind,
-    InstallChangeSource, InstallChangeStart, InstallChangeState, LocalInstall, ProgressLane,
+    InstallChangeSource, InstallChangeStart, InstallChangeState, LocalInstall,
 };
+use anyhow::{Context, Result};
+use griffr_core::{BackendKind, GameId, RegionId};
 use griffr_yostar_api::{YostarApiClient, YostarReleaseSnapshot};
 use serde_json::json;
 
-use crate::progress::CountAndByteProgress;
-use crate::{ui, GlobalOptions, InstallTargetOverrideArgs, OutputFormat};
+use crate::commands::{InstallTargetOverrideArgs, OperationContext as GlobalOptions};
 
 fn validate_target(game: &GameId, region: RegionId) -> Result<()> {
     if game != &GameId::ARKNIGHTS || region.backend() != BackendKind::Yostar {
@@ -65,16 +64,21 @@ fn change_state(
     .with_game_files_path(basis))
 }
 
-fn report_change_start(start: InstallChangeStart, kind: &str, version: &str) {
+fn report_change_start(
+    opts: &crate::commands::OperationContext,
+    start: InstallChangeStart,
+    kind: &str,
+    version: &str,
+) {
     match start {
         InstallChangeStart::New => {}
         InstallChangeStart::Resume => {
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Resuming unfinished YoStar {kind} for target {version}"
             ));
         }
         InstallChangeStart::Advance => {
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Advancing unfinished YoStar {kind} to target {version}"
             ));
         }
@@ -125,20 +129,20 @@ pub async fn install(
         .latest_release()
         .await
         .context("Failed to resolve the latest YoStar release")?;
-    griffr_runtime::validate_remote_yostar_manifest(&release.manifest)?;
+    crate::validate_remote_yostar_manifest(&release.manifest)?;
 
-    ui::print_phase(format!(
+    opts.events.phase(format!(
         "Installing {} (YoStar {}) into {}",
         game_id,
         region_id,
         install_path.display()
     ));
-    ui::print_info(format!(
+    opts.events.info(format!(
         "Target version: {} | Minimum launchable: {} | Files: {} | Logical size: {}",
         release.config.game_latest_version,
         release.config.game_lowest_version,
         release.manifest.files.len(),
-        ui::format_bytes(release.manifest.files.iter().map(|file| file.size).sum())
+        crate::commands::format_bytes(release.manifest.files.iter().map(|file| file.size).sum())
     ));
 
     let change = change_state(
@@ -149,16 +153,12 @@ pub async fn install(
         &release.config.game_latest_file_path,
     )?;
     report_change_start(
+        &opts,
         start_install_change(&install_path, &change)?,
         "install",
         &release.config.game_latest_version,
     );
 
-    let progress = CountAndByteProgress::new("install.verify", "install.download", opts.verbose);
-    let session = progress.start(
-        ProgressLane::FILE_ENSURE_VERIFY,
-        ProgressLane::FILE_ENSURE_DOWNLOAD,
-    );
     let mut runner = TaskPoolRunner::new(opts.task_pool_config())?;
     let summary = ensure_yostar_files_with_pool(
         &install_path,
@@ -170,12 +170,10 @@ pub async fn install(
         !install_path_had_entries,
         false,
         &mut runner,
-        session.sender(),
+        opts.progress.clone(),
     )
     .await
     .context("Failed to install YoStar game files")?;
-    session.finish();
-    progress.finish();
     if !summary.issues.is_empty() {
         anyhow::bail!(
             "YoStar install left {} unresolved file issue(s)",
@@ -187,7 +185,7 @@ pub async fn install(
         .context("Failed to commit YoStar launcher metadata")?;
     finish_install_change(&install_path, &change)
         .context("Failed to finalize YoStar install change")?;
-    ui::print_success(format!(
+    opts.events.success(format!(
         "Installed YoStar {} {} (downloaded={}, reused={})",
         game_id, release.config.game_latest_version, summary.downloaded_files, summary.reused_files
     ));
@@ -222,7 +220,7 @@ pub async fn update(
     let release = release_result.context("Failed to resolve the latest YoStar release")?;
     let current = match current_result {
         Ok(manifest) => {
-            griffr_runtime::validate_remote_yostar_manifest(&manifest)?;
+            crate::validate_remote_yostar_manifest(&manifest)?;
             Some(manifest)
         }
         Err(error) => {
@@ -234,12 +232,12 @@ pub async fn update(
         }
     };
 
-    ui::print_phase(format!(
+    opts.events.phase(format!(
         "Updating Arknights (YoStar {}) at {}",
         region,
         local.install_path.display()
     ));
-    ui::print_info(format!(
+    opts.events.info(format!(
         "Current version: {} | Latest: {} | Minimum launchable: {}",
         metadata.version(),
         release.config.game_latest_version,
@@ -257,8 +255,8 @@ pub async fn update(
                         .files
                         .iter()
                         .find(|old| {
-                            griffr_runtime::normalize_logical_path(&old.path)
-                                == griffr_runtime::normalize_logical_path(&target.path)
+                            crate::normalize_logical_path(&old.path)
+                                == crate::normalize_logical_path(&target.path)
                         })
                         .is_none_or(|old| old.size != target.size || old.hash != target.hash)
                 })
@@ -279,7 +277,12 @@ pub async fn update(
         &release.config.game_latest_file_path,
     )?;
     let change_start = start_install_change(&local.install_path, &change)?;
-    report_change_start(change_start, "update", &release.config.game_latest_version);
+    report_change_start(
+        &opts,
+        change_start,
+        "update",
+        &release.config.game_latest_version,
+    );
 
     let blocking = if let Some(current) = current.as_ref() {
         cleanup_yostar_obsolete_files(&local.install_path, current, &release.manifest, true).await?
@@ -287,17 +290,12 @@ pub async fn update(
         Default::default()
     };
     if blocking.removed_files > 0 {
-        ui::print_info(format!(
+        opts.events.info(format!(
             "Removed {} obsolete blocking file(s)",
             blocking.removed_files
         ));
     }
 
-    let progress = CountAndByteProgress::new("update.verify", "update.download", opts.verbose);
-    let session = progress.start(
-        ProgressLane::FILE_ENSURE_VERIFY,
-        ProgressLane::FILE_ENSURE_DOWNLOAD,
-    );
     let summary = ensure_yostar_files_with_pool(
         &local.install_path,
         if change_start == InstallChangeStart::New {
@@ -312,12 +310,10 @@ pub async fn update(
         false,
         false,
         runner,
-        session.sender(),
+        opts.progress.clone(),
     )
     .await
     .context("Failed to write YoStar update files")?;
-    session.finish();
-    progress.finish();
     if !summary.issues.is_empty() {
         anyhow::bail!(
             "YoStar update left {} unresolved file issue(s)",
@@ -329,13 +325,13 @@ pub async fn update(
         cleanup_yostar_obsolete_files(&local.install_path, current, &release.manifest, false)
             .await?
     } else {
-        ui::print_warning(
+        opts.events.warning(
             "Canonical current YoStar manifest was unavailable; preserved obsolete files rather than deleting paths without server-backed ownership proof",
         );
         Default::default()
     };
     if cleanup.retained_modified_files > 0 {
-        ui::print_warning(format!(
+        opts.events.warning(format!(
             "Preserved {} modified obsolete file(s) not owned safely by the new release",
             cleanup.retained_modified_files
         ));
@@ -349,7 +345,7 @@ pub async fn update(
     .context("Failed to commit YoStar target metadata")?;
     finish_install_change(&local.install_path, &change)
         .context("Failed to finalize YoStar update change")?;
-    ui::print_success(format!(
+    opts.events.success(format!(
         "YoStar update complete: {} -> {} (downloaded={}, reused={}, obsolete_removed={})",
         metadata.version(),
         release.config.game_latest_version,
@@ -368,7 +364,7 @@ pub async fn verify(
     repair: bool,
     reuse_paths: Vec<PathBuf>,
     force_copy: bool,
-    scope: Option<crate::VerifyScopeArg>,
+    scope: Option<crate::commands::VerifyScopeArg>,
     overrides: InstallTargetOverrideArgs,
     opts: GlobalOptions,
     runner: &mut TaskPoolRunner,
@@ -383,20 +379,20 @@ pub async fn verify(
     if region_override.is_some_and(|override_region| override_region != region) {
         anyhow::bail!("YoStar install uses region {region}; incompatible --region override");
     }
-    if scope == Some(crate::VerifyScopeArg::Resources) {
+    if scope == Some(crate::commands::VerifyScopeArg::Resources) {
         anyhow::bail!("YoStar {region} has no Hypergryph launcher resource-index/VFS scope; use --scope core or all");
     }
     let metadata = local.yostar_metadata().context("missing YoStar metadata")?;
     let api = client(region, &overrides)?;
 
-    let text = opts.output != OutputFormat::Json;
+    let text = !opts.structured_report;
     if text {
-        ui::print_phase(format!(
+        opts.events.phase(format!(
             "Verifying Arknights (YoStar {}) at {}",
             region,
             local.install_path.display()
         ));
-        ui::print_info(format!(
+        opts.events.info(format!(
             "Installed version: {} | Files: {}",
             metadata.version(),
             metadata.manifest.files.len()
@@ -415,7 +411,7 @@ pub async fn verify(
             api.cdn_config()
         )
         .context("Failed to resolve YoStar repair manifest/CDN")?;
-        griffr_runtime::validate_remote_yostar_manifest(&manifest)?;
+        crate::validate_remote_yostar_manifest(&manifest)?;
         let mut roots = vec![cdn.primary_cdn];
         if !cdn.back_up_cdn.trim().is_empty() && cdn.back_up_cdn != roots[0] {
             roots.push(cdn.back_up_cdn);
@@ -437,6 +433,7 @@ pub async fn verify(
             metadata.basis(),
         )?;
         report_change_start(
+            &opts,
             start_install_change(&local.install_path, &state)?,
             "repair",
             metadata.version(),
@@ -446,11 +443,6 @@ pub async fn verify(
         None
     };
 
-    let progress = CountAndByteProgress::new("verify", "repair.download", opts.verbose);
-    let session = progress.start(
-        ProgressLane::INTEGRITY_VERIFY,
-        ProgressLane::INTEGRITY_DOWNLOAD,
-    );
     let summary = verify_yostar_files_with_pool(
         &local.install_path,
         &manifest,
@@ -459,12 +451,10 @@ pub async fn verify(
         &reuse_paths,
         force_copy,
         runner,
-        session.sender(),
+        opts.progress.clone(),
     )
     .await
     .context("YoStar integrity run failed")?;
-    session.finish();
-    progress.finish();
 
     if repair && summary.issues.is_empty() {
         finish_install_change(
@@ -477,9 +467,10 @@ pub async fn verify(
     }
 
     if text {
-        ui::print_info(format!("Integrity issues found: {}", summary.issues.len()));
+        opts.events
+            .info(format!("Integrity issues found: {}", summary.issues.len()));
         for issue in &summary.issues {
-            ui::print_warning(format!(
+            opts.events.warning(format!(
                 "{} {:?} expected_size={} actual_size={:?} expected_hash={} actual_hash={:?}",
                 issue.path,
                 issue.kind,
@@ -490,13 +481,13 @@ pub async fn verify(
             ));
         }
         if repair && summary.issues.is_empty() {
-            ui::print_success("YoStar verify and repair finished");
+            opts.events.success("YoStar verify and repair finished");
         } else if summary.issues.is_empty() {
-            ui::print_success("YoStar verify finished");
+            opts.events.success("YoStar verify finished");
         }
     }
 
-    crate::launcher_events::emit(griffr_core::LauncherEvent::Verification {
+    opts.events.emit(griffr_core::LauncherEvent::Verification {
         issues: summary.issues.len(),
         repaired: repair,
     });

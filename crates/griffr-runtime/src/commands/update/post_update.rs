@@ -1,18 +1,14 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use griffr_hypergryph_api::client::ApiClient;
-use griffr_runtime::task_pool::{
-    InstallPayloadWriteMode, Task, TaskOutcome, TaskPoolRunner, TaskProgress,
-};
-use griffr_runtime::{
+use crate::task_pool::{InstallPayloadWriteMode, Task, TaskOutcome, TaskPoolRunner, TaskProgress};
+use crate::{
     finish_vfs_plan, is_launcher_metadata_path, prune_update_resources, run_integrity_pool,
     sync_launcher_metadata, ContentPlan, IntegritySelection, ProgressLane, VfsTaskPlan,
 };
+use anyhow::{Context, Result};
+use griffr_hypergryph_api::client::ApiClient;
 
-use crate::progress::CountAndByteProgress;
-use crate::ui;
-use crate::GlobalOptions;
+use crate::commands::OperationContext as GlobalOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PostUpdateResult {
@@ -27,7 +23,7 @@ pub(super) async fn verify_updated_install(
     skip_verify: bool,
     mut vfs_plan: VfsTaskPlan,
     selection: IntegritySelection,
-    verified_artifacts: Vec<griffr_runtime::ArtifactProof>,
+    verified_artifacts: Vec<crate::ArtifactProof>,
     reuse_roots: &[PathBuf],
     allow_copy_fallback: bool,
     opts: &GlobalOptions,
@@ -53,7 +49,7 @@ pub(super) async fn verify_updated_install(
         finish_vfs_plan(&install_path, &vfs_plan, !early_prune_ran)
             .await
             .context("Failed to finish the resource baseline after update tasks")?;
-        ui::print_info(
+        opts.events.info(
             "Deferring post-update integrity verification (--defer-verification); launcher metadata remains unchanged until verify --repair closes the saved change",
         );
         return Ok(PostUpdateResult::VerificationDeferred);
@@ -61,30 +57,28 @@ pub(super) async fn verify_updated_install(
 
     match &selection {
         IntegritySelection::Full => {
-            ui::print_info("Post-update integrity scope: full manifest plus planned VFS tasks");
+            opts.events
+                .info("Post-update integrity scope: full manifest plus planned VFS tasks");
         }
         IntegritySelection::GameFiles => {
-            ui::print_info("Post-update integrity scope: all game files plus planned VFS tasks");
+            opts.events
+                .info("Post-update integrity scope: all game files plus planned VFS tasks");
         }
         IntegritySelection::Core => {
-            ui::print_info("Post-update integrity scope: core game files");
+            opts.events
+                .info("Post-update integrity scope: core game files");
         }
         IntegritySelection::Resources => {
-            ui::print_info("Post-update integrity scope: launcher resource baseline");
+            opts.events
+                .info("Post-update integrity scope: launcher resource baseline");
         }
         IntegritySelection::Paths(paths) => {
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Post-update integrity scope: {} changed archive path(s) plus planned VFS tasks",
                 paths.len()
             ));
         }
     }
-    let verify_progress =
-        CountAndByteProgress::new("update.verify", "update.repair.download", opts.verbose);
-    let verify_session = verify_progress.start(
-        ProgressLane::INTEGRITY_VERIFY,
-        ProgressLane::INTEGRITY_DOWNLOAD,
-    );
     let summary = run_integrity_pool(
         content_plan,
         selection,
@@ -96,20 +90,19 @@ pub(super) async fn verify_updated_install(
         false,
         std::mem::take(&mut vfs_plan.tasks),
         Some(task_pool_runner),
-        verify_session.sender(),
+        opts.progress.clone(),
     )
     .await?;
-    verify_session.finish();
-    verify_progress.finish();
 
-    ui::print_info(format!(
+    opts.events.info(format!(
         "Verification summary: verified={} issues={} repaired_downloads={}",
         summary.verified_files,
         summary.issues.len(),
         summary.downloaded_files
     ));
     for issue in summary.issues.iter().take(20) {
-        ui::print_warning(format!("{} {:?}", issue.path, issue.kind));
+        opts.events
+            .warning(format!("{} {:?}", issue.path, issue.kind));
     }
     let remaining_non_metadata = summary
         .issues
@@ -148,26 +141,18 @@ fn run_extra_tasks_without_integrity(
         return Ok(());
     }
 
-    let progress = CountAndByteProgress::new(
-        "update.vfs-sync.verify",
-        "update.vfs-sync.download",
-        opts.verbose,
-    );
     let verify_lane = ProgressLane::VFS_VERIFY;
     let download_lane = ProgressLane::VFS_DOWNLOAD;
-    let progress_session = progress.start(verify_lane, download_lane);
-    let task_progress = TaskProgress::new(progress_session.sender())
+    let task_progress = TaskProgress::new(opts.progress.clone())
         .with_verify(verify_lane, extra_tasks.len())
         .with_download(download_lane);
     let result = task_pool_runner
         .run_install_graph(
-            griffr_runtime::task_pool::TaskGraph::from_tasks(extra_tasks),
+            crate::task_pool::TaskGraph::from_tasks(extra_tasks),
             task_progress,
             install_path,
         )
         .context("Failed to run extra DAG tasks during deferred verification")?;
-    progress_session.finish();
-    progress.finish();
 
     let mut failures = result
         .outcomes

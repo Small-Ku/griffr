@@ -38,43 +38,35 @@ struct LocalReport {
 
 impl LocalReport {
     fn from_install(local: &LocalInstall) -> Self {
-        let (backend, metadata, appcode, region, channel, sub_channel, basis) =
-            if let Some(config) = local.hypergryph_config() {
-                (
-                    "hypergryph",
-                    config.path.display().to_string(),
-                    config.appcode().map(str::to_owned),
-                    config.region().map(str::to_owned),
-                    config.channel().map(str::to_owned),
-                    config.sub_channel().map(str::to_owned),
-                    None,
-                )
-            } else {
-                let yostar = local
-                    .yostar_metadata()
-                    .expect("local metadata backend is known");
-                (
-                    "yostar",
-                    yostar.config_path.display().to_string(),
-                    None,
-                    Some(yostar.region().to_string()),
-                    None,
-                    None,
-                    Some(yostar.basis().to_string()),
-                )
-            };
+        let identity = griffr_runtime::LocalInstallInfo::from_install(local);
+        let (metadata, appcode, basis) = if let Some(config) = local.hypergryph_config() {
+            (
+                config.path.display().to_string(),
+                config.appcode().map(str::to_owned),
+                None,
+            )
+        } else {
+            let yostar = local
+                .yostar_metadata()
+                .expect("local metadata backend is known");
+            (
+                yostar.config_path.display().to_string(),
+                None,
+                Some(yostar.basis().to_string()),
+            )
+        };
         Self {
-            path: local.install_path.display().to_string(),
-            backend: backend.to_string(),
+            path: identity.path.display().to_string(),
+            backend: identity.backend,
             metadata,
             appcode,
-            region,
-            channel,
-            sub_channel,
-            version: local.version().map(str::to_owned),
+            region: identity.region,
+            channel: identity.channel,
+            sub_channel: identity.sub_channel,
+            version: identity.version,
             entry: local.entry().map(str::to_owned),
             basis,
-            known_game: local.game_id.as_ref().map(ToString::to_string),
+            known_game: identity.game,
             known_region: local.region_id.map(|region| region.to_string()),
             known_channel: local
                 .channel_id
@@ -196,60 +188,6 @@ fn optional_row(key: &str, value: Option<&str>) -> (String, String) {
     row(key, value.unwrap_or_default())
 }
 
-fn launch_state(local: &LocalInstall) -> griffr_core::LaunchState {
-    use griffr_core::LaunchRecovery;
-    use griffr_runtime::{InstallChangeKind, PatchRecoveryState};
-    let available_install_bytes = griffr_runtime::available_space(&local.install_path)
-        .ok()
-        .flatten();
-    let (recovery, pending_target) = match griffr_runtime::read_install_change(&local.install_path)
-    {
-        Ok(None) => (LaunchRecovery::None, None),
-        Ok(Some(change)) => {
-            let matching_target = local
-                .game_id
-                .clone()
-                .zip(local.region_id)
-                .and_then(|(game, region)| {
-                    griffr_core::GameTarget::from_detected(game, region, local.channel_id.clone())
-                        .ok()
-                })
-                .is_some_and(|target| change.matches_install(&target));
-            let recovery = if !matching_target {
-                LaunchRecovery::NeedsAttention
-            } else {
-                match change.kind {
-                    InstallChangeKind::Repair => LaunchRecovery::ResumeRepair,
-                    InstallChangeKind::Install => LaunchRecovery::NeedsAttention,
-                    InstallChangeKind::Update => {
-                        match griffr_runtime::get_patch_recovery_state(&local.install_path, None) {
-                            Ok(
-                                PatchRecoveryState::ExtractedReady
-                                | PatchRecoveryState::DeletePending,
-                            ) => LaunchRecovery::ResumePatch,
-                            Ok(
-                                PatchRecoveryState::Idle
-                                | PatchRecoveryState::ArchiveReady { .. }
-                                | PatchRecoveryState::ExtractedMissing { .. },
-                            ) => LaunchRecovery::ResumeUpdate,
-                            Ok(PatchRecoveryState::Inconsistent { .. }) | Err(_) => {
-                                LaunchRecovery::NeedsAttention
-                            }
-                        }
-                    }
-                }
-            };
-            (recovery, Some(change.target_version))
-        }
-        Err(_) => (LaunchRecovery::NeedsAttention, None),
-    };
-    griffr_core::LaunchState {
-        recovery,
-        pending_target,
-        available_install_bytes,
-    }
-}
-
 pub async fn show(
     path: Option<PathBuf>,
     game: Option<String>,
@@ -284,7 +222,9 @@ pub async fn show(
     let local = local_install.as_ref().map(LocalReport::from_install);
     let should_fetch_remote = !local_only && (!requested_by_path || remote_state || include_media);
     let launch_state = if opts.output == OutputFormat::Json && !should_fetch_remote {
-        local_install.as_ref().map(launch_state)
+        local_install
+            .as_ref()
+            .map(griffr_runtime::compute_launch_state)
     } else {
         None
     };

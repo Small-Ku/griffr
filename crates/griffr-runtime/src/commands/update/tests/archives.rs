@@ -106,7 +106,7 @@ fn start_test_http_channel(
 async fn download_and_extract_archives_recovers_partial_part_on_rerun() {
     let tmp = tempdir().unwrap();
     let install_path = tmp.path().join("install");
-    let download_dir = griffr_runtime::griffr_archives_path(&install_path);
+    let download_dir = crate::griffr_archives_path(&install_path);
     std::fs::create_dir_all(&download_dir).unwrap();
     std::fs::create_dir_all(&install_path).unwrap();
 
@@ -157,13 +157,13 @@ async fn download_and_extract_archives_recovers_partial_part_on_rerun() {
     let opts = test_global_options();
 
     let pool_cfg = TaskPoolConfig::with_progress_buffers(
-        opts.extraction_progress_buffer_bytes,
-        opts.download_progress_buffer_bytes,
+        opts.task_pool.extraction_progress_buffer_bytes,
+        opts.task_pool.download_progress_buffer_bytes,
     );
     let mut pool_runner = TaskPoolRunner::new(pool_cfg).unwrap();
-    let marker = griffr_runtime::InstallChangeState::new(
-        griffr_runtime::InstallChangeKind::Update,
-        griffr_runtime::InstallChangeSource::PatchArchive,
+    let marker = crate::InstallChangeState::new(
+        crate::InstallChangeKind::Update,
+        crate::InstallChangeSource::PatchArchive,
         griffr_core::GameTarget::hypergryph(
             griffr_core::GameId::ENDFIELD,
             griffr_core::RegionId::Cn,
@@ -176,15 +176,15 @@ async fn download_and_extract_archives_recovers_partial_part_on_rerun() {
         Vec::new(),
         false,
     );
-    griffr_runtime::start_install_change(&install_path, &marker).unwrap();
+    crate::start_install_change(&install_path, &marker).unwrap();
     let result = download_and_extract_archives(
         &archives,
         &install_path,
         "patch",
         false,
         None,
-        &griffr_runtime::PatchApplyOptions::default(),
-        griffr_runtime::task_pool::archive_expected_files(Vec::new()),
+        &crate::PatchApplyOptions::default(),
+        crate::task_pool::archive_expected_files(Vec::new()),
         Vec::new(),
         &[],
         false,
@@ -252,14 +252,14 @@ async fn download_and_extract_archives_applies_delete_files_manifest() {
 
     let opts = test_global_options();
     let pool_cfg = TaskPoolConfig::with_progress_buffers(
-        opts.extraction_progress_buffer_bytes,
-        opts.download_progress_buffer_bytes,
+        opts.task_pool.extraction_progress_buffer_bytes,
+        opts.task_pool.download_progress_buffer_bytes,
     );
     let mut pool_runner = TaskPoolRunner::new(pool_cfg).unwrap();
 
-    let marker = griffr_runtime::InstallChangeState::new(
-        griffr_runtime::InstallChangeKind::Update,
-        griffr_runtime::InstallChangeSource::PatchArchive,
+    let marker = crate::InstallChangeState::new(
+        crate::InstallChangeKind::Update,
+        crate::InstallChangeSource::PatchArchive,
         griffr_core::GameTarget::hypergryph(
             griffr_core::GameId::ENDFIELD,
             griffr_core::RegionId::Cn,
@@ -272,15 +272,15 @@ async fn download_and_extract_archives_applies_delete_files_manifest() {
         Vec::new(),
         false,
     );
-    griffr_runtime::start_install_change(&install_path, &marker).unwrap();
+    crate::start_install_change(&install_path, &marker).unwrap();
     let result = download_and_extract_archives(
         &archives,
         &install_path,
         "patch",
         false,
         None,
-        &griffr_runtime::PatchApplyOptions::default(),
-        griffr_runtime::task_pool::archive_expected_files(Vec::new()),
+        &crate::PatchApplyOptions::default(),
+        crate::task_pool::archive_expected_files(Vec::new()),
         Vec::new(),
         &[],
         false,
@@ -309,7 +309,7 @@ async fn download_and_extract_archives_applies_delete_files_manifest() {
 fn patch_delete_list_reads_only_control_ranges() {
     let temp = tempdir().unwrap();
     let install = temp.path().join("install");
-    let cache = griffr_runtime::griffr_archives_path(&install);
+    let cache = crate::griffr_archives_path(&install);
     std::fs::create_dir_all(&cache).unwrap();
     let part_name = "patch.zip.001";
     // A control read must not verify, overwrite or remove a retained volume.
@@ -373,9 +373,7 @@ fn patch_delete_list_reads_only_control_ranges() {
 
 #[test]
 fn missing_persistent_copy_source_falls_back_to_network() {
-    use griffr_runtime::task_pool::{
-        FileEnsureTask, Task, TaskOutcome, TaskProgress, TransferClass,
-    };
+    use crate::task_pool::{FileEnsureTask, Task, TaskOutcome, TaskProgress, TransferClass};
 
     let tmp = tempdir().unwrap();
     let bytes = b"persistent-resource";
@@ -390,9 +388,9 @@ fn missing_persistent_copy_source_falls_back_to_network() {
             vec![Task::ensure_file(FileEnsureTask {
                 dest: dest.clone(),
                 logical_path: "VFS/resource.bin".into(),
-                expected_hash: griffr_runtime::ContentHash::from(griffr_core::to_hex(
-                    &md5::Md5::digest(bytes),
-                )),
+                expected_hash: crate::ContentHash::from(griffr_core::to_hex(&md5::Md5::digest(
+                    bytes,
+                ))),
                 expected_size: bytes.len() as u64,
                 source_candidates: vec![tmp.path().join("StreamingAssets/VFS/resource.bin")],
                 download_url: Some(format!("{url}/resource.bin")),
@@ -403,7 +401,7 @@ fn missing_persistent_copy_source_falls_back_to_network() {
                 transfer_class: TransferClass::Vfs,
                 archive_repair: None,
             })],
-            TaskProgress::new(griffr_runtime::ProgressSender::disabled()),
+            TaskProgress::new(crate::ProgressSender::disabled()),
         )
         .unwrap();
     stop.store(true, Ordering::Release);
@@ -424,7 +422,7 @@ fn missing_persistent_copy_source_falls_back_to_network() {
 
 #[test]
 fn patch_range_transfer_tracks_remaining_payloads() {
-    use griffr_runtime::task_pool::{
+    use crate::task_pool::{
         ArchivePart, ArchiveRetention, ArchiveSource, Task, TaskOutcome, TaskProgress,
     };
 
@@ -469,7 +467,7 @@ fn patch_range_transfer_tracks_remaining_payloads() {
     let mut full_transfer = None;
     for (slots, present) in [(1, 0), (1, 48), (4, 0), (4, 48)] {
         let root = tmp.path().join(format!("case-{slots}-{present}"));
-        let cache = griffr_runtime::griffr_archives_path(&root);
+        let cache = crate::griffr_archives_path(&root);
         std::fs::create_dir_all(root.join("VFS")).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(root.join("game_files"), b"committed baseline").unwrap();
@@ -488,7 +486,7 @@ fn patch_range_transfer_tracks_remaining_payloads() {
         let result = runner
             .run_batch(
                 vec![Task::OpenArchive {
-                    action: griffr_runtime::task_pool::ArchiveAction::Extract,
+                    action: crate::task_pool::ArchiveAction::Extract,
                     base_name: "patch".into(),
                     source: ArchiveSource::Remote(vec![ArchivePart {
                         sequence: 1,
@@ -502,12 +500,12 @@ fn patch_range_transfer_tracks_remaining_payloads() {
                     retention: ArchiveRetention::Ephemeral,
                     password: None,
                     patch_options: Default::default(),
-                    expected_files: griffr_runtime::task_pool::archive_expected_files(Vec::new()),
+                    expected_files: crate::task_pool::archive_expected_files(Vec::new()),
                     excluded_commit_paths: Arc::new(
                         crate::commands::archive_graph::protected_archive_paths(),
                     ),
                 }],
-                TaskProgress::new(griffr_runtime::ProgressSender::disabled()),
+                TaskProgress::new(crate::ProgressSender::disabled()),
             )
             .unwrap();
         let elapsed = start.elapsed();

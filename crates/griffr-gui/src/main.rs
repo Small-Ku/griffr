@@ -11,8 +11,8 @@ mod view;
 use griffr_core::{LauncherEvent, UpdatePreview};
 use griffr_gui::{
     client::{
-        fixture_paths, Action, Client, InspectProgress, InspectionReporter, Local, Primary,
-        Snapshot,
+        fixture_paths, Action, Client, InspectProgress, InspectionReporter, Local, LocalDisplay,
+        Primary, Snapshot,
     },
     library,
     presentation::{apply_progress, LaneView},
@@ -45,9 +45,7 @@ impl Drop for ActiveJobGuard {
 }
 
 fn main() {
-    CLIENT
-        .set(Client::from_args().expect("Locate sibling CLI"))
-        .unwrap();
+    CLIENT.set(Client::from_args()).unwrap();
     let window = WindowConfig::new(app)
         .with_title("Griffr")
         .with_size(1164., 648.)
@@ -86,6 +84,15 @@ struct RemovedEntry {
     last_group: Option<String>,
 }
 #[derive(Clone, Default)]
+enum NewsState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Vec<griffr_runtime::NewsSection>),
+    Unavailable(String),
+}
+
+#[derive(Clone, Default)]
 struct Model {
     paths: Vec<PathBuf>,
     media: HashMap<PathBuf, PathBuf>,
@@ -109,6 +116,8 @@ struct Model {
     latest_plan: Option<UpdatePreview>,
     integrity: Option<(usize, bool)>,
     error: Option<String>,
+    news: NewsState,
+    news_tab: usize,
     log: Option<String>,
     preferences: library::Preferences,
     removed_entries: Vec<RemovedEntry>,
@@ -276,7 +285,7 @@ impl Model {
     }
     fn install_snapshot(&mut self, s: Snapshot) {
         let path = s.local.path.clone();
-        let title = if s.local.known_game.as_deref() == Some("endfield") {
+        let title = if s.local.game.as_deref() == Some("endfield") {
             "Endfield".into()
         } else {
             s.local.title()
@@ -335,6 +344,8 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
         let mut m = model.write();
         m.inspection_generation = m.inspection_generation.wrapping_add(1);
         m.checking = true;
+        m.news = NewsState::Loading;
+        m.news_tab = 0;
         m.checking_local = None;
         m.launch_checked = false;
         m.update_checked = false;
@@ -358,6 +369,7 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
     };
     let (reporter, receiver) = InspectionReporter::channel();
     let (media_sender, media_receiver) = async_channel::bounded(1);
+    let (news_sender, news_receiver) = async_channel::bounded(1);
     let source = client().clone();
     std::thread::spawn(move || {
         let result = source.inspect_progress(&path, &token, &reporter);
@@ -365,8 +377,30 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
         reporter.complete(result);
         if !token.load(Ordering::Acquire) {
             if let Some(local) = local {
+                {
+                    let news_source = source.clone();
+                    let news_local = local.clone();
+                    let news_token = token.clone();
+                    std::thread::spawn(move || {
+                        let sections = news_source.news(&news_local);
+                        if !news_token.load(Ordering::Acquire) {
+                            let _ = news_sender.send_blocking((news_local.path, sections));
+                        }
+                    });
+                }
                 let image = source.background(&local);
                 let _ = media_sender.send_blocking((local.path, image));
+            }
+        }
+    });
+    spawn_in_window(async move {
+        if let Ok((path, sections)) = news_receiver.recv().await {
+            let mut m = model.write();
+            if m.accepts_inspection(generation) && m.selected.as_ref() == Some(&path) {
+                m.news = match sections {
+                    Ok(sections) => NewsState::Ready(sections),
+                    Err(err) => NewsState::Unavailable(err),
+                };
             }
         }
     });
@@ -385,7 +419,10 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
                     m.checking_local = None;
                     match result {
                         Ok(s) => m.install_snapshot(*s),
-                        Err(e) => m.error = Some(e),
+                        Err(e) => {
+                            m.news = NewsState::Idle;
+                            m.error = Some(e);
+                        }
                     }
                     return;
                 }
@@ -544,10 +581,7 @@ mod tests {
                 channel: None,
                 sub_channel: None,
                 version: Some("1".into()),
-                known_game: None,
-                known_region: None,
-                known_channel: None,
-                known_sub_channel: None,
+                game: None,
             },
             update: Err("offline".into()),
             preflight: Ok(()),

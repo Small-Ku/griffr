@@ -162,6 +162,31 @@ fn maximize_at_client(hwnd: HWND, point: POINT) -> bool {
     )
 }
 
+pub(super) fn open_external_url(url: &str) {
+    let Some(safe) = griffr_runtime::safe_external_url(url) else {
+        return;
+    };
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(&safe)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let verb: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -511,3 +511,106 @@ impl ArchiveProgress {
 
 #[cfg(test)]
 mod tests;
+
+/// Renders progress lanes emitted by a griffr_runtime operation into CLI bars.
+pub struct LaneProgress {
+    sender: Option<ProgressSender>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LaneProgress {
+    pub fn count_and_byte(count_label: &str, byte_label: &str, verbose: bool) -> Self {
+        Self::spawn(vec![
+            ProgressRoute {
+                lane: ProgressLane::INTEGRITY_VERIFY,
+                unit: ProgressUnit::Items,
+                bar: StepProgress::new(count_label, verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::INTEGRITY_DOWNLOAD,
+                unit: ProgressUnit::Bytes,
+                bar: StepProgress::new(byte_label, verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::ARCHIVE_VERIFY,
+                unit: ProgressUnit::Items,
+                bar: StepProgress::new(format!("{count_label}.archive-verify"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::ARCHIVE_DOWNLOAD,
+                unit: ProgressUnit::Bytes,
+                bar: StepProgress::new(format!("{byte_label}.archive-download"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::ARCHIVE_EXTRACT,
+                unit: ProgressUnit::Bytes,
+                bar: StepProgress::new(format!("{byte_label}.archive-extract"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::ARCHIVE_COMMIT,
+                unit: ProgressUnit::Items,
+                bar: StepProgress::new(format!("{count_label}.archive-commit"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::ARCHIVE_PATCH,
+                unit: ProgressUnit::Items,
+                bar: StepProgress::new(format!("{count_label}.archive-patch"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::ARCHIVE_DELETE,
+                unit: ProgressUnit::Items,
+                bar: StepProgress::new(format!("{count_label}.archive-delete"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::FILE_ENSURE_VERIFY,
+                unit: ProgressUnit::Items,
+                bar: StepProgress::new(format!("{count_label}.ensure"), verbose),
+            },
+            ProgressRoute {
+                lane: ProgressLane::FILE_ENSURE_DOWNLOAD,
+                unit: ProgressUnit::Bytes,
+                bar: StepProgress::new(format!("{byte_label}.ensure"), verbose),
+            },
+        ])
+    }
+
+    fn spawn(routes: Vec<ProgressRoute>) -> Self {
+        let (sender, receiver) = ProgressSender::channel();
+        let worker = std::thread::spawn(move || render_lane_routes(receiver, routes));
+        Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        }
+    }
+
+    pub fn sender(&self) -> ProgressSender {
+        self.sender
+            .as_ref()
+            .expect("lane progress already finished")
+            .clone()
+    }
+
+    pub fn finish(mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn render_lane_routes(receiver: ProgressReceiver, routes: Vec<ProgressRoute>) {
+    while let Some(update) = receiver.recv() {
+        let lane = match &update {
+            ProgressUpdate::Started { lane, .. }
+            | ProgressUpdate::Advanced { lane, .. }
+            | ProgressUpdate::Finished { lane }
+            | ProgressUpdate::Failed { lane, .. } => *lane,
+        };
+        crate::launcher_events::emit(griffr_core::LauncherEvent::Progress {
+            update: update.clone(),
+        });
+        for route in routes.iter().filter(|route| route.lane == lane) {
+            apply_update(route, update.clone());
+        }
+    }
+}

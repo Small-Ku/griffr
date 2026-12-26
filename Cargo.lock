@@ -2362,10 +2362,15 @@ dependencies = [
 name = "griffr-gui"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "async-channel",
+ "compio",
  "dirs",
  "freya",
+ "futures-util",
  "griffr-core",
+ "griffr-hypergryph-api",
+ "griffr-runtime",
  "md5-many",
  "serde",
  "serde_json",
@@ -2394,6 +2399,7 @@ dependencies = [
 name = "griffr-runtime"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "chrono",
  "compio",
@@ -2410,9 +2416,11 @@ dependencies = [
  "rapidhash",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+ "url",
  "windows-sys 0.59.0",
  "zip",
  "zstd",

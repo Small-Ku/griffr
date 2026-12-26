@@ -1,47 +1,46 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use griffr_core::BackendKind;
-use griffr_hypergryph_api::client::ApiClient;
-use griffr_hypergryph_api::types::GetLatestGameResponse;
-use griffr_hypergryph_api::InstallTarget;
-use griffr_runtime::task_pool::{archive_expected_files, TaskPoolRunner};
-use griffr_runtime::{
+use crate::task_pool::{archive_expected_files, TaskPoolRunner};
+use crate::{
     estimate_content_delta, finish_install_change, patch_group_beats_manifest_sources,
     plan_vfs_tasks, read_install_change, read_local_game_files, resolve_staged_patch_recovery_dir,
     select_archive_package, start_install_change, streaming_assets_path, ArchivePackageKind,
     ContentPlan, GameManifestSnapshot, InstallChangeKind, InstallChangeSource, InstallChangeStart,
     InstallChangeState, IntegritySelection, VfsFilePlanOptions, VfsTaskPlan,
 };
+use anyhow::{Context, Result};
+use griffr_core::BackendKind;
+use griffr_hypergryph_api::client::ApiClient;
+use griffr_hypergryph_api::types::GetLatestGameResponse;
+use griffr_hypergryph_api::InstallTarget;
 
 use super::*;
-use crate::ui;
-use crate::GlobalOptions;
-use griffr_runtime::detect_local_install;
+use crate::commands::OperationContext as GlobalOptions;
+use crate::detect_local_install;
 
 pub(super) async fn update_internal(
     api_client: Option<&ApiClient>,
     task_pool_runner: &mut TaskPoolRunner,
     path: PathBuf,
-    overrides: crate::InstallTargetOverrideArgs,
+    overrides: crate::commands::InstallTargetOverrideArgs,
     explicit_reuse_paths: Vec<PathBuf>,
     peer_reuse_paths: Vec<PathBuf>,
     force_copy: bool,
     use_predownload: bool,
-    patch_options: griffr_runtime::PatchApplyOptions,
+    patch_options: crate::PatchApplyOptions,
     predownload_dir_override: Option<PathBuf>,
     require_staged_predownload: bool,
     opts: GlobalOptions,
 ) -> Result<()> {
-    let root = griffr_runtime::resolve_install_path(&path).await?;
-    if !griffr_runtime::path_is_dir_or_err(&root).await? {
+    let root = crate::resolve_install_path(&path).await?;
+    if !crate::path_is_dir_or_err(&root).await? {
         anyhow::bail!("Install directory does not exist: {}", root.display());
     }
     let _write_lock = if opts.is_dry_run() {
         None
     } else {
-        Some(griffr_runtime::InstallWriteLock::acquire(&root).await?)
+        Some(crate::InstallWriteLock::acquire(&root).await?)
     };
     let mut local = detect_local_install(&root).await?;
     if local.backend() == BackendKind::Yostar {
@@ -74,11 +73,10 @@ pub(super) async fn update_internal(
     };
     let pending_change = read_install_change(&local.install_path)?;
     let mut resumed_pending_patch = false;
-    match griffr_runtime::get_patch_recovery_state(&local.install_path, None)? {
-        griffr_runtime::PatchRecoveryState::ExtractedReady
-        | griffr_runtime::PatchRecoveryState::DeletePending => {
+    match crate::get_patch_recovery_state(&local.install_path, None)? {
+        crate::PatchRecoveryState::ExtractedReady | crate::PatchRecoveryState::DeletePending => {
             if pending_change.is_none() {
-                ui::print_info(format!(
+                opts.events.info(format!(
                     "Found orphaned patch artifacts under {} without an install change marker; clearing leftovers...",
                     local.install_path.display()
                 ));
@@ -88,7 +86,7 @@ pub(super) async fn update_internal(
                         local.install_path.display()
                     ));
                 } else {
-                    griffr_runtime::discard_incomplete_patch_apply(&local.install_path)?;
+                    crate::discard_incomplete_patch_apply(&local.install_path)?;
                 }
             } else {
                 if opts.is_dry_run() {
@@ -108,14 +106,14 @@ pub(super) async fn update_internal(
                 resumed_pending_patch = true;
             }
         }
-        griffr_runtime::PatchRecoveryState::ExtractedMissing { missing } => {
+        crate::PatchRecoveryState::ExtractedMissing { missing } => {
             if require_staged_predownload {
-                ui::print_info(format!(
+                opts.events.info(format!(
                     "Pending extracted patch state is missing required data; replaying staged archives: {}",
                     missing.join(", ")
                 ));
             } else {
-                ui::print_info(format!(
+                opts.events.info(format!(
                     "Incomplete patch extraction will be rebuilt from the current update archives: {}",
                     missing.join(", ")
                 ));
@@ -125,11 +123,11 @@ pub(super) async fn update_internal(
                         local.install_path.display()
                     ));
                 } else {
-                    griffr_runtime::discard_incomplete_patch_apply(&local.install_path)?;
+                    crate::discard_incomplete_patch_apply(&local.install_path)?;
                 }
             }
         }
-        griffr_runtime::PatchRecoveryState::Inconsistent { reasons } => {
+        crate::PatchRecoveryState::Inconsistent { reasons } => {
             if !require_staged_predownload {
                 anyhow::bail!(
                     "Pending patch state under {} is inconsistent: {}",
@@ -137,16 +135,16 @@ pub(super) async fn update_internal(
                     reasons.join("; ")
                 );
             }
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Pending patch state is inconsistent; replaying staged archives: {}",
                 reasons.join("; ")
             ));
         }
-        griffr_runtime::PatchRecoveryState::ArchiveReady { .. }
-        | griffr_runtime::PatchRecoveryState::Idle => {}
+        crate::PatchRecoveryState::ArchiveReady { .. } | crate::PatchRecoveryState::Idle => {}
     }
     if resumed_pending_patch && require_staged_predownload && pending_change.is_none() {
-        ui::print_success("Pending staged predownload patch finished");
+        opts.events
+            .success("Pending staged predownload patch finished");
         return Ok(());
     }
 
@@ -225,7 +223,7 @@ pub(super) async fn update_internal(
                 current_version
             );
         }
-        ui::print_info(format!(
+        opts.events.info(format!(
             "Recovering staged predownload transition {} -> {} from {}",
             request_version,
             current_version,
@@ -238,7 +236,7 @@ pub(super) async fn update_internal(
 
     let reuse_roots = merge_reuse_paths(&explicit_reuse_paths, &peer_reuse_paths);
 
-    ui::print_phase(format!(
+    opts.events.phase(format!(
         "Updating {} (region={}, channel={}, sub-channel={}) at {}",
         game_id,
         region_id,
@@ -246,12 +244,12 @@ pub(super) async fn update_internal(
         channel_id.sub_channel(),
         local.install_path.display(),
     ));
-    ui::print_info(format!(
+    opts.events.info(format!(
         "Current version (config.ini): {} | Latest version: {}",
         current_version, version_info.version
     ));
     if opts.verbose {
-        ui::print_info(format!(
+        opts.events.info(format!(
             "Update API versions: request_version='{}' response.request_version='{}' target_version='{}'",
             package_request_version, version_info.request_version, version_info.version
         ));
@@ -272,7 +270,7 @@ pub(super) async fn update_internal(
             ));
             return Ok(());
         }
-        ui::print_phase(format!(
+        opts.events.phase(format!(
             "Checking unfinished {} target {}",
             state.kind, state.target_version
         ));
@@ -282,6 +280,7 @@ pub(super) async fn update_internal(
                 .context("Failed to fetch the unfinished update manifest snapshot")
         };
         let vfs_future = plan_update_vfs_tasks(
+            &opts,
             api_client,
             &install_target,
             &version_info,
@@ -324,7 +323,8 @@ pub(super) async fn update_internal(
             .await?;
         finish_install_change(&local.install_path, state)
             .context("Failed to remove the install change marker")?;
-        ui::print_success(format!("Unfinished {} target verified", state.kind));
+        opts.events
+            .success(format!("Unfinished {} target verified", state.kind));
         return Ok(());
     }
 
@@ -346,7 +346,7 @@ pub(super) async fn update_internal(
                 current_version
             );
         }
-        ui::print_success("Already up to date");
+        opts.events.success("Already up to date");
         return Ok(());
     }
 
@@ -354,7 +354,7 @@ pub(super) async fn update_internal(
         current_version != state.target_version && version_info.version != state.target_version
     });
     if force_full_for_mixed_recovery {
-        ui::print_warning(format!(
+        opts.events.warning(format!(
             "Unfinished target {} was superseded by {} while config.ini still reports {}. Use the full package or manifest-driven reuse so progress does not depend on obsolete patch bases.",
             pending_change
                 .as_ref()
@@ -367,8 +367,8 @@ pub(super) async fn update_internal(
     let current_manifest = match read_local_game_files(&local.install_path).await {
         Ok(manifest) => manifest,
         Err(error) => {
-            if opts.output != crate::OutputFormat::Json {
-                ui::print_warning(format!(
+            if !opts.structured_report {
+                opts.events.warning(format!(
                     "Local game_files metadata is unavailable ({error}); falling back to an archive update."
                 ));
             }
@@ -381,6 +381,7 @@ pub(super) async fn update_internal(
             .context("Failed to fetch the update manifest snapshot")
     };
     let vfs_future = plan_update_vfs_tasks(
+        &opts,
         api_client,
         &install_target,
         &version_info,
@@ -403,7 +404,7 @@ pub(super) async fn update_internal(
                 .streaming_assets_root
                 .strip_prefix(&local.install_path)
                 .context("Resource baseline is outside the installation")?;
-            let expand = |files: &[griffr_runtime::ManagedResourceFile]| {
+            let expand = |files: &[crate::ManagedResourceFile]| {
                 files
                     .iter()
                     .map(|file| griffr_hypergryph_api::GameFileEntry {
@@ -413,8 +414,7 @@ pub(super) async fn update_internal(
                     })
                     .collect::<Vec<_>>()
             };
-            let previous =
-                griffr_runtime::read_resource_baseline_files(&local.install_path).await?;
+            let previous = crate::read_resource_baseline_files(&local.install_path).await?;
             (expand(&previous), expand(&vfs_plan.managed_files))
         } else {
             (Vec::new(), Vec::new())
@@ -465,28 +465,28 @@ pub(super) async fn update_internal(
         };
 
     if use_manifest_update {
-        ui::print_info(format!(
+        opts.events.info(format!(
             "Using target-manifest update with {} optional reuse source(s); patch/full archives are delivery providers rather than the update identity.",
             reuse_roots.len()
         ));
     } else {
         if patch_group_selected {
             if let Some(delta) = manifest_delta {
-                ui::print_info(format!(
+                opts.events.info(format!(
                     "Selected official patch as a group delivery candidate: declared patch transfer is smaller than the {} changed-file / {} direct-byte manifest upper bound.",
                     delta.changed_files,
                     delta.direct_bytes
                 ));
             }
         }
-        ui::print_info(describe_update_package_selection(
+        opts.events.info(describe_update_package_selection(
             &version_info,
             Some(&package_request_version),
             package_kind,
             opts.force_full_package || force_full_for_mixed_recovery,
         ));
-        if !reuse_roots.is_empty() && opts.output != crate::OutputFormat::Json {
-            ui::print_info(format!(
+        if !reuse_roots.is_empty() && !opts.structured_report {
+            opts.events.info(format!(
                 "Keeping {} compatible source install(s) for VFS and post-update repair fallbacks.",
                 reuse_roots.len()
             ));
@@ -501,7 +501,7 @@ pub(super) async fn update_internal(
     }
     if let Some(stage_dir) = predownload_stage_dir.as_ref() {
         if use_predownload {
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Predownload stage dir: {}{}",
                 stage_dir.display(),
                 if require_staged_predownload {
@@ -524,18 +524,15 @@ pub(super) async fn update_internal(
         let declared_transfer_bytes = if use_manifest_update {
             manifest_delta.map(|delta| delta.direct_bytes)
         } else {
-            griffr_runtime::selected_archive_download(&version_info, package_kind)
-                .map(|a| a.total_size)
+            crate::selected_archive_download(&version_info, package_kind).map(|a| a.total_size)
         };
-        crate::launcher_events::emit(griffr_core::LauncherEvent::UpdatePlan {
+        opts.events.emit(griffr_core::LauncherEvent::UpdatePlan {
             plan: griffr_core::UpdatePreview {
                 from_version: package_request_version.clone(),
                 target_version: version_info.version.clone(),
                 delivery,
                 declared_transfer_bytes,
-                available_install_bytes: griffr_runtime::available_space(&local.install_path)
-                    .ok()
-                    .flatten(),
+                available_install_bytes: crate::available_space(&local.install_path).ok().flatten(),
             },
         });
         for line in build_update_dry_run_plan(
@@ -625,21 +622,21 @@ pub(super) async fn update_internal(
         if !opts.skip_verify {
             patch_options.closure_paths = content_plan
                 .planned_files()
-                .filter(|file| file.domain != griffr_runtime::ContentDomain::LauncherMetadata)
+                .filter(|file| file.domain != crate::ContentDomain::LauncherMetadata)
                 .filter_map(|file| file.physical_path.strip_prefix(&local.install_path).ok())
-                .map(|relative| griffr_runtime::normalize_logical_path(&relative.to_string_lossy()))
+                .map(|relative| crate::normalize_logical_path(&relative.to_string_lossy()))
                 .collect();
         }
     }
 
     match start_install_change(&local.install_path, &change_state)? {
         InstallChangeStart::New => {}
-        InstallChangeStart::Resume => ui::print_info(format!(
+        InstallChangeStart::Resume => opts.events.info(format!(
             "Resuming unfinished update {} -> {}",
             change_state.from_version.as_deref().unwrap_or("unknown"),
             change_state.target_version
         )),
-        InstallChangeStart::Advance => ui::print_info(format!(
+        InstallChangeStart::Advance => opts.events.info(format!(
             "Advancing unfinished change to update {} -> {}",
             change_state.from_version.as_deref().unwrap_or("unknown"),
             change_state.target_version
@@ -662,16 +659,14 @@ pub(super) async fn update_internal(
             .filter(|patch| !patch.patches.is_empty())
         {
             let deletes = read_patch_delete_paths(patch, &local.install_path, task_pool_runner)?;
-            let count =
-                griffr_runtime::task_pool::apply_update_delete_paths(&content_plan, deletes)
-                    .await?;
+            let count = crate::task_pool::apply_update_delete_paths(&content_plan, deletes).await?;
             opts.verbose(format!("Applied {count} official delete paths"));
         }
     }
 
     let mut archive_result = ArchiveRunResult::default();
     if use_manifest_update {
-        ui::print_phase("Applying target-manifest update");
+        opts.events.phase("Applying target-manifest update");
         update_via_manifest(
             &local,
             &version_info,
@@ -792,9 +787,9 @@ pub(super) async fn update_internal(
             .await?;
         finish_install_change(&local.install_path, &change_state)
             .context("Failed to remove the install change marker")?;
-        ui::print_success("Update finished");
+        opts.events.success("Update finished");
     } else {
-        ui::print_warning(format!(
+        opts.events.warning(format!(
             "Update payload finished, but launcher metadata and the change marker were kept because verification was skipped. Run `griffr verify --path \"{}\" --repair` before launch.",
             local.install_path.display()
         ));
@@ -813,6 +808,7 @@ fn merge_reuse_paths(explicit: &[PathBuf], peers: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 async fn plan_update_vfs_tasks(
+    opts: &crate::commands::OperationContext,
     api_client: &ApiClient,
     install_target: &InstallTarget,
     version_info: &GetLatestGameResponse,
@@ -825,8 +821,9 @@ async fn plan_update_vfs_tasks(
         return Ok(VfsTaskPlan::default());
     }
 
-    ui::print_phase("Planning VFS resources for the update DAG");
-    ui::print_info(
+    opts.events
+        .phase("Planning VFS resources for the update DAG");
+    opts.events.info(
         "VFS scope: StreamingAssets index-full (Persistent VFS setup is a separate command).",
     );
     let streaming_assets = streaming_assets_path(&install_path.join(&install_target.data_root));
@@ -856,13 +853,13 @@ async fn plan_update_vfs_tasks(
 
 pub async fn update(
     paths: Vec<PathBuf>,
-    overrides: crate::InstallTargetOverrideArgs,
+    overrides: crate::commands::InstallTargetOverrideArgs,
     reuse_paths: Vec<PathBuf>,
     force_copy: bool,
     stage_dir: Option<PathBuf>,
     require_staged: bool,
-    batch: crate::BatchArgs,
-    patch_options: griffr_runtime::PatchApplyOptions,
+    batch: crate::commands::BatchArgs,
+    patch_options: crate::PatchApplyOptions,
     opts: GlobalOptions,
 ) -> Result<()> {
     crate::commands::batch::validate_batch_options(batch)?;
@@ -914,14 +911,12 @@ pub async fn update(
         };
         explicit_reuse.shrink_to_fit();
 
-        let mut volume_keys = vec![griffr_runtime::task_pool::storage_volume_key(
-            &install.install_path,
-        )];
+        let mut volume_keys = vec![crate::task_pool::storage_volume_key(&install.install_path)];
         volume_keys.extend(
             explicit_reuse
                 .iter()
                 .chain(&peer_reuse)
-                .map(griffr_runtime::task_pool::storage_volume_key),
+                .map(crate::task_pool::storage_volume_key),
         );
         volume_keys.extend(
             [
@@ -931,7 +926,7 @@ pub async fn update(
             ]
             .into_iter()
             .flatten()
-            .map(griffr_runtime::task_pool::storage_volume_key),
+            .map(crate::task_pool::storage_volume_key),
         );
         volume_keys.sort_unstable();
         volume_keys.dedup();
@@ -945,7 +940,7 @@ pub async fn update(
     }
 
     if suppressed_peer_reuse {
-        ui::print_warning(
+        opts.events.warning(
             "Concurrent target updates do not reuse from other selected targets while those targets may be changing",
         );
     }
@@ -959,7 +954,7 @@ pub async fn update(
     if batch.jobs == 1 {
         let mut task_pool_runner = TaskPoolRunner::new(opts.task_pool_config())?;
         for item in work {
-            let result = update_internal(
+            let result = Box::pin(update_internal(
                 api_client.as_ref(),
                 &mut task_pool_runner,
                 item.path.clone(),
@@ -972,7 +967,7 @@ pub async fn update(
                 stage_dir.clone(),
                 require_staged,
                 opts.clone(),
-            )
+            ))
             .await;
             if let Err(error) = result {
                 failures.push(crate::commands::batch::BatchFailure {
@@ -1007,7 +1002,7 @@ pub async fn update(
                     let path = item.path.clone();
                     let result = async {
                         let mut runner = runner_group.runner(runner_config)?;
-                        update_internal(
+                        Box::pin(update_internal(
                             api_client.as_ref(),
                             &mut runner,
                             item.path,
@@ -1020,7 +1015,7 @@ pub async fn update(
                             stage_dir,
                             require_staged,
                             opts,
-                        )
+                        ))
                         .await
                     }
                     .await;
@@ -1040,7 +1035,7 @@ pub async fn update(
         }
     }
 
-    crate::commands::batch::print_batch_summary("Update", installs.len(), &failures);
+    crate::commands::batch::print_batch_summary(&opts, "Update", installs.len(), &failures);
     if failures.is_empty() {
         Ok(())
     } else {

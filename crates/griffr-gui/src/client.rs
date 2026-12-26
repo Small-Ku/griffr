@@ -1,32 +1,22 @@
-//! Thin adapter for the existing CLI. No patch or launch implementation here.
-use griffr_core::{LaunchRecovery, LaunchState, LauncherEvent, LauncherEventRecord};
-use serde::{Deserialize, Serialize};
+//! In-process launcher client backed directly by `griffr-runtime` and provider APIs.
+use griffr_core::{LaunchRecovery, LaunchState, LauncherEvent};
+pub use griffr_runtime::LocalInstallInfo as Local;
+#[cfg(feature = "fixture")]
+use std::time::Instant;
 use std::{
-    ffi::OsString,
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Local {
-    pub path: PathBuf,
-    pub backend: String,
-    pub region: Option<String>,
-    pub channel: Option<String>,
-    pub sub_channel: Option<String>,
-    pub version: Option<String>,
-    pub known_game: Option<String>,
-    pub known_region: Option<String>,
-    pub known_channel: Option<String>,
-    pub known_sub_channel: Option<String>,
+pub trait LocalDisplay {
+    fn title(&self) -> String;
+    fn display_channel(&self) -> String;
+    fn identity(&self) -> String;
 }
-impl Local {
-    pub fn title(&self) -> String {
-        match self.known_game.as_deref() {
+impl LocalDisplay for Local {
+    fn title(&self) -> String {
+        match self.game.as_deref() {
             Some("arknights") => "Arknights".into(),
             Some("endfield") => "Arknights: Endfield".into(),
             Some(s) => s.to_owned(),
@@ -34,9 +24,9 @@ impl Local {
         }
     }
     /// Compact, truthful region/provider label for the launcher chrome.
-    pub fn display_channel(&self) -> String {
+    fn display_channel(&self) -> String {
         use griffr_core::ChannelId;
-        let region = match self.known_region.as_deref().or(self.region.as_deref()) {
+        let region = match self.region.as_deref() {
             Some("cn") => "CN",
             Some("sg") => "Global",
             Some("en") => "EN",
@@ -45,11 +35,8 @@ impl Local {
             Some(x) => x,
             None => "?",
         };
-        let channel = self.known_channel.as_deref().or(self.channel.as_deref());
-        let sub = self
-            .known_sub_channel
-            .as_deref()
-            .or(self.sub_channel.as_deref());
+        let channel = self.channel.as_deref();
+        let sub = self.sub_channel.as_deref();
         let provider = if self.backend == "yostar" {
             "YoStar"
         } else if sub == Some(ChannelId::EPIC.as_str()) {
@@ -72,13 +59,9 @@ impl Local {
         };
         format!("{region} · {provider}")
     }
-    pub fn identity(&self) -> String {
+    fn identity(&self) -> String {
         use griffr_core::ChannelId;
-        let region_id = self
-            .known_region
-            .as_deref()
-            .or(self.region.as_deref())
-            .unwrap_or("unknown");
+        let region_id = self.region.as_deref().unwrap_or("unknown");
         let region = match region_id {
             "cn" => "China",
             "sg" => "Global",
@@ -87,11 +70,8 @@ impl Local {
             "en" => "Global (YoStar)",
             other => other,
         };
-        let channel = self.known_channel.as_deref().or(self.channel.as_deref());
-        let sub_channel = self
-            .known_sub_channel
-            .as_deref()
-            .or(self.sub_channel.as_deref());
+        let channel = self.channel.as_deref();
+        let sub_channel = self.sub_channel.as_deref();
         match channel {
             Some(id) if id == ChannelId::BILIBILI.as_str() => {
                 format!("{region} / Bilibili ({id}/{})", sub_channel.unwrap_or("?"))
@@ -107,43 +87,11 @@ impl Local {
         }
     }
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Remote {
     pub version: String,
-    backend: String,
-    game: String,
-    region: String,
-    channel: String,
-    sub_channel: String,
 }
-impl Remote {
-    fn matches_local(&self, local: &Local) -> bool {
-        self.backend == local.backend
-            && local
-                .known_game
-                .as_ref()
-                .is_some_and(|game| *game == self.game)
-            && local
-                .known_region
-                .as_ref()
-                .is_none_or(|region| *region == self.region)
-            && local
-                .known_channel
-                .as_ref()
-                .is_none_or(|channel| *channel == self.channel)
-            && local
-                .known_sub_channel
-                .as_ref()
-                .is_none_or(|channel| *channel == self.sub_channel)
-    }
-}
-#[derive(Debug, Deserialize)]
-struct Report {
-    local: Option<Local>,
-    remote: Option<Remote>,
-    launch_state: Option<LaunchState>,
-    remote_error: Option<String>,
-}
+
 #[derive(Debug, Clone)]
 pub enum InspectProgress {
     Local(Box<Local>),
@@ -236,43 +184,25 @@ impl Action {
             Self::Repair => "Repair files",
         }
     }
-    pub fn args(self, path: &Path) -> Vec<OsString> {
-        let (cmd, dry_run) = match self {
-            Self::Launch => ("launch", false),
-            Self::LaunchPreflight => ("launch", true),
-            Self::UpdatePreview => ("update", true),
-            Self::VerifyPreview => ("verify", true),
-            Self::Update => ("update", false),
-            Self::Recover => ("recover", false),
-            Self::Verify | Self::Repair => ("verify", false),
-        };
-        let mut args = vec![cmd.into(), "--path".into(), path.as_os_str().to_owned()];
-        if dry_run {
-            args.push("--dry-run".into());
-        }
-        if matches!(self, Self::Repair) {
-            args.push("--repair".into());
-        }
-        args
-    }
-}
-fn info_args(path: &Path, remote: bool) -> Vec<OsString> {
-    vec![
-        "info".into(),
-        "--path".into(),
-        path.as_os_str().to_owned(),
-        if remote { "--remote" } else { "--local-only" }.into(),
-        "--output".into(),
-        "json".into(),
-    ]
 }
 
-#[derive(Debug, Clone)]
+fn runtime_block_on<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
+    let rt = compio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    Ok(rt.block_on(fut))
+}
+
+fn block_on<T>(fut: impl std::future::Future<Output = anyhow::Result<T>>) -> Result<T, String> {
+    runtime_block_on(fut)?.map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Debug, Clone, Default)]
 pub enum Client {
-    Cli(PathBuf),
+    #[default]
+    Native,
     #[cfg(any(test, feature = "fixture"))]
     Fixture(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>),
 }
+
 impl Client {
     #[cfg(any(test, feature = "fixture"))]
     pub fn fixture() -> Self {
@@ -288,28 +218,18 @@ impl Client {
             false
         }
     }
-    pub fn from_args() -> Result<Self, String> {
+    pub fn from_args() -> Self {
         #[cfg(feature = "fixture")]
         if std::env::args().any(|arg| arg == "--fixture") {
-            return Ok(Self::fixture());
+            return Self::fixture();
         }
-        Self::sibling()
+        Self::Native
     }
-    pub fn sibling() -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let path = exe.with_file_name(if cfg!(windows) {
-            "griffr.exe"
-        } else {
-            "griffr"
-        });
-        Ok(Self::Cli(path))
-    }
+
     pub fn inspect(&self, path: &Path) -> Result<Snapshot, String> {
         self.inspect_inner(path, &AtomicBool::new(false), |_| {})
     }
 
-    /// Local identity is published first. Independent launch and release queries
-    /// then run concurrently, and only their matching complete snapshot grants actions.
     #[cfg(feature = "gui")]
     pub fn inspect_progress(
         &self,
@@ -319,6 +239,7 @@ impl Client {
     ) -> Result<Snapshot, String> {
         self.inspect_inner(path, cancelled, |event| progress.send(event))
     }
+
     fn inspect_inner(
         &self,
         path: &Path,
@@ -342,7 +263,7 @@ impl Client {
                         if cancelled.load(Ordering::Acquire) {
                             return Err("Inspection superseded".into());
                         }
-                        thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                 }
                 progress(InspectProgress::LaunchChecked);
@@ -350,117 +271,75 @@ impl Client {
             }
             return result;
         }
-        let report = self.report_cancel(path, false, Some(cancelled))?;
-        let local = report.local.ok_or("No recognized install in CLI result")?;
-        let launch_state = report.launch_state;
-        progress(InspectProgress::Local(Box::new(local.clone())));
-        let exe = match self {
-            Self::Cli(exe) => exe,
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Fixture(_) => unreachable!(),
-        };
-        let (preflight, update) = thread::scope(|scope| {
-            let launch = scope.spawn(|| {
-                let result = run_cancellable(
-                    exe,
-                    &Action::LaunchPreflight.args(&local.path),
-                    Duration::from_secs(90),
-                    cancelled,
-                )
-                .map(|_| ());
-                progress(InspectProgress::LaunchChecked);
-                result
-            });
-            let result = self.report_cancel(&local.path, true, Some(cancelled));
-            progress(InspectProgress::UpdateChecked);
-            (
-                launch
-                    .join()
-                    .unwrap_or_else(|_| Err("Launch inspection failed".into())),
-                result,
-            )
-        });
         if cancelled.load(Ordering::Acquire) {
             return Err("Inspection superseded".into());
         }
-        let update = match update {
-            Err(e) => Err(e),
-            Ok(report) => {
-                if report.local.as_ref() != Some(&local) {
-                    return Err("Install changed during refresh; retry.".into());
+        let snap = block_on(griffr_runtime::inspect_local(path))?;
+        let local = snap.local;
+        let launch_state = snap.launch_state;
+        progress(InspectProgress::Local(Box::new(local.clone())));
+
+        let target = local.target();
+        let path_buf = local.path.clone();
+        let pool_cfg = griffr_runtime::task_pool::TaskPoolConfig::default();
+        let (preflight, remote) = runtime_block_on(async move {
+            let launch_fut = async {
+                griffr_runtime::prepare_launch(&path_buf, pool_cfg)
+                    .await
+                    .map(|_| ())
+            };
+            let remote_fut = async {
+                match target {
+                    Ok(target) => griffr_runtime::query_remote_release(&target).await,
+                    Err(e) => Err(e),
                 }
-                match report.remote {
-                    Some(remote) if remote.matches_local(&local) => Ok(remote),
-                    Some(_) => {
-                        return Err(
-                            "Remote game or channel does not match local install; retry.".into(),
-                        )
-                    }
-                    None => Err(report
-                        .remote_error
-                        .unwrap_or_else(|| "No remote version returned".into())),
-                }
+            };
+            futures_util::join!(launch_fut, remote_fut)
+        })?;
+        progress(InspectProgress::LaunchChecked);
+        progress(InspectProgress::UpdateChecked);
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Inspection superseded".into());
+        }
+
+        let preflight = preflight.map_err(|e| format!("{e:#}"));
+        let update = remote.map_err(|e| format!("{e:#}")).and_then(|remote| {
+            if !remote.matches_local(&local) {
+                return Err("Remote game or channel does not match local install; retry.".into());
             }
-        };
-        // Both read-only checks pertain to the same local state. The live
-        // action path independently rechecks identity and recovery before execution.
+            Ok(Remote {
+                version: remote.version,
+            })
+        });
         Ok(Snapshot {
             local,
             update,
             preflight,
-            launch_state,
+            launch_state: Some(launch_state),
         })
     }
+
     pub fn game_icon(&self, game: &str) -> Option<PathBuf> {
         if !matches!(game, "arknights" | "endfield") {
             return None;
         }
-        let (exe, cache, offline) = match self {
-            Self::Cli(exe) => (
-                exe.clone(),
-                dirs::cache_dir()?.join("griffr").join("launcher-icons"),
-                false,
-            ),
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Fixture(_) => (
-                PathBuf::from(std::env::var_os("GRIFFR_FIXTURE_ICON_CLI")?),
-                PathBuf::from(std::env::var_os("GRIFFR_FIXTURE_ICON_CACHE")?),
-                true,
-            ),
-        };
-        let mut args: Vec<OsString> = vec![
-            "debug".into(),
-            "get-game-icon".into(),
-            "--game".into(),
-            game.into(),
-            "--cache-dir".into(),
-            cache.as_os_str().to_owned(),
-        ];
-        if offline {
-            args.push("--offline".into());
-        }
-        let output = run(&exe, &args, Duration::from_secs(12)).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&output).ok()?;
-        if value.get("game")?.as_str() != Some(game) {
-            return None;
-        }
-        let path = PathBuf::from(value.get("cached_icon")?.as_str()?);
-        (path.parent() == Some(cache.as_path()) && path.is_file()).then_some(path)
+        let cache = crate::library::cache_dir()?.join("launcher-icons");
+        let game_id = griffr_core::GameId::new(game);
+        block_on(griffr_runtime::fetch_game_icon(&game_id, &cache, false)).ok()
     }
+
     pub fn background(&self, local: &Local) -> Option<PathBuf> {
         if local.backend != "hypergryph" {
             return None;
         }
-        let game = local.known_game.as_deref()?;
         #[cfg(any(test, feature = "fixture"))]
         if self.is_fixture() {
             let dir = PathBuf::from(std::env::var_os("GRIFFR_FIXTURE_MEDIA_DIR")?);
-            let data: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir.join(format!("{game}.json"))).ok()?)
-                    .ok()?;
+            let raw = std::fs::read(dir.join(format!("{}.json", local.game.as_deref()?))).ok()?;
+            let data: serde_json::Value = serde_json::from_slice(&raw).ok()?;
             let bg = data.get("background")?.get("main_bg_image")?;
             let digest = bg.get("md5")?.as_str()?;
-            let name = if game == "endfield" {
+            let name = if local.game.as_deref() == Some("endfield") {
                 "endfield.webp"
             } else {
                 "arknights.png"
@@ -468,65 +347,35 @@ impl Client {
             let path = dir.join(name);
             let bytes = std::fs::read(&path).ok()?;
             use md5::{Digest, Md5};
-            if griffr_core::to_hex(&Md5::digest(&bytes)) == digest {
-                return Some(path);
-            }
-            return None;
+            return (griffr_core::to_hex(&Md5::digest(&bytes)) == digest).then_some(path);
         }
-        let region = local.known_region.as_deref()?;
-        let channel = local.known_channel.as_deref()?;
-        let sub = local.known_sub_channel.as_deref()?;
-        let cache = dirs::cache_dir()?.join("griffr").join("launcher-media");
-        let args: Vec<OsString> = vec![
-            "debug".into(),
-            "get-media".into(),
-            "--game".into(),
-            game.into(),
-            "--region".into(),
-            region.into(),
-            "--channel".into(),
-            channel.into(),
-            "--sub-channel".into(),
-            sub.into(),
-            "--language".into(),
-            if region == "cn" { "zh-cn" } else { "en-us" }.into(),
-            "--background-cache".into(),
-            cache.as_os_str().to_owned(),
-        ];
-        let exe = match self {
-            Self::Cli(exe) => exe,
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Fixture(_) => return None,
-        };
-        let output = run(exe, &args, Duration::from_secs(45)).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&output).ok()?;
-        let path = PathBuf::from(value.get("cached_background")?.as_str()?);
-        (path.parent() == Some(cache.as_path()) && path.is_file()).then_some(path)
+        let cache = crate::library::cache_dir()?.join("launcher-media");
+        block_on(griffr_runtime::fetch_background_cache(local, &cache))
+            .ok()
+            .flatten()
     }
-    fn report(&self, path: &Path, remote: bool) -> Result<Report, String> {
-        self.report_cancel(path, remote, None)
+
+    pub fn news(&self, local: &Local) -> Result<Vec<griffr_runtime::NewsSection>, String> {
+        #[cfg(any(test, feature = "fixture"))]
+        if self.is_fixture() {
+            return Ok(vec![griffr_runtime::NewsSection {
+                tab_name: "公告".into(),
+                items: vec![griffr_runtime::NewsItem {
+                    id: "fixture".into(),
+                    text: "FIXTURE ONLY: 官方公告測試項目".into(),
+                    date_label: Some("2026-12-26".into()),
+                    url: Some("https://www.gryphline.com/".into()),
+                }],
+            }]);
+        }
+        block_on(griffr_runtime::fetch_news(local))
     }
-    fn report_cancel(
-        &self,
-        path: &Path,
-        remote: bool,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<Report, String> {
-        let exe = match self {
-            Self::Cli(exe) => exe,
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Fixture(_) => return Err("no fixture process".into()),
-        };
-        let args = info_args(path, remote);
-        let timeout = Duration::from_secs(45);
-        let stdout = if let Some(cancelled) = cancelled {
-            run_cancellable(exe, &args, timeout, cancelled)?
-        } else {
-            run(exe, &args, timeout)?
-        };
-        serde_json::from_str(&stdout)
-            .map_err(|e| format!("CLI did not return a valid info report: {e}"))
+
+    pub fn execute(&self, action: Action, path: &Path) -> Result<String, String> {
+        let snap = self.inspect(path)?;
+        self.execute_job(action, &snap, |_| {})
     }
+
     pub fn execute_job(
         &self,
         action: Action,
@@ -617,224 +466,144 @@ impl Client {
                 action.name()
             ));
         }
-        let exe = match self {
-            Self::Cli(exe) => exe,
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Fixture(_) => unreachable!(),
-        };
-        // Recheck exact registered install before any action. GUI state is not mutation authority.
-        let current = self.report(path, false)?;
-        if current.local.as_ref() != Some(&snapshot.local) {
+
+        // Recheck persisted identity and recovery state in-process before acting.
+        let current = block_on(griffr_runtime::inspect_local(path))?;
+        let current_local = current.local;
+        if current_local != snapshot.local {
             return Err("Install identity or version changed; refresh before acting.".into());
         }
         if (action.modifies_install() || action == Action::Launch)
-            && current
-                .launch_state
-                .as_ref()
-                .map(|s| (&s.recovery, &s.pending_target))
-                != snapshot
+            && (
+                current.launch_state.recovery,
+                &current.launch_state.pending_target,
+            ) != (
+                snapshot
                     .launch_state
                     .as_ref()
-                    .map(|s| (&s.recovery, &s.pending_target))
+                    .map(|s| s.recovery)
+                    .unwrap_or(LaunchRecovery::None),
+                &snapshot
+                    .launch_state
+                    .as_ref()
+                    .and_then(|s| s.pending_target.clone()),
+            )
         {
             return Err("Install recovery state changed; refresh before acting.".into());
         }
-        let events = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let events_path = events.path().join("progress.jsonl");
-        let mut args = action.args(path);
-        args.extend(["--events-out".into(), events_path.as_os_str().to_owned()]);
-        // No fixed timeout or forced kill for integrity/update/repair/recovery.
-        let timeout = matches!(
-            action,
-            Action::Launch | Action::LaunchPreflight | Action::UpdatePreview
-        )
-        .then(|| Duration::from_secs(120));
-        run_observed(exe, &args, timeout, Some((&events_path, &mut observe)))
-    }
-    pub fn execute(&self, action: Action, path: &Path) -> Result<String, String> {
-        let exe = match self {
-            Self::Cli(exe) => exe,
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Fixture(_) => {
-                return Ok(format!("FIXTURE ONLY: {:?}; no process started.", action))
-            }
-        };
-        if action.modifies_install() {
-            return Err("Use the confirmed operation path".into());
-        }
-        run(exe, &action.args(path), Duration::from_secs(90))
-    }
-}
-fn read_pipe(mut input: impl Read) -> Vec<u8> {
-    // Drain to avoid pipe deadlock. Keep a bounded diagnostic/output buffer.
-    let mut kept = Vec::new();
-    let mut buffer = [0; 8192];
-    while let Ok(n) = input.read(&mut buffer) {
-        if n == 0 {
-            break;
-        }
-        let keep = n.min((256 * 1024usize).saturating_sub(kept.len()));
-        kept.extend_from_slice(&buffer[..keep]);
-    }
-    kept
-}
-fn run(exe: &Path, args: &[OsString], timeout: Duration) -> Result<String, String> {
-    run_observed(exe, args, Some(timeout), None)
-}
-fn run_cancellable(
-    exe: &Path,
-    args: &[OsString],
-    timeout: Duration,
-    cancelled: &AtomicBool,
-) -> Result<String, String> {
-    run_observed_inner(exe, args, Some(timeout), None, Some(cancelled))
-}
-fn run_observed(
-    exe: &Path,
-    args: &[OsString],
-    timeout: Option<Duration>,
-    observation: Option<(&Path, &mut dyn FnMut(LauncherEvent))>,
-) -> Result<String, String> {
-    run_observed_inner(exe, args, timeout, observation, None)
-}
-fn run_observed_inner(
-    exe: &Path,
-    args: &[OsString],
-    timeout: Option<Duration>,
-    mut observation: Option<(&Path, &mut dyn FnMut(LauncherEvent))>,
-    cancelled: Option<&AtomicBool>,
-) -> Result<String, String> {
-    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err("Inspection superseded".into());
-    }
-    let mut command = Command::new(exe);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Cannot start sibling CLI {}: {e}", exe.display()))?;
-    let out = child.stdout.take().expect("stdout piped");
-    let err = child.stderr.take().expect("stderr piped");
-    let stdout = thread::spawn(move || read_pipe(out));
-    let stderr = thread::spawn(move || read_pipe(err));
-    let start = Instant::now();
-    let mut tail = EventTail::default();
-    let status = loop {
-        // Cancellation is only supplied to read-only inspection invocations.
-        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Inspection superseded".into());
-        }
-        if let Some((path, observe)) = observation.as_mut() {
-            tail.poll(path, observe);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if timeout.is_none_or(|limit| start.elapsed() < limit) => {
-                thread::sleep(Duration::from_millis(80))
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("CLI exceeded its read/preflight time limit".into());
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Could not observe CLI process: {e}; refresh install state."
+
+        if matches!(action, Action::Launch | Action::LaunchPreflight) {
+            let pool_cfg = griffr_runtime::task_pool::TaskPoolConfig::default();
+            let plan = block_on(griffr_runtime::prepare_launch(path, pool_cfg))?;
+            if action == Action::LaunchPreflight {
+                return Ok(format!(
+                    "Launch preflight ready: {}",
+                    plan.exe_path.display()
                 ));
             }
+            if plan.is_game_running() {
+                return Err("Game process is already running.".into());
+            }
+            let child = block_on(plan.start())?;
+            return Ok(format!("Game process started (PID {}).", child.id()));
         }
-    };
-    if let Some((path, observe)) = observation.as_mut() {
-        tail.poll(path, observe);
-        tail.finish(observe);
-    }
-    // Do not wait indefinitely for a spawned game that might inherit the pipes.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    let out = if stdout.is_finished() {
-        stdout.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let err = if stderr.is_finished() {
-        stderr.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    if status.success() {
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    } else {
-        Err(format!(
-            "CLI returned {status}: {}",
-            String::from_utf8_lossy(if err.is_empty() { &out } else { &err })
-        ))
-    }
-}
 
-#[derive(Default)]
-struct EventTail {
-    file: Option<std::fs::File>,
-    partial: Vec<u8>,
-    discarding: bool,
-}
-impl EventTail {
-    fn poll(&mut self, path: &Path, observe: &mut dyn FnMut(LauncherEvent)) {
-        if self.file.is_none() {
-            self.file = std::fs::File::open(path).ok();
-        }
-        let Some(file) = self.file.as_mut() else {
-            return;
+        use griffr_runtime::commands::{BatchOptions, EventSender};
+        use griffr_runtime::ProgressSender;
+        let (progress_tx, progress_rx) = ProgressSender::channel();
+        let (event_tx, event_rx) = EventSender::channel();
+        let mut ctx = griffr_runtime::commands::OperationContext {
+            dry_run: false,
+            progress: progress_tx,
+            events: event_tx,
+            ..Default::default()
         };
-        let mut chunk = [0; 8192];
-        while let Ok(n) = file.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            let mut data = &chunk[..n];
-            if self.discarding {
-                let Some(offset) = data.iter().position(|b| *b == b'\n') else {
-                    continue;
-                };
-                self.discarding = false;
-                data = &data[offset + 1..];
-            }
-            self.partial.extend_from_slice(data);
-            while let Some(offset) = self.partial.iter().position(|b| *b == b'\n') {
-                let record = self.partial.drain(..=offset).collect::<Vec<_>>();
-                if record.len() <= 256 * 1024 {
-                    Self::decode(&record, observe);
+        let overrides = griffr_runtime::commands::InstallTargetOverrideArgs::default();
+        let batch = BatchOptions::default();
+        let path_buf = path.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let result: Result<String, String> = block_on(async move {
+                    match action {
+                        Action::UpdatePreview | Action::Update => {
+                            ctx.dry_run = action == Action::UpdatePreview;
+                            griffr_runtime::commands::update_installations(
+                                vec![path_buf],
+                                overrides,
+                                Vec::new(),
+                                false,
+                                None,
+                                false,
+                                batch,
+                                griffr_runtime::PatchApplyOptions::default(),
+                                ctx,
+                            )
+                            .await?;
+                            Ok(if action == Action::UpdatePreview {
+                                "Read-only update preview finished".into()
+                            } else {
+                                "Update finished".into()
+                            })
+                        }
+                        Action::Recover => {
+                            griffr_runtime::commands::predownload_resume(path_buf, ctx).await?;
+                            Ok("Patch resume finished; verifying files is recommended".into())
+                        }
+                        Action::Verify | Action::VerifyPreview | Action::Repair => {
+                            ctx.dry_run = action == Action::VerifyPreview;
+                            griffr_runtime::commands::verify_installations(
+                                vec![path_buf],
+                                None,
+                                overrides,
+                                false,
+                                matches!(action, Action::Repair),
+                                Vec::new(),
+                                false,
+                                false,
+                                None,
+                                batch,
+                                ctx,
+                            )
+                            .await?;
+                            Ok(format!("{} finished", action.name()))
+                        }
+                        Action::Launch | Action::LaunchPreflight => unreachable!(),
+                    }
+                });
+                let _ = done_tx.send(result);
+            });
+            let result;
+            loop {
+                while let Some(update) = progress_rx.try_recv() {
+                    observe(LauncherEvent::Progress { update });
+                }
+                while let Some(event) = event_rx.try_recv() {
+                    if let griffr_runtime::commands::CommandEvent::Launcher(event) = event {
+                        observe(event);
+                    }
+                }
+                match done_rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(r) => {
+                        result = r;
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Operation worker stopped".into())
+                    }
                 }
             }
-            if self.partial.len() > 256 * 1024 {
-                self.partial.clear();
-                self.discarding = true;
+            while let Some(update) = progress_rx.try_recv() {
+                observe(LauncherEvent::Progress { update });
             }
-        }
-    }
-    fn finish(&mut self, observe: &mut dyn FnMut(LauncherEvent)) {
-        if !self.discarding && !self.partial.is_empty() {
-            Self::decode(&self.partial, observe);
-        }
-        self.partial.clear();
-    }
-    fn decode(bytes: &[u8], observe: &mut dyn FnMut(LauncherEvent)) {
-        if let Ok(record) = serde_json::from_slice::<LauncherEventRecord>(bytes) {
-            if record.schema_version == LauncherEventRecord::SCHEMA_VERSION {
-                observe(record.event);
+            while let Some(event) = event_rx.try_recv() {
+                if let griffr_runtime::commands::CommandEvent::Launcher(event) = event {
+                    observe(event);
+                }
             }
-        }
+            result
+        })
     }
 }
 #[cfg(any(test, feature = "fixture"))]
@@ -854,9 +623,6 @@ fn fixture(path: &Path, completed: bool) -> Result<Snapshot, String> {
     let local = Local {
         path: path.to_owned(),
         backend: "hypergryph".into(),
-        region: None,
-        channel: None,
-        sub_channel: None,
         version: Some(
             if endfield && completed {
                 "1.7.2"
@@ -867,10 +633,10 @@ fn fixture(path: &Path, completed: bool) -> Result<Snapshot, String> {
             }
             .into(),
         ),
-        known_game: Some(if endfield { "endfield" } else { "arknights" }.into()),
-        known_region: Some("cn".into()),
-        known_channel: Some(griffr_core::ChannelId::BILIBILI.to_string()),
-        known_sub_channel: Some(griffr_core::ChannelId::BILIBILI.to_string()),
+        game: Some(if endfield { "endfield" } else { "arknights" }.into()),
+        region: Some("cn".into()),
+        channel: Some(griffr_core::ChannelId::BILIBILI.to_string()),
+        sub_channel: Some(griffr_core::ChannelId::BILIBILI.to_string()),
     };
     let update = if p.ends_with("offline") {
         Err("Synthetic network outage".into())
@@ -881,15 +647,10 @@ fn fixture(path: &Path, completed: bool) -> Result<Snapshot, String> {
             } else {
                 local.version.clone().unwrap()
             },
-            backend: local.backend.clone(),
-            game: local.known_game.clone().unwrap(),
-            region: local.known_region.clone().unwrap(),
-            channel: local.known_channel.clone().unwrap(),
-            sub_channel: local.known_sub_channel.clone().unwrap(),
         })
     };
     let preflight = if p.ends_with("blocked") && !completed {
-        Err("Synthetic interrupted install-change; launch refused by CLI".into())
+        Err("Synthetic interrupted install-change; launch refused by runtime".into())
     } else {
         Ok(())
     };
@@ -920,6 +681,7 @@ pub fn fixture_paths() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn fixture_states() {
         for (path, primary) in FIXTURES.iter().zip([
@@ -937,29 +699,22 @@ mod tests {
             );
         }
     }
+
     #[test]
-    fn command_args_are_not_shell() {
-        let p = Path::new("path with spaces & ; --force");
-        for action in [
-            Action::Launch,
-            Action::LaunchPreflight,
-            Action::UpdatePreview,
-            Action::VerifyPreview,
-        ] {
-            let args = action.args(p);
-            assert_eq!(args[1], "--path");
-            assert_eq!(args[2], p.as_os_str());
-            assert!(!args.iter().any(|x| x == "--force" || x == "--repair"));
-        }
-        assert_eq!(Action::Launch.args(p).len(), 3);
-        assert_eq!(Action::LaunchPreflight.args(p)[3], "--dry-run");
+    fn local_identity_display_is_preserved() {
+        let local = Local {
+            path: PathBuf::from("D:/Games/Arknights"),
+            backend: "hypergryph".into(),
+            region: Some("cn".into()),
+            channel: Some("2".into()),
+            sub_channel: Some("2".into()),
+            version: Some("80.0.0".into()),
+            game: Some("arknights".into()),
+        };
+        assert_eq!(local.identity(), "China / Bilibili (2/2)");
+        assert_eq!(local.display_channel(), "CN · Bilibili");
     }
-    #[test]
-    fn deserialize_actual_shape() {
-        let raw = r#"{"local":{"path":"D:/Games/Arknights","backend":"hypergryph","known_game":"arknights","known_region":"cn","known_channel":"2","known_sub_channel":"2","version":"80.0.0"},"remote":null,"remote_error":null,"media":null}"#;
-        let report: Report = serde_json::from_str(raw).unwrap();
-        assert_eq!(report.local.unwrap().identity(), "China / Bilibili (2/2)");
-    }
+
     #[test]
     fn fixture_launch_has_no_side_effect() {
         assert!(Client::fixture()
@@ -967,50 +722,7 @@ mod tests {
             .unwrap()
             .contains("no process started"));
     }
-    #[cfg(unix)]
-    #[test]
-    fn cli_adapter_round_trip_and_identity_guard() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("griffr");
-        // Fake CLI accepts only expected argument vectors; never launches a game.
-        let script = r#"#!/bin/sh
-set -eu
-test "$2" = "--path"
-test "$3" = "/fixture/path with spaces; --force"
-case "$1" in
-  launch)
-    test "$4" = "--dry-run" && test "$#" = 4
-    ;;
-  info)
-    test "$5" = "--output" && test "$6" = "json" && test "$#" = 6
-    case "$4" in
-      --local-only) printf '%s' '{"local":{"path":"/fixture/path with spaces; --force","backend":"hypergryph","known_game":"arknights","known_region":"cn","known_channel":"2","known_sub_channel":"2","version":"80.0.0"},"remote":null}' ;;
-      --remote) printf '%s' '{"local":{"path":"/fixture/path with spaces; --force","backend":"hypergryph","known_game":"arknights","known_region":"cn","known_channel":"2","known_sub_channel":"2","version":"80.0.0"},"remote":{"backend":"hypergryph","game":"arknights","region":"cn","channel":"2","sub_channel":"2","version":"80.0.0"}}' ;;
-      *) exit 42 ;;
-    esac
-    ;;
-  *) exit 43 ;;
-esac
-"#;
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let client = Client::Cli(exe.clone());
-        let path = Path::new("/fixture/path with spaces; --force");
-        let first = client.inspect(path).unwrap();
-        assert_eq!(first.primary(), Primary::Launch);
-        assert_eq!(first.local.identity(), "China / Bilibili (2/2)");
-        // A report for the wrong remote channel must not become an offline-launch state.
-        std::fs::write(
-            &exe,
-            script.replace(
-                r#""channel":"2","sub_channel":"2","version":""#,
-                r#""channel":"1","sub_channel":"2","version":""#,
-            ),
-        )
-        .unwrap();
-        assert!(client.inspect(path).unwrap_err().contains("does not match"));
-    }
+
     #[test]
     fn fixture_update_recovery_and_verification_transitions() {
         let client = Client::fixture();
@@ -1050,81 +762,16 @@ esac
                 repaired: false
             }
         )));
-        assert!(!events.is_empty());
     }
+
     #[test]
-    fn event_tail_preserves_partial_lines_and_schema() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.jsonl");
-        let mut writer = std::fs::File::create(&path).unwrap();
-        let event = LauncherEvent::Verification {
-            issues: 3,
-            repaired: false,
-        };
-        let json = serde_json::to_string(&LauncherEventRecord::new(event.clone())).unwrap();
-        let mut tail = EventTail::default();
-        let mut observations = Vec::new();
-        writer.write_all(&json.as_bytes()[..15]).unwrap();
-        tail.poll(&path, &mut |e| observations.push(e));
-        assert!(observations.is_empty());
-        writer.write_all(&json.as_bytes()[15..]).unwrap();
-        writer.write_all(b"\n").unwrap();
-        let other = LauncherEventRecord {
-            schema_version: 666,
-            event: event.clone(),
-        };
-        writeln!(&mut writer, "{}", serde_json::to_string(&other).unwrap()).unwrap();
-        tail.poll(&path, &mut |e| observations.push(e));
-        assert_eq!(observations, vec![event.clone()]);
-        writer.write_all(&vec![b'x'; 257 * 1024]).unwrap();
-        tail.poll(&path, &mut |e| observations.push(e));
-        writer.write_all(json.as_bytes()).unwrap();
-        writer.write_all(b"\n").unwrap(); // oversized record suffix must not decode
-        writer.write_all(json.as_bytes()).unwrap(); // final line may omit LF
-        tail.poll(&path, &mut |e| observations.push(e));
-        tail.finish(&mut |e| observations.push(e));
-        assert_eq!(observations, vec![event.clone(), event]);
-    }
-    #[test]
-    fn cancelled_read_never_spawns_cli() {
+    fn superseded_inspection_stops_before_io() {
         let token = AtomicBool::new(true);
-        let error = run_cancellable(
-            Path::new("never-start-this-cli"),
-            &[],
-            Duration::from_secs(1),
-            &token,
-        )
-        .unwrap_err();
-        assert_eq!(error, "Inspection superseded");
-    }
-    #[cfg(unix)]
-    #[test]
-    fn fake_process_emits_typed_sidecar_and_exits() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("fake-cli");
-        let sidecar = dir.path().join("event.jsonl");
-        let record = LauncherEventRecord::new(LauncherEvent::Verification {
-            issues: 2,
-            repaired: false,
-        });
-        let script=format!("#!/bin/sh\nset -eu\ntest \"$1\" = verify\ntest \"$2\" = --events-out\nprintf '%s\\n' '{}' > \"$3\"\nprintf '%s\\n' 'fake CLI complete'\n",serde_json::to_string(&record).unwrap());
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut captured = Vec::new();
-        let result = run_observed(
-            &exe,
-            &[
-                "verify".into(),
-                "--events-out".into(),
-                sidecar.as_os_str().to_owned(),
-            ],
-            Some(Duration::from_secs(5)),
-            Some((&sidecar, &mut |e| captured.push(e))),
-        )
-        .unwrap();
-        assert!(result.contains("fake CLI complete"));
-        assert_eq!(captured, vec![record.event]);
+        let (sender, _receiver) = async_channel::unbounded();
+        let reporter = InspectionReporter(sender);
+        let err = Client::Native
+            .inspect_progress(Path::new("unused"), &token, &reporter)
+            .unwrap_err();
+        assert_eq!(err, "Inspection superseded");
     }
 }

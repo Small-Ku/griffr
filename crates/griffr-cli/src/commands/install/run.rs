@@ -15,10 +15,10 @@ use griffr_runtime::{
     InstallChangeStart, InstallChangeState, ProgressLane, VfsFilePlanOptions, VfsTaskPlan,
 };
 
-use crate::commands::archive_graph::{add_file_tasks, full_archive_excluded_paths};
 use crate::progress::{ArchiveProgress, CountAndByteProgress};
 use crate::ui;
 use crate::GlobalOptions;
+use griffr_runtime::commands::archive_graph::{add_file_tasks, full_archive_excluded_paths};
 
 pub(super) async fn install_hypergryph(
     game_id: GameId,

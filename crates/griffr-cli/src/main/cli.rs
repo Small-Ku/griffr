@@ -83,6 +83,7 @@ impl Default for BatchArgs {
 }
 
 impl BatchArgs {
+    #[cfg(test)]
     pub(crate) const fn continue_after_failure(self) -> bool {
         self.keep_going || !self.fail_fast
     }

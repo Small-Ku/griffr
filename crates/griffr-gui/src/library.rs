@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A registered installation identity obtained from the canonical CLI report.
+/// A registered installation identity obtained from the shared runtime.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
@@ -16,8 +16,21 @@ enum Stored {
     Entry(Entry),
     Legacy(PathBuf),
 }
+fn launcher_home() -> Option<PathBuf> {
+    std::env::var_os("GRIFFR_LAUNCHER_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+fn config_dir() -> Option<PathBuf> {
+    launcher_home().or_else(|| dirs::config_dir().map(|p| p.join("griffr")))
+}
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    launcher_home()
+        .map(|p| p.join("cache"))
+        .or_else(|| dirs::cache_dir().map(|p| p.join("griffr")))
+}
 pub fn location() -> Option<PathBuf> {
-    dirs::config_dir().map(|p| p.join("griffr").join("launcher-library.json"))
+    config_dir().map(|p| p.join("launcher-library.json"))
 }
 pub fn read(path: &Path) -> Result<Vec<Entry>, String> {
     match fs::read(path) {
@@ -93,7 +106,7 @@ impl Default for Preferences {
 }
 impl Preferences {
     pub fn location() -> Option<PathBuf> {
-        dirs::config_dir().map(|p| p.join("griffr").join("launcher-preferences.json"))
+        config_dir().map(|p| p.join("launcher-preferences.json"))
     }
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read(path) {

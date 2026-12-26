@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::{selected_archive_download, ArchivePackageKind};
 use griffr_hypergryph_api::types::GetLatestGameResponse;
-use griffr_runtime::{selected_archive_download, ArchivePackageKind};
-
-use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArchiveAcquireMode {
@@ -79,7 +77,7 @@ pub(super) fn build_update_dry_run_plan(
                 "Would process {} archive parts: {} declared parts ({})",
                 plan.label,
                 plan.part_count,
-                ui::format_bytes(plan.total_size)
+                crate::commands::format_bytes(plan.total_size)
             ));
             if use_predownload && package_kind == ArchivePackageKind::Patch {
                 if let Some(stage_dir) = predownload_stage_dir {

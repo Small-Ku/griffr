@@ -3,11 +3,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
+
+use crate::task_pool::{NodeId, Task, TaskGraphBuilder};
+use crate::{ArtifactClaim, GRIFFR_DIR, INSTALL_CHANGE_STATE_NAME};
 use griffr_hypergryph_api::{
     types::GameFileEntry, CONFIG_INI_NAME, GAME_FILES_NAME, PACKAGE_FILES_NAME,
 };
-use griffr_runtime::task_pool::{NodeId, Task, TaskGraphBuilder};
-use griffr_runtime::{ArtifactClaim, GRIFFR_DIR, INSTALL_CHANGE_STATE_NAME};
 
 fn normalize_relative_path(path: &Path) -> String {
     path.to_string_lossy()
@@ -16,7 +17,7 @@ fn normalize_relative_path(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub(crate) fn protected_archive_paths() -> BTreeSet<String> {
+pub fn protected_archive_paths() -> BTreeSet<String> {
     // The outer install/update transaction owns launcher metadata, regardless
     // of whether the payload provider is a full archive or an official patch.
     BTreeSet::from([
@@ -55,7 +56,7 @@ fn archive_claim_path(
 /// Returns archive destinations whose writer is a separate file task.
 /// Full-package planning omits these entries so VFS work can run in parallel
 /// without a second writer racing the same destination.
-pub(crate) fn owned_archive_paths(
+pub fn owned_archive_paths(
     tasks: &[Task],
     install_path: &Path,
     expected_files: &BTreeMap<String, GameFileEntry>,
@@ -72,7 +73,7 @@ pub(crate) fn owned_archive_paths(
 /// owned by independent file tasks or launcher metadata are omitted from the
 /// archive range and extraction plan. Metadata sync runs only after the final
 /// game-file check, so `config.ini` remains the finish marker.
-pub(crate) fn full_archive_excluded_paths(
+pub fn full_archive_excluded_paths(
     tasks: &[Task],
     claims: &[ArtifactClaim],
     install_path: &Path,
@@ -94,7 +95,7 @@ pub(crate) fn full_archive_excluded_paths(
 /// Full-package callers pass `false` after omitting owned archive entries.
 /// Patch callers pass `true`, because patch entry and delete semantics
 /// must finish before a task may replace an overlapping output.
-pub(crate) fn add_file_tasks(
+pub fn add_file_tasks(
     graph: &mut TaskGraphBuilder,
     tasks: Vec<Task>,
     archive_nodes: &[NodeId],
@@ -120,13 +121,13 @@ pub(crate) fn add_file_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use griffr_runtime::task_pool::{ArchiveRetention, ArchiveSource, TransferClass};
+    use crate::task_pool::{ArchiveRetention, ArchiveSource, TransferClass};
 
     fn verify_task(path: &Path, logical_path: &str) -> Task {
         Task::Verify {
             path: path.to_path_buf(),
             logical_path: logical_path.to_string(),
-            expected_hash: griffr_runtime::ContentHash::from("00000000000000000000000000000000"),
+            expected_hash: crate::ContentHash::from("00000000000000000000000000000000"),
             expected_size: Some(1),
             on_fail: None,
         }
@@ -145,7 +146,7 @@ mod tests {
 
     fn archive_task(root: &Path, expected: &BTreeMap<String, GameFileEntry>) -> Task {
         Task::OpenArchive {
-            action: griffr_runtime::task_pool::ArchiveAction::Extract,
+            action: crate::task_pool::ArchiveAction::Extract,
             base_name: "pack".to_string(),
             source: ArchiveSource::Remote(Vec::new()),
             dest: root.to_path_buf(),
@@ -205,7 +206,7 @@ mod tests {
         );
         let claim = ArtifactClaim::new(
             root.join("Data/index_main.json"),
-            griffr_runtime::ArtifactExpectation::new(
+            crate::ArtifactExpectation::new(
                 "index_main.json",
                 "11111111111111111111111111111111",
                 Some(2),
@@ -245,7 +246,7 @@ mod tests {
             url: "https://example.invalid/archive".to_string(),
             dest: root.join("archive"),
             logical_path: "archive".to_string(),
-            expected_hash: griffr_runtime::ContentHash::from("00000000000000000000000000000000"),
+            expected_hash: crate::ContentHash::from("00000000000000000000000000000000"),
             expected_size: None,
             retry_count: 0,
             transfer_class: TransferClass::General,

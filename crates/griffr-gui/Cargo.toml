@@ -22,9 +22,15 @@ serde_json.workspace = true
 dirs.workspace = true
 md5.workspace = true
 griffr-core.workspace = true
+griffr-runtime.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+compio.workspace = true
 freya = { version = "=0.5.4", optional = true, default-features = false, features = ["winit", "accessibility", "platform-text-gamma"] }
 async-channel = { version = "2", optional = true }
 
+[dev-dependencies]
+griffr-hypergryph-api.workspace = true
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

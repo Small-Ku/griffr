@@ -1,16 +1,14 @@
 use std::path::PathBuf;
 
+use crate::task_pool::{InstallPayloadWriteMode, TaskPoolRunner};
+use crate::{
+    ensure_manifest_delta_with_pool, is_launcher_metadata_path, is_resource_baseline_path,
+    ContentPlan, FileMaterializationConfig, LocalInstall,
+};
 use anyhow::{Context, Result};
 use griffr_hypergryph_api::types::{GameFileEntry, GetLatestGameResponse};
-use griffr_runtime::task_pool::{InstallPayloadWriteMode, TaskPoolRunner};
-use griffr_runtime::{
-    ensure_manifest_delta_with_pool, is_launcher_metadata_path, is_resource_baseline_path,
-    ContentPlan, FileMaterializationConfig, LocalInstall, ProgressLane,
-};
 
-use crate::progress::CountAndByteProgress;
-use crate::ui;
-use crate::GlobalOptions;
+use crate::commands::OperationContext as GlobalOptions;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update_via_manifest(
@@ -42,15 +40,6 @@ pub(super) async fn update_via_manifest(
         source_roots.len()
     ));
 
-    let ensure_progress = CountAndByteProgress::new(
-        "update.ensure_files",
-        "update.ensure_files.download",
-        opts.verbose,
-    );
-    let ensure_session = ensure_progress.start(
-        ProgressLane::FILE_ENSURE_VERIFY,
-        ProgressLane::FILE_ENSURE_DOWNLOAD,
-    );
     let ensured = ensure_manifest_delta_with_pool(
         &local.install_path,
         &pkg.file_path,
@@ -65,13 +54,11 @@ pub(super) async fn update_via_manifest(
             write_mode: InstallPayloadWriteMode::Direct,
         },
         Some(task_pool_runner),
-        ensure_session.sender(),
+        opts.progress.clone(),
     )
     .await?;
-    ensure_session.finish();
-    ensure_progress.finish();
 
-    ui::print_info(format!(
+    opts.events.info(format!(
         "Ensured files: reused={} downloaded={}",
         ensured.reused_files, ensured.downloaded_files
     ));

@@ -3,23 +3,19 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use griffr_hypergryph_api::types::GameFileEntry;
-use griffr_runtime::task_pool::{
+use crate::task_pool::{
     plan_archive_groups, ArchiveRetention, ArchiveSource, Task, TaskGraphBuilder, TaskOutcome,
     TaskPoolRunner, TaskProgress,
 };
-use griffr_runtime::{
-    griffr_archives_path, ArtifactClaim, ArtifactProof, PatchApplyOptions, ProgressLane,
-};
+use crate::{griffr_archives_path, ArtifactClaim, ArtifactProof, PatchApplyOptions, ProgressLane};
+use anyhow::{Context, Result};
+use griffr_hypergryph_api::types::GameFileEntry;
 
 use super::*;
 use crate::commands::archive_graph::{
     add_file_tasks, full_archive_excluded_paths, protected_archive_paths,
 };
-use crate::progress::ArchiveProgress;
-use crate::ui;
-use crate::GlobalOptions;
+use crate::commands::OperationContext as GlobalOptions;
 
 #[derive(Debug, Default)]
 pub(super) struct ArchiveRunResult {
@@ -85,7 +81,7 @@ pub(super) fn read_patch_delete_paths(
     let tasks = groups
         .into_iter()
         .map(|group| Task::OpenArchive {
-            action: griffr_runtime::task_pool::ArchiveAction::ReadDeleteList,
+            action: crate::task_pool::ArchiveAction::ReadDeleteList,
             base_name: group.base_name,
             source: ArchiveSource::Remote(group.parts),
             dest: install_path.to_path_buf(),
@@ -144,9 +140,9 @@ pub(super) async fn download_and_extract_archives_from_dir(
         ArchiveAcquireMode::DownloadIfMissing => "Downloading",
         ArchiveAcquireMode::RequireExisting => "Applying",
     };
-    ui::print_phase(format!(
+    opts.events.phase(format!(
         "{phase_verb} {label} package archives ({})",
-        ui::format_bytes(total_size)
+        crate::commands::format_bytes(total_size)
     ));
 
     compio::fs::create_dir_all(archive_dir)
@@ -179,7 +175,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
                     graph.add_root(Task::Verify {
                         path: part.dest.clone(),
                         logical_path: part.logical_path.clone(),
-                        expected_hash: griffr_runtime::ContentHash::from(&part.expected_md5),
+                        expected_hash: crate::ContentHash::from(&part.expected_md5),
                         expected_size: Some(part.expected_size),
                         on_fail: None,
                     })
@@ -187,7 +183,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
                 .collect::<Vec<_>>();
             archive_nodes.push(graph.add_task(
                 Task::OpenArchive {
-                    action: griffr_runtime::task_pool::ArchiveAction::Extract,
+                    action: crate::task_pool::ArchiveAction::Extract,
                     base_name: group.base_name.clone(),
                     source: ArchiveSource::Local(
                         group.parts.iter().map(|part| part.dest.clone()).collect(),
@@ -215,21 +211,12 @@ pub(super) async fn download_and_extract_archives_from_dir(
             "VFS/archive ownership: {parallel_vfs} independent task(s), {dependent_vfs} archive-dependent task(s)"
         ));
 
-        let progress = ArchiveProgress::new(&format!("update.{label}.apply"), opts.verbose);
         let verify_lane = ProgressLane::ARCHIVE_VERIFY;
         let download_lane = ProgressLane::ARCHIVE_DOWNLOAD;
         let extract_lane = ProgressLane::ARCHIVE_EXTRACT;
         let commit_lane = ProgressLane::ARCHIVE_COMMIT;
         let patch_lane = ProgressLane::ARCHIVE_PATCH;
         let delete_lane = ProgressLane::ARCHIVE_DELETE;
-        let progress_session = progress.start(
-            verify_lane,
-            download_lane,
-            extract_lane,
-            commit_lane,
-            patch_lane,
-            delete_lane,
-        );
         let destination_verify_count = if file_tasks_own_archive_paths {
             expected_files
                 .keys()
@@ -238,7 +225,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
         } else {
             0
         };
-        let task_progress = TaskProgress::new(progress_session.sender())
+        let task_progress = TaskProgress::new(opts.progress.clone())
             .with_verify(
                 verify_lane,
                 verify_task_count
@@ -255,12 +242,10 @@ pub(super) async fn download_and_extract_archives_from_dir(
             task_progress,
             install_path,
         )?;
-        progress_session.finish();
-        progress.finish();
 
         for outcome in &result.outcomes {
             if let TaskOutcome::ArchiveCheck { report, .. } = outcome {
-                ui::print_patch_check(report);
+                opts.events.patch_check(report);
             }
         }
         let failed_graph_nodes = result
@@ -297,7 +282,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
     for group in archive_groups {
         opts.verbose(format!("queued archive state-machine {}", group.base_name));
         archive_nodes.push(graph.add_root(Task::OpenArchive {
-            action: griffr_runtime::task_pool::ArchiveAction::Extract,
+            action: crate::task_pool::ArchiveAction::Extract,
             base_name: group.base_name,
             source: ArchiveSource::Remote(group.parts),
             dest: install_path.to_path_buf(),
@@ -321,21 +306,12 @@ pub(super) async fn download_and_extract_archives_from_dir(
         "VFS/archive ownership: {parallel_vfs} independent task(s), {dependent_vfs} archive-dependent task(s)"
     ));
 
-    let progress = ArchiveProgress::new(&format!("update.{label}"), opts.verbose);
     let verify_lane = ProgressLane::ARCHIVE_VERIFY;
     let download_lane = ProgressLane::ARCHIVE_DOWNLOAD;
     let extract_lane = ProgressLane::ARCHIVE_EXTRACT;
     let commit_lane = ProgressLane::ARCHIVE_COMMIT;
     let patch_lane = ProgressLane::ARCHIVE_PATCH;
     let delete_lane = ProgressLane::ARCHIVE_DELETE;
-    let progress_session = progress.start(
-        verify_lane,
-        download_lane,
-        extract_lane,
-        commit_lane,
-        patch_lane,
-        delete_lane,
-    );
     let destination_verify_count = if file_tasks_own_archive_paths {
         expected_files
             .keys()
@@ -344,7 +320,7 @@ pub(super) async fn download_and_extract_archives_from_dir(
     } else {
         0
     };
-    let task_progress = TaskProgress::new(progress_session.sender())
+    let task_progress = TaskProgress::new(opts.progress.clone())
         .with_verify(
             verify_lane,
             archive_verify_count
@@ -358,12 +334,10 @@ pub(super) async fn download_and_extract_archives_from_dir(
         .with_delete(delete_lane);
     let result =
         task_pool_runner.run_install_graph(graph.build_checked()?, task_progress, install_path)?;
-    progress_session.finish();
-    progress.finish();
 
     for outcome in &result.outcomes {
         if let TaskOutcome::ArchiveCheck { report, .. } = outcome {
-            ui::print_patch_check(report);
+            opts.events.patch_check(report);
         }
     }
     let failed_graph_nodes = result
@@ -432,7 +406,7 @@ mod tests {
 
     #[test]
     fn archive_result_includes_delegated_paths_in_integrity_selection() {
-        let report = griffr_runtime::PatchCheckReport {
+        let report = crate::PatchCheckReport {
             archive_uncompressed_bytes: 0,
             planned_extract_bytes: 0,
             estimated_final_growth_bytes: 0,

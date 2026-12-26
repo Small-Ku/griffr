@@ -1,12 +1,13 @@
 use super::chrome::{CAPTION_GAP, CAPTION_SIZE, INSET};
 use super::{
-    ask_operation, cancel_inspection, client, fixture, inspect, perform, Model, ACTIVE_JOB,
+    ask_operation, cancel_inspection, client, fixture, inspect, perform, Model, NewsState,
+    ACTIVE_JOB,
 };
 use freya::prelude::*;
 use freya::winit::window::ResizeDirection;
 use griffr_core::{ProgressPhase, ProgressScope};
 use griffr_gui::{
-    client::{Action, Local, Primary, Snapshot},
+    client::{Action, Local, LocalDisplay, Primary, Snapshot},
     presentation::{byte_label, LaneStatus, LaneView},
 };
 use std::sync::atomic::Ordering;
@@ -193,7 +194,7 @@ fn group_for(m: &Model) -> Option<String> {
             .filter(|_| m.snapshot_is_current())
             .map(|s| &s.local)
     }) {
-        return match local.known_game.as_deref() {
+        return match local.game.as_deref() {
             Some("endfield") => Some("Endfield".into()),
             Some("arknights") => Some("Arknights".into()),
             _ => None,
@@ -444,6 +445,171 @@ pub(super) fn app() -> impl IntoElement {
         _ => {}
     }
     root
+}
+
+fn news_card(m: &Model, mut model: State<Model>, width: f32, accent: Rgb) -> Element {
+    let panel = rect()
+        .width(Size::px(width))
+        .height(Size::px(146.))
+        .corner_radius(16.)
+        .border(hairline(0.5))
+        .background((24, 23, 26, 230))
+        .overflow(Overflow::Clip)
+        .shadow((0., 2., 8., 0., (0, 0, 0, 166)));
+
+    let sections = match &m.news {
+        NewsState::Ready(sections) => sections
+            .iter()
+            .filter(|section| !section.items.is_empty())
+            .take(3)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let active_tab = if sections.is_empty() {
+        0
+    } else {
+        m.news_tab.min(sections.len() - 1)
+    };
+
+    let mut tabs = rect()
+        .horizontal()
+        .width(Size::fill())
+        .height(Size::px(40.))
+        .padding((0., 9.))
+        .spacing(4.)
+        .cross_align(Alignment::Center)
+        .background((24, 23, 26, 230));
+    if sections.is_empty() {
+        tabs = tabs.child(
+            label()
+                .text("官方公告")
+                .font_size(13.)
+                .font_weight(FontWeight::BOLD)
+                .color(WHITE),
+        );
+    } else {
+        for (index, section) in sections.iter().enumerate() {
+            let selected = index == active_tab;
+            let tab_label = label()
+                .text(section.tab_name.clone())
+                .max_lines(1)
+                .font_size(13.)
+                .font_weight(FontWeight::BOLD)
+                .color(if selected { WHITE } else { (140, 140, 140) });
+            tabs = tabs.child(
+                Button::new()
+                    .flat()
+                    .height(Size::px(26.))
+                    .padding((0., 7.))
+                    .corner_radius(4.)
+                    .background(if selected {
+                        (accent.0, accent.1, accent.2, 70)
+                    } else {
+                        (255, 255, 255, 0)
+                    })
+                    .hover_background((255, 255, 255, 20))
+                    .child(tab_label)
+                    .on_press(move |_| model.write().news_tab = index),
+            );
+        }
+    }
+
+    let mut list = rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .padding((4., 6.))
+        .spacing(2.)
+        .background((24, 23, 26, 200));
+    match &m.news {
+        NewsState::Loading => {
+            list = list.child(
+                rect().height(Size::fill()).center().child(
+                    label()
+                        .text("正在載入官方公告…")
+                        .font_size(12.)
+                        .color(MUTED),
+                ),
+            );
+        }
+        NewsState::Unavailable(reason) => {
+            list = list.child(
+                rect().height(Size::fill()).padding(8.).child(
+                    label()
+                        .text(format!("官方公告暫時無法取得 · {reason}"))
+                        .font_size(12.)
+                        .color(MUTED)
+                        .max_lines(3),
+                ),
+            );
+        }
+        NewsState::Idle => {
+            list = list.child(
+                rect().height(Size::fill()).center().child(
+                    label()
+                        .text("選擇遊戲後顯示官方公告")
+                        .font_size(12.)
+                        .color(MUTED),
+                ),
+            );
+        }
+        NewsState::Ready(_) if sections.is_empty() => {
+            list = list.child(
+                rect()
+                    .height(Size::fill())
+                    .center()
+                    .child(label().text("目前沒有官方公告").font_size(12.).color(MUTED)),
+            );
+        }
+        NewsState::Ready(_) => {
+            let tab = &sections[active_tab];
+            for item in tab.items.iter().take(3) {
+                let text = item.text.clone();
+                let meta = rect()
+                    .width(Size::fill())
+                    .horizontal()
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .padding((0., 8.))
+                    .spacing(8.)
+                    .child(
+                        rect().width(Size::flex(1.)).overflow(Overflow::Clip).child(
+                            label()
+                                .width(Size::fill())
+                                .text(text)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .font_size(13.)
+                                .color(WHITE)
+                                .max_lines(1),
+                        ),
+                    )
+                    .child(
+                        label()
+                            .text(item.date_label.clone().unwrap_or_default())
+                            .font_size(11.)
+                            .color((160, 160, 160))
+                            .width(Size::px(76.)),
+                    );
+                #[cfg(target_os = "windows")]
+                if let Some(url) = item.url.clone() {
+                    list = list.child(
+                        Button::new()
+                            .flat()
+                            .width(Size::fill())
+                            .height(Size::px(30.))
+                            .padding(0.)
+                            .corner_radius(4.)
+                            .background((255, 255, 255, 0))
+                            .hover_background((255, 255, 255, 24))
+                            .child(meta)
+                            .on_press(move |_| super::native_windows::open_external_url(&url)),
+                    );
+                    continue;
+                }
+                list = list.child(meta.height(Size::px(30.)));
+            }
+        }
+    }
+    panel.child(tabs).child(list).into_element()
 }
 
 fn status_width(width: f32) -> f32 {
@@ -767,6 +933,9 @@ fn home(
     let mut left = rect()
         .position(Position::new_absolute().bottom(30.).left(30.))
         .spacing(8.);
+    if !channel_open && !actions_open && !modal_open {
+        left = left.child(news_card(m, model, left_width, accent));
+    }
     if let Overlay::Channels(name) = visible {
         left = left
             .layer(35)

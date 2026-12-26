@@ -5,6 +5,7 @@ pub mod error;
 
 pub mod admin;
 mod artifact;
+pub mod commands;
 mod compat_fs;
 mod content_plan;
 mod file_allocation;
@@ -17,6 +18,8 @@ pub mod issues;
 pub mod launcher;
 mod launcher_metadata;
 mod local_install;
+mod local_report;
+mod media_cache;
 mod patch_apply;
 mod paths;
 mod progress;
@@ -68,6 +71,14 @@ pub use launcher_metadata::sync_launcher_metadata;
 pub use local_install::{
     decrypt_config_ini, detect_local_install, resolve_install_path, resolve_named_path,
     LocalInstall, LocalInstallMetadata, ParsedConfigIni,
+};
+pub use local_report::{
+    compute_launch_state, inspect_local, prepare_launch, query_remote_release, InstallSnapshot,
+    LaunchPlan, LocalInstallInfo, RemoteReleaseInfo,
+};
+pub use media_cache::{
+    fetch_background_cache, fetch_game_icon, fetch_news, safe_external_url, strip_html_tags,
+    NewsItem, NewsSection,
 };
 pub use patch_apply::{
     available_space, check_patch_archives, discard_incomplete_patch_apply,
