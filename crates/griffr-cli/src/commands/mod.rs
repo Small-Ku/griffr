@@ -22,11 +22,11 @@ pub use debug::{
     api_get_media as debug_api_get_media, config_ini as debug_config_ini, detect as debug_detect,
     diff_resource_snapshots as debug_diff_resource_snapshots, fetch_file as debug_fetch_file,
     fetch_game_files as debug_fetch_game_files, fetch_media as debug_fetch_media,
-    game_files as debug_game_files, list_resource_files as debug_list_resource_files,
-    res_index as debug_res_index, snapshot_resource_state as debug_snapshot_resource_state,
-    vfs_diff as debug_vfs_diff, yostar_cdn as debug_yostar_cdn,
-    yostar_config as debug_yostar_config, yostar_file_url as debug_yostar_file_url,
-    yostar_manifest as debug_yostar_manifest,
+    game_files as debug_game_files, game_icon as debug_game_icon,
+    list_resource_files as debug_list_resource_files, res_index as debug_res_index,
+    snapshot_resource_state as debug_snapshot_resource_state, vfs_diff as debug_vfs_diff,
+    yostar_cdn as debug_yostar_cdn, yostar_config as debug_yostar_config,
+    yostar_file_url as debug_yostar_file_url, yostar_manifest as debug_yostar_manifest,
 };
 pub use info::show as info_show;
 pub use install::install;

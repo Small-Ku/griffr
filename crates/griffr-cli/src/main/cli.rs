@@ -28,6 +28,10 @@ pub(crate) struct Cli {
     #[arg(long = "scheduler-trace-out", global = true, value_name = "PATH")]
     pub(crate) scheduler_trace_out: Option<std::path::PathBuf>,
 
+    /// Write versioned launcher observations as JSON lines to a new file.
+    #[arg(long = "events-out", global = true, value_name = "PATH")]
+    pub(crate) events_out: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub(crate) command: Box<Commands>,
 }

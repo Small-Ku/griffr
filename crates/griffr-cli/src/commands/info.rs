@@ -12,6 +12,7 @@ use griffr_runtime::{detect_local_install, LocalInstall};
 #[derive(Debug, Serialize)]
 struct InfoReport {
     local: Option<LocalReport>,
+    launch_state: Option<griffr_core::LaunchState>,
     remote: Option<RemoteReport>,
     media: Option<MediaReport>,
     remote_error: Option<String>,
@@ -195,6 +196,60 @@ fn optional_row(key: &str, value: Option<&str>) -> (String, String) {
     row(key, value.unwrap_or_default())
 }
 
+fn launch_state(local: &LocalInstall) -> griffr_core::LaunchState {
+    use griffr_core::LaunchRecovery;
+    use griffr_runtime::{InstallChangeKind, PatchRecoveryState};
+    let available_install_bytes = griffr_runtime::available_space(&local.install_path)
+        .ok()
+        .flatten();
+    let (recovery, pending_target) = match griffr_runtime::read_install_change(&local.install_path)
+    {
+        Ok(None) => (LaunchRecovery::None, None),
+        Ok(Some(change)) => {
+            let matching_target = local
+                .game_id
+                .clone()
+                .zip(local.region_id)
+                .and_then(|(game, region)| {
+                    griffr_core::GameTarget::from_detected(game, region, local.channel_id.clone())
+                        .ok()
+                })
+                .is_some_and(|target| change.matches_install(&target));
+            let recovery = if !matching_target {
+                LaunchRecovery::NeedsAttention
+            } else {
+                match change.kind {
+                    InstallChangeKind::Repair => LaunchRecovery::ResumeRepair,
+                    InstallChangeKind::Install => LaunchRecovery::NeedsAttention,
+                    InstallChangeKind::Update => {
+                        match griffr_runtime::get_patch_recovery_state(&local.install_path, None) {
+                            Ok(
+                                PatchRecoveryState::ExtractedReady
+                                | PatchRecoveryState::DeletePending,
+                            ) => LaunchRecovery::ResumePatch,
+                            Ok(
+                                PatchRecoveryState::Idle
+                                | PatchRecoveryState::ArchiveReady { .. }
+                                | PatchRecoveryState::ExtractedMissing { .. },
+                            ) => LaunchRecovery::ResumeUpdate,
+                            Ok(PatchRecoveryState::Inconsistent { .. }) | Err(_) => {
+                                LaunchRecovery::NeedsAttention
+                            }
+                        }
+                    }
+                }
+            };
+            (recovery, Some(change.target_version))
+        }
+        Err(_) => (LaunchRecovery::NeedsAttention, None),
+    };
+    griffr_core::LaunchState {
+        recovery,
+        pending_target,
+        available_install_bytes,
+    }
+}
+
 pub async fn show(
     path: Option<PathBuf>,
     game: Option<String>,
@@ -228,6 +283,11 @@ pub async fn show(
 
     let local = local_install.as_ref().map(LocalReport::from_install);
     let should_fetch_remote = !local_only && (!requested_by_path || remote_state || include_media);
+    let launch_state = if opts.output == OutputFormat::Json && !should_fetch_remote {
+        local_install.as_ref().map(launch_state)
+    } else {
+        None
+    };
     let mut remote = None;
     let mut media = None;
     let mut remote_error = None;
@@ -362,6 +422,7 @@ pub async fn show(
 
     let report = InfoReport {
         local,
+        launch_state,
         remote,
         media,
         remote_error,

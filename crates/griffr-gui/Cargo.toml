@@ -6,8 +6,29 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["gui"]
+fixture = []
+gui = ["dep:freya", "dep:async-channel", "dep:windows-sys"]
+
+[[bin]]
+name = "griffr-gui"
+path = "src/main.rs"
+required-features = ["gui"]
+
 [dependencies]
-winio = { version = "0.11.0", features = ["win32"], default-features = false }
-griffr-gui-macros = { path = "../griffr-gui-macros" }
-rapidhash = { workspace = true }
-bitflags = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+md5.workspace = true
+griffr-core.workspace = true
+freya = { version = "=0.5.4", optional = true, default-features = false, features = ["winit", "accessibility", "platform-text-gamma"] }
+async-channel = { version = "2", optional = true }
+
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }

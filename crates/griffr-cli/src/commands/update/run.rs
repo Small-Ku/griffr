@@ -514,6 +514,30 @@ pub(super) async fn update_internal(
     }
 
     if opts.is_dry_run() {
+        let delivery = if use_manifest_update {
+            griffr_core::DeliveryKind::Manifest
+        } else if package_kind == ArchivePackageKind::Patch {
+            griffr_core::DeliveryKind::Patch
+        } else {
+            griffr_core::DeliveryKind::Full
+        };
+        let declared_transfer_bytes = if use_manifest_update {
+            manifest_delta.map(|delta| delta.direct_bytes)
+        } else {
+            griffr_runtime::selected_archive_download(&version_info, package_kind)
+                .map(|a| a.total_size)
+        };
+        crate::launcher_events::emit(griffr_core::LauncherEvent::UpdatePlan {
+            plan: griffr_core::UpdatePreview {
+                from_version: package_request_version.clone(),
+                target_version: version_info.version.clone(),
+                delivery,
+                declared_transfer_bytes,
+                available_install_bytes: griffr_runtime::available_space(&local.install_path)
+                    .ok()
+                    .flatten(),
+            },
+        });
         for line in build_update_dry_run_plan(
             &local.install_path,
             &package_request_version,
