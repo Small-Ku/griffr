@@ -280,8 +280,28 @@ pub(crate) async fn copy_verified_file_async(
     logical_path: &str,
     expected_hash: &ContentHash,
     expected_size: u64,
+    direct_write_root: Option<&Path>,
 ) -> Result<ArtifactProof> {
     const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+
+    if let Some(root) = direct_write_root {
+        let root = root.to_path_buf();
+        let destination = dest.to_path_buf();
+        let source = src.to_path_buf();
+        crate::compat_fs::run_blocking("validate direct copy path", move || {
+            super::path_safety::check_direct_path(&root, &destination)?;
+            if crate::artifact::physical_path_key(&source)
+                == crate::artifact::physical_path_key(&destination)
+            {
+                return Err(Error::Message {
+                    context: "Copy error: ",
+                    detail: "Source and destination are the same path".into(),
+                });
+            }
+            Ok(())
+        })
+        .await?;
+    }
 
     if let Some(parent) = dest.parent() {
         compio::fs::create_dir_all(parent)
@@ -293,18 +313,11 @@ pub(crate) async fn copy_verified_file_async(
             })?;
     }
 
-    let temp = make_temp_write_path(dest)?;
-    match compio::fs::remove_file(&temp).await {
-        Ok(()) => {}
-        Err(source) if source.kind() == ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(Error::IoAt {
-                action: "remove file or directory",
-                path: temp,
-                source,
-            })
-        }
-    }
+    let write_path = if direct_write_root.is_some() {
+        dest.to_path_buf()
+    } else {
+        make_temp_write_path(dest)?
+    };
 
     let source_permissions = compio::fs::metadata(src)
         .await
@@ -317,19 +330,36 @@ pub(crate) async fn copy_verified_file_async(
             path: src.to_path_buf(),
             source,
         })?;
-    let mut output = compio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)
+
+    match compio::fs::remove_file(&write_path).await {
+        Ok(()) => {}
+        Err(source) if source.kind() == ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(Error::IoAt {
+                action: "remove file or directory",
+                path: write_path,
+                source,
+            })
+        }
+    }
+
+    let mut options = compio::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(windows)]
+    if direct_write_root.is_some() {
+        options.share_mode(0);
+    }
+    let mut output = options
+        .open(&write_path)
         .await
         .map_err(|source| Error::IoAt {
             action: "write to file",
-            path: temp.clone(),
+            path: write_path.clone(),
             source,
         })?;
 
     let copy_result = async {
-        preallocate_file(&output, &temp, expected_size)?;
+        preallocate_file(&output, &write_path, expected_size)?;
         let mut hasher = expected_hash.hasher();
         let mut copied = 0u64;
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
@@ -361,7 +391,7 @@ pub(crate) async fn copy_verified_file_async(
 
         output.sync_all().await.map_err(|source| Error::IoAt {
             action: "write to file",
-            path: temp.clone(),
+            path: write_path.clone(),
             source,
         })?;
         let actual_hash = hasher.finalize();
@@ -379,39 +409,39 @@ pub(crate) async fn copy_verified_file_async(
                 ),
             });
         }
-        if let Some(permissions) = source_permissions {
-            // Preserve the previous reuse behavior: permissions are best-effort
-            // and must not invalidate an otherwise verified byte-for-byte copy.
-            let _ = compio::fs::set_permissions(&temp, permissions).await;
-        }
+
         Ok(ArtifactDigest::new(copied, actual_hash))
     }
     .await;
 
     // Explicitly close on both success and failure. Dropping a compio file may
-    // defer the actual OS close, which can otherwise keep the temporary path
+    // defer the actual OS close, which can otherwise keep the output path
     // busy while cleanup runs on Windows.
     let close_result = output.close().await.map_err(|source| Error::IoAt {
         action: "write to file",
-        path: temp.clone(),
+        path: write_path.clone(),
         source,
     });
     let digest = match copy_result {
         Ok(digest) => digest,
         Err(error) => {
             let _ = close_result;
-            let _ = compio::fs::remove_file(&temp).await;
+            let _ = compio::fs::remove_file(&write_path).await;
             return Err(error);
         }
     };
     if let Err(error) = close_result {
-        let _ = compio::fs::remove_file(&temp).await;
+        let _ = compio::fs::remove_file(&write_path).await;
         return Err(error);
+    }
+    if let Some(permissions) = source_permissions {
+        // The direct writer has closed its exclusive Windows handle.
+        let _ = compio::fs::set_permissions(&write_path, permissions).await;
     }
     let expectation =
         ArtifactExpectation::new(logical_path, expected_hash.clone(), Some(expected_size));
     super::artifact::commit_observed_artifact(
-        &temp,
+        &write_path,
         dest,
         &expectation,
         ArtifactSource::ReuseCopy,

@@ -1,4 +1,4 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -8,6 +8,7 @@ use crate::{ArtifactDigest, ArtifactExpectation, ArtifactProof, ArtifactSource, 
 use griffr_hypergryph_api::protocol::{byte_range_from, RANGE_HEADER, USER_AGENT_HEADER};
 use tracing::debug;
 
+use super::fs_ops::path_safety::check_direct_path;
 use super::types::DownloadResumeState;
 
 const DEFAULT_DOWNLOAD_SEND_TIMEOUT_SECS: u64 = 60;
@@ -59,6 +60,201 @@ pub struct StreamingDownloadReport {
     pub elapsed: Duration,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixStamp {
+    id: (u64, u128),
+    pub(crate) len: u64,
+    modified: u128,
+    links: u64,
+    regular: bool,
+}
+
+#[cfg(windows)]
+impl PrefixStamp {
+    fn read(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+        };
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        let mut id = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+        // Both queries borrow the same live handle; successful calls initialize the output.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        let combine = |high, low| (u64::from(high) << 32) | u64::from(low);
+        let id = if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                id.as_mut_ptr().cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } != 0
+        {
+            let id = unsafe { id.assume_init() };
+            (
+                id.VolumeSerialNumber,
+                u128::from_le_bytes(id.FileId.Identifier),
+            )
+        } else {
+            return Err(io::Error::last_os_error());
+        };
+        Ok(Self {
+            id,
+            len: combine(info.nFileSizeHigh, info.nFileSizeLow),
+            modified: u128::from(combine(
+                info.ftLastWriteTime.dwHighDateTime,
+                info.ftLastWriteTime.dwLowDateTime,
+            )),
+            links: u64::from(info.nNumberOfLinks),
+            regular: info.dwFileAttributes & (0x10 | 0x400) == 0,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl PrefixStamp {
+    fn read(file: &std::fs::File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = file.metadata()?;
+        Ok(Self {
+            id: (metadata.dev(), u128::from(metadata.ino())),
+            len: metadata.len(),
+            modified: metadata.mtime() as u128 * 1_000_000_000 + metadata.mtime_nsec() as u128,
+            links: metadata.nlink(),
+            regular: metadata.is_file(),
+        })
+    }
+}
+
+fn fresh_download(expected_hash: &ContentHash) -> DownloadPreparation {
+    DownloadPreparation::Resume(DownloadResumeState::new(0, expected_hash.hasher()))
+}
+
+fn discard_download_prefix(
+    prefix_path: &Path,
+    expected_hash: &ContentHash,
+) -> Result<DownloadPreparation> {
+    std::fs::remove_file(prefix_path).map_err(|source| Error::IoAt {
+        action: "remove file or directory",
+        path: prefix_path.to_path_buf(),
+        source,
+    })?;
+    Ok(fresh_download(expected_hash))
+}
+
+fn finish_download_prefix(
+    prefix_path: &Path,
+    dest: &Path,
+    logical_path: &str,
+    expected_hash: &ContentHash,
+    expected_size: Option<u64>,
+    prefix_len: u64,
+    hasher: crate::ContentHasher,
+    stamp: Option<PrefixStamp>,
+) -> Result<DownloadPreparation> {
+    if expected_size.is_some_and(|size| prefix_len > size) {
+        return discard_download_prefix(prefix_path, expected_hash);
+    }
+    if expected_size == Some(prefix_len) {
+        let actual_hash = hasher.finalize();
+        if actual_hash == *expected_hash {
+            let expectation =
+                ArtifactExpectation::new(logical_path, expected_hash.clone(), expected_size);
+            let digest = ArtifactDigest::new(prefix_len, actual_hash);
+            let proof = super::fs_ops::commit_observed_artifact(
+                prefix_path,
+                dest,
+                &expectation,
+                ArtifactSource::Download,
+                &digest,
+            )?;
+            return Ok(DownloadPreparation::Done(proof));
+        }
+        return discard_download_prefix(prefix_path, expected_hash);
+    }
+
+    let resume = match stamp {
+        Some(stamp) => DownloadResumeState::with_prefix(stamp, hasher),
+        None => DownloadResumeState::new(prefix_len, hasher),
+    };
+    Ok(DownloadPreparation::Resume(resume))
+}
+
+fn prepare_direct_download(
+    dest: &Path,
+    root: &Path,
+    logical_path: &str,
+    expected_hash: &ContentHash,
+    expected_size: Option<u64>,
+) -> Result<DownloadPreparation> {
+    check_direct_path(root, dest)?;
+    // The destination is the only resumable payload in this batch.
+    super::fs_ops::retire_download_partial(dest);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0).custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match options.open(dest) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(fresh_download(expected_hash)),
+        Err(e) => return Err(e.into()),
+    };
+    let stamp = PrefixStamp::read(&file)?;
+    if !stamp.regular {
+        return Err(Error::Message {
+            context: "Download error: ",
+            detail: format!("Destination is not a regular file: {}", dest.display()),
+        });
+    }
+    if stamp.links != 1 || stamp.len == 0 || expected_size.is_none_or(|size| stamp.len > size) {
+        drop(file);
+        return discard_download_prefix(dest, expected_hash);
+    }
+    let mut hasher = expected_hash.hasher();
+    let mut remaining = stamp.len;
+    super::blocking_buffer::with_blocking_io_buffer(|buf| -> Result<()> {
+        while remaining != 0 {
+            let count = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..count])?;
+            hasher.update(&buf[..count]);
+            remaining -= count as u64;
+        }
+        Ok(())
+    })?;
+    if PrefixStamp::read(&file)? != stamp {
+        return Err(Error::Message {
+            context: "Download error: ",
+            detail: format!(
+                "Destination changed during prefix verification: {}",
+                dest.display()
+            ),
+        });
+    }
+    drop(file);
+    finish_download_prefix(
+        dest,
+        dest,
+        logical_path,
+        expected_hash,
+        expected_size,
+        stamp.len,
+        hasher,
+        Some(stamp),
+    )
+}
+
 /// Inspects a partial download and computes the incremental content-hash prefix in a
 /// CPU admission before the async transfer task is submitted to Dispatcher.
 pub(crate) fn prepare_download(
@@ -66,15 +262,16 @@ pub(crate) fn prepare_download(
     logical_path: &str,
     expected_hash: &ContentHash,
     expected_size: Option<u64>,
+    direct_write_root: Option<&Path>,
 ) -> Result<DownloadPreparation> {
+    if let Some(root) = direct_write_root {
+        return prepare_direct_download(dest, root, logical_path, expected_hash, expected_size);
+    }
     let part_path = super::fs_ops::make_partial_download_path(dest)?;
     let metadata = match std::fs::metadata(&part_path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == ErrorKind::NotFound => {
-            return Ok(DownloadPreparation::Resume(DownloadResumeState::new(
-                0,
-                expected_hash.hasher(),
-            )));
+            return Ok(fresh_download(expected_hash));
         }
         Err(source) => {
             return Err(Error::IoAt {
@@ -97,58 +294,29 @@ pub(crate) fn prepare_download(
     let partial_len = metadata.len();
     if let Some(expected_size) = expected_size {
         if partial_len > expected_size {
-            std::fs::remove_file(&part_path).map_err(|source| Error::IoAt {
-                action: "remove file or directory",
-                path: part_path.clone(),
-                source,
-            })?;
-            return Ok(DownloadPreparation::Resume(DownloadResumeState::new(
-                0,
-                expected_hash.hasher(),
-            )));
-        }
-        if partial_len == expected_size {
-            let actual_hash = super::verify::file_hash(&part_path, expected_hash)?;
-            if actual_hash == *expected_hash {
-                let expectation = ArtifactExpectation::new(
-                    logical_path,
-                    expected_hash.clone(),
-                    Some(expected_size),
-                );
-                let digest = ArtifactDigest::new(partial_len, actual_hash);
-                let proof = super::fs_ops::commit_observed_artifact(
-                    &part_path,
-                    dest,
-                    &expectation,
-                    ArtifactSource::Download,
-                    &digest,
-                )?;
-                return Ok(DownloadPreparation::Done(proof));
-            }
-            std::fs::remove_file(&part_path).map_err(|source| Error::IoAt {
-                action: "remove file or directory",
-                path: part_path.clone(),
-                source,
-            })?;
-            return Ok(DownloadPreparation::Resume(DownloadResumeState::new(
-                0,
-                expected_hash.hasher(),
-            )));
+            return discard_download_prefix(&part_path, expected_hash);
         }
     }
 
     let mut hasher = expected_hash.hasher();
     super::fs_ops::hash_file_prefix_into_hasher(&part_path, partial_len, &mut hasher)?;
-    Ok(DownloadPreparation::Resume(DownloadResumeState::new(
+    finish_download_prefix(
+        &part_path,
+        dest,
+        logical_path,
+        expected_hash,
+        expected_size,
         partial_len,
         hasher,
-    )))
+        None,
+    )
 }
 
 pub(crate) async fn do_prepared_download(
     user_agent: &str,
     url: &str,
     dest: &Path,
+    write_path: &Path,
     logical_path: &str,
     expected_hash: &ContentHash,
     expected_size: Option<u64>,
@@ -157,8 +325,16 @@ pub(crate) async fn do_prepared_download(
     on_progress: Option<impl Fn(DownloadProgress) + Send + 'static>,
 ) -> Result<ArtifactProof> {
     let (send_timeout, body_timeout) = download_timeouts();
-    let part_path = super::fs_ops::make_partial_download_path(dest)?;
+    let part_path = write_path.to_path_buf();
+    let direct = write_path == dest;
     let resume_offset = resume.offset;
+    let prefix = resume.prefix.clone();
+    if direct && resume_offset != 0 && prefix.is_none() {
+        return Err(Error::Message {
+            context: "Download error: ",
+            detail: "Direct resume requires a verified single-link prefix".into(),
+        });
+    }
     let prepared_hasher = resume.take_hasher();
     let url_owned = url.to_string();
     let user_agent_owned = user_agent.to_string();
@@ -193,6 +369,46 @@ pub(crate) async fn do_prepared_download(
                 context: "Download error: ",
                 detail: format!("Failed to download {}: {e}", url_owned),
             })?;
+        // A rejected range must return through admission to reserve the full
+        // replacement rather than writing more than the remaining-byte lease.
+        let invalid_range = direct
+            && resume_offset > 0
+            && response.status().as_u16() == 206
+            && expected_size.is_some_and(|size| {
+                let expected = format!("bytes {resume_offset}-{}/{size}", size - 1);
+                response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|value| value.to_str().ok())
+                    != Some(expected.as_str())
+            });
+        if direct
+            && resume_offset > 0
+            && (matches!(response.status().as_u16(), 200 | 416) || invalid_range)
+        {
+            let path = part_path_for_write.clone();
+            let stamp = prefix.clone();
+            crate::compat_fs::run_blocking("discard rejected direct prefix", move || {
+                let file = std::fs::File::open(&path)?;
+                if Some(PrefixStamp::read(&file)?) != stamp {
+                    return Err(Error::Message {
+                        context: "Download error: ",
+                        detail: "Destination changed before restarting download".into(),
+                    });
+                }
+                drop(file);
+                std::fs::remove_file(&path)?;
+                Ok(())
+            })
+            .await?;
+            if let Some(ref callback) = on_progress {
+                callback(DownloadProgress::Reset(0));
+            }
+            return Err(Error::Message {
+                context: "Download error: ",
+                detail: "Range rejected; restart through download admission".into(),
+            });
+        }
         let mut progress_reset = false;
         if resume_offset > 0 && response.status().as_u16() == 416 {
             match compio::fs::remove_file(&part_path_for_write).await {
@@ -262,10 +478,36 @@ pub(crate) async fn do_prepared_download(
             );
         }
         let mut open_options = compio::fs::OpenOptions::new();
-        open_options
-            .create(true)
-            .write(true)
-            .truncate(!resume_effective);
+        open_options.write(true);
+        if direct {
+            #[cfg(windows)]
+            {
+                open_options.share_mode(0);
+                open_options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+            }
+            #[cfg(unix)]
+            open_options.custom_flags(libc::O_NOFOLLOW);
+        }
+        if direct && resume_effective {
+            // Open existing without truncation; verify its handle below.
+        } else if direct {
+            // This caller owns the destination. Unlink, never truncate a
+            // possibly shared old inode; create_new rejects a competing path.
+            match compio::fs::remove_file(&part_path_for_write).await {
+                Ok(()) => {}
+                Err(source) if source.kind() == ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::IoAt {
+                        action: "remove file",
+                        path: part_path_for_write.clone(),
+                        source,
+                    })
+                }
+            }
+            open_options.create_new(true);
+        } else {
+            open_options.create(true).truncate(!resume_effective);
+        }
         let out = open_options
             .open(&part_path_for_write)
             .await
@@ -274,6 +516,40 @@ pub(crate) async fn do_prepared_download(
                 path: part_path_for_write.clone(),
                 source: e,
             })?;
+
+        if direct && resume_effective {
+            use compio::driver::ToSharedFd;
+            // Duplicate the already-open file handle, not its path. The shared
+            // Compio handle is thread-local; only the owned clone crosses onto
+            // the blocking worker for its metadata query.
+            let validation = match out.to_shared_fd().try_clone() {
+                Ok(file) => {
+                    crate::compat_fs::run_blocking("validate resumed direct prefix", move || {
+                        Ok(PrefixStamp::read(&file)?)
+                    })
+                    .await
+                }
+                Err(error) => Err(Error::from(error)),
+            }
+            .and_then(|actual| {
+                if Some(actual) == prefix {
+                    Ok(())
+                } else {
+                    Err(Error::Message {
+                        context: "Download error: ",
+                        detail: "Destination changed after prefix verification".into(),
+                    })
+                }
+            });
+            if let Err(error) = validation {
+                return super::download_write::close_http_output(
+                    out,
+                    &part_path_for_write,
+                    Err(error),
+                )
+                .await;
+            }
+        }
 
         // Windows releases unused allocation on handle close. Linux KEEP_SIZE
         // survives close, so resumable files grow as written on that platform.
@@ -393,7 +669,7 @@ pub(crate) async fn do_prepared_download(
 /// MD5, then remove the committed file immediately.
 ///
 /// This is intentionally a small, opt-in live-test primitive. It proves CDN
-/// transfer and atomic commit behavior without pretending to be a retained
+/// transfer and direct writes without pretending to be a retained
 /// install tree: callers must use a dedicated temporary root and must perform
 /// any install, verify, repair, or hardlink assertions separately.
 pub async fn download_and_discard(
@@ -414,11 +690,11 @@ pub async fn download_and_discard(
         })?;
 
     let destination = work_root.join("payload.bin");
-    let partial = super::fs_ops::make_partial_download_path(&destination)?;
     let started = Instant::now();
     let result = do_prepared_download(
         user_agent,
         url,
+        &destination,
         &destination,
         logical_path,
         &ContentHash::md5(expected_md5)?,
@@ -429,10 +705,8 @@ pub async fn download_and_discard(
     )
     .await;
 
-    // A soak run must not accumulate either committed payloads or partial
-    // downloads, including after a failed checksum or connection.
+    // A soak run must not accumulate payloads, including failed transfers.
     let _ = compio::fs::remove_file(&destination).await;
-    let _ = compio::fs::remove_file(&partial).await;
 
     let proof = result?;
     Ok(StreamingDownloadReport {

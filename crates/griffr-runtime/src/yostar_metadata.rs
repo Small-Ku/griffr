@@ -165,9 +165,9 @@ fn invalid(detail: impl Into<String>) -> Error {
 pub fn validate_remote_yostar_manifest(manifest: &YostarManifest) -> Result<()> {
     let mut paths = std::collections::BTreeSet::new();
     for entry in &manifest.files {
-        parse_safe_relative_path("YoStar manifest path", &entry.path)?;
+        let relative = parse_safe_relative_path("YoStar manifest path", &entry.path)?;
         ContentHash::crc64_xz_decimal(&entry.hash)?;
-        let normalized = crate::normalize_logical_path(&entry.path);
+        let normalized = crate::normalize_logical_path(&relative.to_string_lossy());
         if !paths.insert(normalized) {
             return Err(invalid(format!(
                 "manifest contains duplicate/colliding path {:?}",
@@ -251,7 +251,7 @@ pub async fn read_yostar_metadata(install_path: &Path) -> Result<YostarLocalMeta
 
     let mut paths = std::collections::BTreeSet::new();
     for entry in &manifest.files {
-        parse_safe_relative_path("YoStar local manifest path", &entry.path)?;
+        let relative = parse_safe_relative_path("YoStar local manifest path", &entry.path)?;
         ContentHash::crc64_xz_decimal(&entry.hash)?;
         if entry.vc != file_vc(entry) {
             return Err(invalid(format!(
@@ -259,7 +259,7 @@ pub async fn read_yostar_metadata(install_path: &Path) -> Result<YostarLocalMeta
                 entry.path
             )));
         }
-        let normalized = crate::normalize_logical_path(&entry.path);
+        let normalized = crate::normalize_logical_path(&relative.to_string_lossy());
         if !paths.insert(normalized) {
             return Err(invalid(format!(
                 "manifest contains duplicate/colliding path {:?}",

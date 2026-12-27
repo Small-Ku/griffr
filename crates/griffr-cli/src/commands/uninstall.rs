@@ -83,8 +83,11 @@ pub async fn uninstall(path: PathBuf, detach: bool, yes: bool, opts: GlobalOptio
         }
     }
 
+    let write_lock = griffr_runtime::InstallWriteLock::acquire(&target.root).await?;
+    // Re-check ownership under the same lock used by install/update/repair.
+    let target = inspect_uninstall_target(&target.root).await?;
     if detach {
-        detach_install(&target).await?;
+        detach_install(&target, write_lock).await?;
         ui::print_success(format!(
             "Detached Griffr state from {}; game files were kept",
             target.root.display()
@@ -110,7 +113,7 @@ pub async fn uninstall(path: PathBuf, detach: bool, yes: bool, opts: GlobalOptio
     }
 
     let progress = ActivityProgress::new(format!("Deleting {}", target.root.display()));
-    if let Err(error) = remove_dir_all(target.root.clone()).await {
+    if let Err(error) = write_lock.remove_install(false).await {
         progress.fail();
         return Err(error.into());
     }
@@ -235,7 +238,7 @@ fn validate_uninstall_root(candidate: &Path) -> Result<PathBuf> {
     let has_marker = root.join(CONFIG_INI_NAME).is_file()
         || (root.join(YOSTAR_LAUNCHER_CONFIG_NAME).is_file()
             && root.join(YOSTAR_MANIFEST_NAME).is_file())
-        || root.join(GRIFFR_DIR).is_dir()
+        || griffr_runtime::has_private_install_state(&root)?
         || root.join(ASSET_STORAGE_METADATA_NAME).is_file();
     if !has_marker {
         anyhow::bail!(
@@ -286,19 +289,15 @@ async fn persist_uninstall_plan(target: &UninstallTarget) -> Result<()> {
     Ok(())
 }
 
-async fn detach_install(target: &UninstallTarget) -> Result<()> {
+async fn detach_install(
+    target: &UninstallTarget,
+    write_lock: griffr_runtime::InstallWriteLock,
+) -> Result<()> {
     if let Some(layout) = target.storage.clone() {
         let root = target.root.clone();
         compio::runtime::spawn_blocking(move || layout.remove_owner_sentinel_if_owned(&root))
             .await
             .map_err(|_| anyhow::anyhow!("external ownership detach task panicked"))??;
-    }
-
-    let private_state = target.root.join(GRIFFR_DIR);
-    match compio::fs::metadata(&private_state).await {
-        Ok(_) => remove_dir_all(private_state).await?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
     }
 
     for name in [ASSET_STORAGE_METADATA_NAME, UNINSTALL_PLAN_NAME] {
@@ -311,6 +310,7 @@ async fn detach_install(target: &UninstallTarget) -> Result<()> {
             }
         }
     }
+    write_lock.remove_install(true).await?;
     Ok(())
 }
 
@@ -337,6 +337,17 @@ mod tests {
 
         let error = validate_uninstall_root(&target).unwrap_err();
         assert!(error.to_string().contains("no supported launcher metadata"));
+    }
+
+    #[compio::test]
+    async fn lock_only_directory_is_not_uninstallable() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("ordinary");
+        let _lock = griffr_runtime::InstallWriteLock::acquire(&target)
+            .await
+            .unwrap();
+        std::fs::write(target.join("user-file"), b"not a game").unwrap();
+        assert!(validate_uninstall_root(&target).is_err());
     }
 
     #[test]

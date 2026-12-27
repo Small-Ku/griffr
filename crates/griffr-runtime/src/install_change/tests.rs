@@ -630,6 +630,10 @@ fn install_change_process_kill_worker() {
     );
 
     match scenario.as_str() {
+        "write_lock" => {
+            let _lock = InstallWriteLock::acquire_sync(&root).unwrap();
+            crate::test_checkpoint::hit("change.write_lock_held");
+        }
         "marker_new" => {
             let requested = state(
                 InstallChangeKind::Install,
@@ -685,4 +689,74 @@ fn install_change_process_kill_worker() {
         }
         other => panic!("unknown process-kill scenario {other}"),
     }
+}
+
+#[compio::test]
+async fn write_lock_serializes_installation_and_does_not_count_as_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("install");
+    let lock = InstallWriteLock::acquire(&root).await.unwrap();
+    assert!(!install_has_entries(&root).await.unwrap());
+    assert!(InstallWriteLock::acquire(&root).await.is_err());
+    ensure_install_ready(&root).unwrap();
+    let state = state(
+        InstallChangeKind::Install,
+        InstallChangeSource::Manifest,
+        None,
+        "2",
+    );
+    start_install_change(&root, &state).unwrap();
+    assert!(install_has_entries(&root).await.unwrap());
+    finish_install_change(&root, &state).unwrap();
+    assert!(!install_has_entries(&root).await.unwrap());
+    assert!(InstallWriteLock::acquire(&root).await.is_err());
+    drop(lock);
+    assert!(InstallWriteLock::acquire(&root).await.is_ok());
+}
+
+#[test]
+fn write_lock_releases_after_process_kill() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut child, ready) =
+        spawn_process_kill_worker(temp.path(), "write_lock", "change.write_lock_held");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reached = loop {
+        if ready.is_file() {
+            break true;
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let blocked = reached && InstallWriteLock::acquire_sync(temp.path()).is_err();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(reached, "lock fixture failed to reach checkpoint");
+    assert!(
+        blocked,
+        "other process acquired an active installation lock"
+    );
+    assert!(InstallWriteLock::acquire_sync(temp.path()).is_ok());
+}
+
+#[compio::test]
+async fn removing_private_state_preserves_payload_and_releases_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("install");
+    let lock = InstallWriteLock::acquire(&root).await.unwrap();
+    let state = state(
+        InstallChangeKind::Install,
+        InstallChangeSource::Manifest,
+        None,
+        "2",
+    );
+    start_install_change(&root, &state).unwrap();
+    std::fs::write(root.join("payload.bin"), b"payload").unwrap();
+    lock.remove_install(true).await.unwrap();
+    assert_eq!(std::fs::read(root.join("payload.bin")).unwrap(), b"payload");
+    assert!(!griffr_path(&root).exists());
+    let lock = InstallWriteLock::acquire(&root).await.unwrap();
+    lock.remove_install(false).await.unwrap();
+    assert!(!root.exists());
 }

@@ -207,6 +207,7 @@ fn build_patch_plan(
         &VerifiedArtifactCache::default(),
         None,
         &BTreeSet::new(),
+        None,
     )
 }
 
@@ -298,6 +299,7 @@ pub(crate) fn build_patch_plan_with_probe_cache(
     verification_cache: &VerifiedArtifactCache,
     measured_relocation_bytes: Option<u64>,
     excluded_commit_paths: &BTreeSet<String>,
+    direct_expected_files: Option<&BTreeMap<String, griffr_hypergryph_api::GameFileEntry>>,
 ) -> Result<(PatchPlan, PatchCheckReport)> {
     let mut options = options.resolved_for_install(install_root)?;
     if let Some(storage_layout) = read_asset_storage_layout(install_root)? {
@@ -461,6 +463,7 @@ pub(crate) fn build_patch_plan_with_probe_cache(
         archive_entries,
         planned_extract_bytes,
         relocating_vfs_bytes,
+        direct_expected_files,
     )?;
     let install_peak = peaks.install;
     let vfs_peak = if options.external_asset_root.is_some() {

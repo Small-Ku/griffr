@@ -313,7 +313,7 @@ Fetch range 038:D ----|                                        |
 Fetch range 039:E ----+-> Extract shard C -> verify/commit entries --|
 ```
 
-Each regular full-package entry extracts to temporary storage, verifies size and MD5, and atomically replaces its target destination. Controls such as `delete_files.txt` extract to private staging; `FinishArchive` commits controls after all payload shards succeed, removes private staging, and releases archive resources.
+Within an active install change, full-package entries with a target manifest expectation extract directly to their final paths and verify size and MD5 before emitting a proof. Entries without an expectation and nontransactional extraction retain temporary storage and atomic replacement. Controls such as `delete_files.txt` extract to private staging; `FinishArchive` commits controls after all payload shards succeed, removes private staging, and releases archive resources.
 
 Full packages use a path-ownership set: paths assigned to VFS or launcher metadata tasks are omitted from the extraction plan so VFS or metadata tasks remain sole writers. Launcher metadata (`config.ini`, `game_files`, `package_files`) syncs only after final game-file verification, with `config.ini` committed last. Patch packages cannot omit entries; overlapping VFS tasks depend on patch archive roots.
 
@@ -390,7 +390,7 @@ The Dispatcher boundary wraps task runs with `catch_unwind`. A panic becomes a r
 
 Cross-expansion token dependencies are checked before graph mutation. A child cannot depend on its expanding parent, a static descendant of that parent, or a dynamic ancestor that is waiting on it; those references are rejected as cycles instead of surfacing later as an admission deadlock.
 
-The coordinator reports an admission deadlock when unresolved graph nodes remain but there is neither runnable/in-flight work nor a transiently full Dispatcher blocking pool.
+The coordinator reports an admission deadlock when unresolved graph nodes remain but there is neither runnable/in-flight work nor a transiently full Dispatcher blocking pool. On early return or unwinding, the coordinator drops its finish sender and drains outstanding worker completions before returning to the command. This retains the installation write lock through dispatched work and releases completion-owned capacity leases.
 
 ---
 

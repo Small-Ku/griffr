@@ -2,6 +2,15 @@ use super::*;
 
 #[test]
 fn full_archive_commits_verified_entries_and_skips_owned_paths() {
+    full_archive_commit_case(false);
+}
+
+#[test]
+fn transaction_archive_writes_verified_payloads_directly() {
+    full_archive_commit_case(true);
+}
+
+fn full_archive_commit_case(direct: bool) {
     let tmp = tempdir().unwrap();
     let source_dir = crate::griffr_archives_path(tmp.path());
     let install_dir = tmp.path().join("install");
@@ -49,7 +58,21 @@ fn full_archive_commits_verified_entries_and_skips_owned_paths() {
         ])),
     }];
 
-    let result = run_tasks(tasks, TaskPoolConfig::default()).unwrap();
+    let result = if direct {
+        direct_install_marker(&install_dir);
+        let peer = tmp.path().join("shared.bin");
+        std::fs::write(&peer, b"old archive output").unwrap();
+        std::fs::hard_link(&peer, install_dir.join("archive.bin")).unwrap();
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        let result = runner
+            .run_install_files(tasks, TaskProgress::disabled(), &install_dir)
+            .unwrap();
+        assert_eq!(std::fs::read(peer).unwrap(), b"old archive output");
+        assert!(crate::read_install_change(&install_dir).unwrap().is_some());
+        result
+    } else {
+        run_tasks(tasks, TaskPoolConfig::default()).unwrap()
+    };
 
     assert!(result
         .outcomes
@@ -440,25 +463,31 @@ fn patch_archive_extracts_only_selected_payloads_and_direct_entries() {
 #[cfg(feature = "hdiff-patch")]
 #[test]
 fn source_directed_hdiff_archive_applies_and_finishes_marker() {
-    source_directed_hdiff_archive_case(false, false, false);
+    source_directed_hdiff_archive_case(false, false, false, false);
 }
 
 #[cfg(feature = "hdiff-patch")]
 #[test]
 fn unsupported_hdiff_archive_preserves_install_before_direct_commit() {
-    source_directed_hdiff_archive_case(true, false, false);
+    source_directed_hdiff_archive_case(true, false, false, false);
 }
 
 #[cfg(feature = "hdiff-patch")]
 #[test]
 fn patch_archive_preserves_launcher_metadata_owned_by_transaction() {
-    source_directed_hdiff_archive_case(false, true, false);
+    source_directed_hdiff_archive_case(false, true, false, false);
 }
 
 #[cfg(feature = "hdiff-patch")]
 #[test]
 fn root_relative_hdiff_archive_preserves_transaction_metadata() {
-    source_directed_hdiff_archive_case(false, true, true);
+    source_directed_hdiff_archive_case(false, true, true, false);
+}
+
+#[cfg(feature = "hdiff-patch")]
+#[test]
+fn transaction_archive_hdiff_writes_independent_output() {
+    source_directed_hdiff_archive_case(false, true, true, true);
 }
 
 #[cfg(feature = "hdiff-patch")]
@@ -466,6 +495,7 @@ fn source_directed_hdiff_archive_case(
     unsupported: bool,
     protect_metadata: bool,
     root_relative: bool,
+    direct: bool,
 ) {
     let temp = tempdir().unwrap();
     let install = temp.path().join("install");
@@ -519,30 +549,35 @@ fn source_directed_hdiff_archive_case(
         zip.write_all(&bytes).unwrap();
     }
     zip.finish().unwrap();
-    let result = run_tasks(
-        vec![Task::OpenArchive {
-            action: crate::task_pool::ArchiveAction::Extract,
-            base_name: "source-directed-patch".to_string(),
-            source: ArchiveSource::Local(vec![archive]),
-            dest: install.clone(),
-            retention: ArchiveRetention::Ephemeral,
-            password: None,
-            patch_options: crate::PatchApplyOptions::default(),
-            expected_files: archive_expected_files(Vec::new()),
-            excluded_commit_paths: if protect_metadata {
-                std::sync::Arc::new(
-                    ["config.ini", "game_files", "package_files"]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                )
-            } else {
-                Default::default()
-            },
-        }],
-        TaskPoolConfig::default(),
-    )
-    .unwrap();
+    let tasks = vec![Task::OpenArchive {
+        action: crate::task_pool::ArchiveAction::Extract,
+        base_name: "source-directed-patch".to_string(),
+        source: ArchiveSource::Local(vec![archive]),
+        dest: install.clone(),
+        retention: ArchiveRetention::Ephemeral,
+        password: None,
+        patch_options: crate::PatchApplyOptions::default(),
+        expected_files: archive_expected_files(Vec::new()),
+        excluded_commit_paths: if protect_metadata {
+            std::sync::Arc::new(
+                ["config.ini", "game_files", "package_files"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        } else {
+            Default::default()
+        },
+    }];
+    let result = if direct {
+        direct_install_marker(&install);
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        runner
+            .run_install_files(tasks, TaskProgress::disabled(), &install)
+            .unwrap()
+    } else {
+        run_tasks(tasks, TaskPoolConfig::default()).unwrap()
+    };
     if unsupported {
         assert!(
             result.metrics.graph.failed_nodes > 0,

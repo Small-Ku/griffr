@@ -12,6 +12,7 @@ pub(crate) fn run_blocking_task(
     extract_shards: usize,
     event_tx: &flume::Sender<WorkerEvent>,
     observed_storage_read_bytes: &mut Option<u64>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     match task {
         Task::OpenArchive {
@@ -68,13 +69,14 @@ pub(crate) fn run_blocking_task(
             event_tx,
         ),
         task @ Task::Download { resume: None, .. } => {
-            transfer::run_prepare_download(task, max_retries, event_tx)
+            transfer::run_prepare_download(task, max_retries, event_tx, direct_write_root)
         }
         task @ Task::RepairFile { .. } => transfer::run_repair_file(task),
         Task::ExtractArchiveRepairFile { repair } => archive::run_extract_archive_repair_file(
             repair,
             extraction_progress_buffer_bytes,
             event_tx,
+            direct_write_root,
         ),
         Task::VerifyReuseVolume {
             copy_only,
@@ -113,19 +115,27 @@ pub(crate) fn run_blocking_task(
             work,
             archive_index,
             patch_check,
-        } => {
-            archive::run_save_patch_plan(work, archive_index, patch_check, extract_shards, event_tx)
-        }
-        Task::ExtractArchiveShard { shard } => {
-            archive::run_extract_archive_shard(shard, extraction_progress_buffer_bytes, event_tx)
-        }
+        } => archive::run_save_patch_plan(
+            work,
+            archive_index,
+            patch_check,
+            extract_shards,
+            event_tx,
+            direct_write_root,
+        ),
+        Task::ExtractArchiveShard { shard } => archive::run_extract_archive_shard(
+            shard,
+            extraction_progress_buffer_bytes,
+            event_tx,
+            direct_write_root,
+        ),
         Task::RetainArchiveVolume { work, volume_index } => {
             archive::run_retain_archive_volume(work, volume_index, event_tx)
         }
         Task::FinishArchive { work } => archive::run_finish_archive(work),
         Task::PreparePatchApply { patch } => archive::run_prepare_patch_apply(patch, event_tx),
         Task::ApplyPatchEntry { patch, entry_index } => {
-            archive::run_apply_patch_entry(patch, entry_index, event_tx)
+            archive::run_apply_patch_entry(patch, entry_index, event_tx, direct_write_root)
         }
         Task::CommitHdiffPatchEntry {
             patch,
@@ -167,6 +177,7 @@ pub(crate) async fn run_async_task(
     download_progress_buffer_bytes: usize,
     user_agent: &str,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     match task {
         Task::FetchArchiveRepairFile { repair } => {
@@ -206,12 +217,13 @@ pub(crate) async fn run_async_task(
                 download_progress_buffer_bytes,
                 user_agent,
                 event_tx,
+                direct_write_root,
             )
             .await
         }
         task @ Task::ReuseFile {
             copy_only: true, ..
-        } => transfer::run_copy_reuse_file(task, event_tx).await,
+        } => transfer::run_copy_reuse_file(task, event_tx, direct_write_root).await,
         Task::ReuseFile {
             copy_only: false, ..
         } => unreachable!("hardlink reuse routed to async I/O runner"),

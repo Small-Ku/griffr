@@ -250,7 +250,11 @@ pub(super) async fn download_and_extract_archives_from_dir(
             .with_commit(commit_lane)
             .with_patch(patch_lane)
             .with_delete(delete_lane);
-        let result = task_pool_runner.run_graph(graph.build_checked()?, task_progress)?;
+        let result = task_pool_runner.run_install_graph(
+            graph.build_checked()?,
+            task_progress,
+            install_path,
+        )?;
         progress_session.finish();
         progress.finish();
 
@@ -352,7 +356,8 @@ pub(super) async fn download_and_extract_archives_from_dir(
         .with_commit(commit_lane)
         .with_patch(patch_lane)
         .with_delete(delete_lane);
-    let result = task_pool_runner.run_graph(graph.build_checked()?, task_progress)?;
+    let result =
+        task_pool_runner.run_install_graph(graph.build_checked()?, task_progress, install_path)?;
     progress_session.finish();
     progress.finish();
 

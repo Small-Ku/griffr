@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,16 @@ impl ManagedResourceFile {
 struct ResourceBaselineState {
     identity: ResourceIdentity,
     files: Vec<ManagedResourceFile>,
+}
+
+fn resource_baseline_state(
+    identity: ResourceIdentity,
+    files: &[ManagedResourceFile],
+) -> ResourceBaselineState {
+    ResourceBaselineState {
+        identity,
+        files: files.to_vec(),
+    }
 }
 
 fn state_path(install_root: &Path) -> PathBuf {
@@ -95,6 +106,7 @@ async fn prune_previous_files(
     streaming_assets_root: &Path,
     previous: Option<&ResourceBaselineState>,
     current_files: &[ManagedResourceFile],
+    protected_paths: BTreeSet<String>,
 ) -> Result<()> {
     let Some(previous) = previous else {
         return Ok(());
@@ -117,31 +129,40 @@ async fn prune_previous_files(
         jobs.push((streaming_assets_root.join(relative), file.expectation()));
     }
 
+    let protected_paths = std::sync::Arc::new(protected_paths);
     let prune_jobs = stream::iter(jobs)
-        .map(|(path, expectation)| async move {
-            crate::compat_fs::run_blocking("resource baseline prune", move || {
-                if !std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-                    return Ok(false);
-                }
-                // A state record grants permission to remove only the exact artifact
-                // Griffr committed previously. Preserve user- or game-modified files.
-                if crate::task_pool::fs_ops::verify_artifact(
-                    &path,
-                    &expectation,
-                    ArtifactSource::Existing,
-                )
-                .is_err()
-                {
-                    return Ok(false);
-                }
-                std::fs::remove_file(&path).map_err(|source| Error::IoAt {
-                    action: "remove file or directory",
-                    path: path.clone(),
-                    source,
-                })?;
-                Ok(true)
-            })
-            .await
+        .map(|(path, expectation)| {
+            let protected_paths = protected_paths.clone();
+            async move {
+                crate::compat_fs::run_blocking("resource baseline prune", move || {
+                    // Protect every target claim, including paths owned by game_files
+                    // and aliases through a relocated StreamingAssets directory.
+                    if protected_paths.contains(&crate::artifact::physical_path_key(&path)) {
+                        return Ok(false);
+                    }
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                        return Ok(false);
+                    }
+                    // A state record grants permission to remove only the exact artifact
+                    // Griffr committed previously. Preserve user- or game-modified files.
+                    if crate::task_pool::fs_ops::verify_artifact(
+                        &path,
+                        &expectation,
+                        ArtifactSource::Existing,
+                    )
+                    .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    std::fs::remove_file(&path).map_err(|source| Error::IoAt {
+                        action: "remove file or directory",
+                        path: path.clone(),
+                        source,
+                    })?;
+                    Ok(true)
+                })
+                .await
+            }
         })
         .buffered(super::RESOURCE_PRUNE_CONCURRENCY);
     futures_util::pin_mut!(prune_jobs);
@@ -154,6 +175,96 @@ async fn prune_previous_files(
         remove_empty_dirs_recursive(streaming_assets_root.join("VFS")).await?;
     }
     Ok(())
+}
+
+async fn matching_pending(path: &Path, next: &ResourceBaselineState) -> Result<bool> {
+    let Some(pending) = read_state(path).await? else {
+        return Ok(false);
+    };
+    if &pending != next {
+        return Err(Error::Message {
+            context: "VFS state error: ",
+            detail: format!(
+                "Pending resource baseline plan at {} differs from the current release; finish or inspect the pending change before changing resource identity",
+                path.display()
+            ),
+        });
+    }
+    Ok(true)
+}
+
+/// Reclaim obsolete managed resources after the update's archive/HDiff DAG
+/// has finished and before the remaining integrity and resource tasks start.
+/// The caller holds the installation write lock and has finished all patch
+/// consumers. Do not publish manifests or change the committed baseline here.
+/// Returns true when the update's prune pass has run, so final publication
+/// must not repeat it without the complete target ownership set.
+pub async fn prune_update_resources(
+    content: &crate::ContentPlan,
+    plan: &VfsTaskPlan,
+) -> Result<bool> {
+    let Some(identity) = plan.identity.as_ref() else {
+        return Ok(false);
+    };
+    let root = content.install_root();
+    let marker = {
+        let root = root.to_path_buf();
+        crate::compat_fs::run_blocking("read update marker", move || {
+            crate::read_install_change(&root)
+        })
+        .await?
+    };
+    let Some(marker) = marker else {
+        return Err(Error::Message {
+            context: "VFS state error: ",
+            detail: "Resource pruning requires an active install change".into(),
+        });
+    };
+    // update also closes interrupted installs; leave their existing final
+    // publication/prune order alone.
+    if marker.kind != crate::InstallChangeKind::Update {
+        return Ok(false);
+    }
+    let release = &content.snapshot().release;
+    if !marker.sync_vfs
+        || marker.resource_identity.as_ref() != Some(identity)
+        || !marker.matches_release(
+            &release.version,
+            Some(&release.file_path),
+            release.game_files_md5.as_deref(),
+        )
+        || !plan.streaming_assets_root.starts_with(root)
+    {
+        return Err(Error::Message {
+            context: "VFS state error: ",
+            detail: "Resource prune plan does not match the active update".into(),
+        });
+    }
+    let next = resource_baseline_state(identity.clone(), &plan.managed_files);
+    matching_pending(&pending_path(root), &next).await?;
+    let previous = read_state(&state_path(root)).await?;
+    if previous.is_none() {
+        return Ok(true);
+    }
+    let paths = content
+        .planned_files()
+        .map(|file| file.physical_path.clone())
+        .collect::<Vec<_>>();
+    let protected = crate::compat_fs::run_blocking("resolve target resource claims", move || {
+        Ok(paths
+            .iter()
+            .map(|path| crate::artifact::physical_path_key(path))
+            .collect())
+    })
+    .await?;
+    prune_previous_files(
+        &plan.streaming_assets_root,
+        previous.as_ref(),
+        &plan.managed_files,
+        protected,
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Publish a verified resource-baseline plan as one recoverable change.
@@ -172,10 +283,7 @@ pub async fn finish_vfs_plan(
         return Ok(());
     };
 
-    let next = ResourceBaselineState {
-        identity,
-        files: plan.managed_files.clone(),
-    };
+    let next = resource_baseline_state(identity, &plan.managed_files);
     let state_path = state_path(install_root);
     let pending_path = pending_path(install_root);
     compio::fs::create_dir_all(griffr_path(install_root))
@@ -187,17 +295,7 @@ pub async fn finish_vfs_plan(
         })?;
 
     let previous = read_state(&state_path).await?;
-    if let Some(pending) = read_state(&pending_path).await? {
-        if pending != next {
-            return Err(Error::Message {
-                context: "VFS state error: ",
-                detail: format!(
-                    "Pending resource baseline plan at {} differs from the current release; finish or inspect the pending change before changing resource identity",
-                    pending_path.display()
-                ),
-            });
-        }
-    } else {
+    if !matching_pending(&pending_path, &next).await? {
         write_state(&pending_path, &next)?;
     }
 
@@ -210,6 +308,7 @@ pub async fn finish_vfs_plan(
             &plan.streaming_assets_root,
             previous.as_ref(),
             &plan.managed_files,
+            BTreeSet::new(),
         )
         .await?;
     }
@@ -222,6 +321,174 @@ mod tests {
     use md5::Digest;
 
     use super::*;
+
+    fn update_fixture(root: &Path) -> (crate::ContentPlan, VfsTaskPlan, crate::InstallChangeState) {
+        use griffr_hypergryph_api::{GameFileEntry, PackageInfo};
+
+        let streaming = root.join("Endfield_Data/StreamingAssets");
+        let old_md5 = griffr_core::to_hex(&md5::Md5::digest(b"same"));
+        let file = |path: &str| ManagedResourceFile {
+            path: path.into(),
+            size: 4,
+            md5: old_md5.clone(),
+        };
+        let identity = |version: &str| ResourceIdentity {
+            res_version: version.into(),
+            manifests: Vec::new(),
+        };
+        let previous = ResourceBaselineState {
+            identity: identity("r1"),
+            files: [
+                "VFS/obsolete.bin",
+                "VFS/modified.bin",
+                "VFS/core.bin",
+                "VFS/retained.bin",
+                "VFS/missing.bin",
+            ]
+            .into_iter()
+            .map(file)
+            .collect(),
+        };
+        std::fs::create_dir_all(streaming.join("VFS")).unwrap();
+        std::fs::create_dir_all(griffr_path(root)).unwrap();
+        for old in &previous.files {
+            if old.path != "VFS/missing.bin" {
+                std::fs::write(streaming.join(&old.path), b"same").unwrap();
+            }
+        }
+        std::fs::write(streaming.join("VFS/modified.bin"), b"user").unwrap();
+        std::fs::write(streaming.join("VFS/unowned.bin"), b"same").unwrap();
+        std::fs::write(root.join("config.ini"), b"old metadata").unwrap();
+        write_state(&state_path(root), &previous).unwrap();
+        let managed_files = vec![file("VFS/retained.bin"), file("VFS/new.bin")];
+        let claims = managed_files
+            .iter()
+            .map(|file| crate::ArtifactClaim::new(streaming.join(&file.path), file.expectation()))
+            .collect::<Vec<_>>();
+        let plan = VfsTaskPlan {
+            streaming_assets_root: streaming,
+            claims,
+            managed_files,
+            identity: Some(identity("r2")),
+            ..Default::default()
+        };
+        let release_path = "https://example.invalid/files";
+        let manifest = crate::GameManifestSnapshot {
+            release: crate::ReleaseIdentity {
+                version: "1.1".into(),
+                file_path: release_path.into(),
+                game_files_md5: None,
+            },
+            package: PackageInfo {
+                packs: Vec::new(),
+                total_size: "4".into(),
+                file_path: release_path.into(),
+                game_files_md5: None,
+            },
+            entries: vec![GameFileEntry {
+                path: "Endfield_Data/StreamingAssets/VFS/core.bin".into(),
+                size: 4,
+                md5: old_md5,
+            }],
+            encrypted_game_files: Default::default(),
+        };
+        let content = crate::ContentPlan::from_snapshot(root, manifest, &plan.claims).unwrap();
+        let marker = crate::InstallChangeState::new(
+            crate::InstallChangeKind::Update,
+            crate::InstallChangeSource::PatchArchive,
+            griffr_core::GameTarget::hypergryph(
+                griffr_core::GameId::ENDFIELD,
+                griffr_core::RegionId::Cn,
+                griffr_core::ChannelPair::parse(griffr_core::RegionId::Cn, None, None).unwrap(),
+            )
+            .unwrap(),
+            Some("1.0".into()),
+            "1.1",
+            None,
+            Vec::new(),
+            true,
+        )
+        .with_game_files_path(release_path)
+        .with_resource_identity(plan.identity.clone());
+        (content, plan, marker)
+    }
+
+    #[compio::test]
+    async fn update_prunes_before_repair_and_preserves_target_claims_on_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (content, plan, marker) = update_fixture(root);
+        let _lock = crate::InstallWriteLock::acquire(root).await.unwrap();
+        crate::start_install_change(root, &marker).unwrap();
+        let previous = std::fs::read(state_path(root)).unwrap();
+        let streaming = &plan.streaming_assets_root;
+
+        // The obsolete bytes disappear before any new resource is written.
+        assert!(prune_update_resources(&content, &plan).await.unwrap());
+        assert!(!streaming.join("VFS/obsolete.bin").exists());
+        assert!(!streaming.join("VFS/new.bin").exists());
+        assert_eq!(std::fs::read(state_path(root)).unwrap(), previous);
+        assert!(!pending_path(root).exists());
+        assert_eq!(
+            std::fs::read(root.join("config.ini")).unwrap(),
+            b"old metadata"
+        );
+        assert_eq!(
+            crate::read_install_change(root)
+                .unwrap()
+                .unwrap()
+                .target_version,
+            "1.1"
+        );
+        assert_eq!(
+            std::fs::read(streaming.join("VFS/modified.bin")).unwrap(),
+            b"user"
+        );
+        for path in ["VFS/core.bin", "VFS/retained.bin", "VFS/unowned.bin"] {
+            assert_eq!(std::fs::read(streaming.join(path)).unwrap(), b"same");
+        }
+
+        // Simulate stopping after reclamation, before resource closure.
+        // The original committed state still supplies the deletion authority;
+        // missing files are harmless and no new recovery journal is required.
+        assert!(prune_update_resources(&content, &plan).await.unwrap());
+        std::fs::write(streaming.join("VFS/new.bin"), b"same").unwrap();
+        finish_vfs_plan(root, &plan, false).await.unwrap();
+        assert_eq!(
+            read_state(&state_path(root)).await.unwrap().unwrap().files,
+            plan.managed_files
+        );
+        assert!(!pending_path(root).exists());
+        assert!(streaming.join("VFS/core.bin").exists());
+        assert!(streaming.join("VFS/modified.bin").exists());
+        assert!(streaming.join("VFS/unowned.bin").exists());
+    }
+
+    #[compio::test]
+    async fn update_prune_requires_matching_active_resource_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (content, plan, marker) = update_fixture(root);
+        let obsolete = plan.streaming_assets_root.join("VFS/obsolete.bin");
+        assert!(prune_update_resources(&content, &plan).await.is_err());
+        assert!(obsolete.exists());
+
+        let _lock = crate::InstallWriteLock::acquire(root).await.unwrap();
+        crate::start_install_change(root, &marker).unwrap();
+        let mut mismatched = plan.clone();
+        mismatched.identity.as_mut().unwrap().res_version = "other".into();
+        assert!(prune_update_resources(&content, &mismatched).await.is_err());
+        assert!(obsolete.exists());
+
+        let previous = read_state(&state_path(root)).await.unwrap().unwrap();
+        write_state(&pending_path(root), &previous).unwrap();
+        assert!(prune_update_resources(&content, &plan).await.is_err());
+        assert!(obsolete.exists());
+        assert!(!prune_update_resources(&content, &VfsTaskPlan::default())
+            .await
+            .unwrap());
+        assert!(obsolete.exists());
+    }
 
     #[compio::test]
     async fn prune_preserves_modified_previous_resource() {
@@ -252,7 +519,7 @@ mod tests {
             ],
         };
 
-        prune_previous_files(&streaming, Some(&previous), &[])
+        prune_previous_files(&streaming, Some(&previous), &[], BTreeSet::new())
             .await
             .unwrap();
 

@@ -56,6 +56,8 @@ A pending file pins the resource version and index identity across resume.
 
 Obsolete cleanup removes files only if they were recorded in the prior baseline, are absent from the new plan, and match their previous size and MD5. Modified files remain on disk.
 
+During an update with a resource index, the obsolete-resource pass runs after the archive/HDiff DAG and before the remaining integrity and resource tasks. It also protects every physical destination in the target ContentPlan, including game_files claims, and requires the active install-change marker to match the release and resource identity. The committed baseline and any matching pending state remain unchanged during this pass. Missing obsolete files are harmless on retry. Final publication does not repeat the prune pass without the target ownership set. Index documents, the new baseline, and launcher metadata retain their existing commit order. An interrupted install being closed by update retains its original final prune order.
+
 ---
 
 ## 4. Final Integrity Scope

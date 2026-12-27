@@ -238,10 +238,13 @@ impl YostarApiClient {
                 detail: format!("manifest URL returned {status}: {body}"),
             });
         }
-        response.json().await.map_err(|error| Error::Message {
-            context: "YoStar API error: ",
-            detail: format!("failed to parse game manifest from {url}: {error}"),
-        })
+        let mut manifest: YostarManifest =
+            response.json().await.map_err(|error| Error::Message {
+                context: "YoStar API error: ",
+                detail: format!("failed to parse game manifest from {url}: {error}"),
+            })?;
+        normalize_manifest_paths(&mut manifest)?;
+        Ok(manifest)
     }
 
     pub async fn cdn_config(&self) -> Result<YostarCdnConfig> {
@@ -263,6 +266,51 @@ impl YostarApiClient {
             cdn,
         })
     }
+}
+
+/// YoStar manifests can list the same root-relative file with one or two
+/// leading forward slashes. Canonicalize those provider markers and collapse
+/// only duplicate entries whose size and hash agree. Runtime path validation
+/// still rejects traversal, drive paths, and backslash UNC inputs.
+fn normalize_manifest_paths(manifest: &mut YostarManifest) -> Result<()> {
+    let mut indexes = std::collections::BTreeMap::new();
+    let mut files: Vec<YostarManifestEntry> = Vec::with_capacity(manifest.files.len());
+    for mut entry in std::mem::take(&mut manifest.files) {
+        let path = std::mem::take(&mut entry.path);
+        let relative = if let Some(relative) = path.strip_prefix("//") {
+            relative
+        } else if let Some(relative) = path.strip_prefix('/') {
+            relative
+        } else {
+            path.as_str()
+        };
+        if relative.is_empty() || relative.starts_with(['/', '\\']) {
+            return Err(Error::Message {
+                context: "YoStar API error: ",
+                detail: format!("manifest contains an invalid root-relative path {path:?}"),
+            });
+        }
+        entry.path = relative.to_string();
+        let key = entry
+            .path
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if let Some(index) = indexes.get(&key).copied() {
+            let existing: &YostarManifestEntry = &files[index];
+            if existing.size != entry.size || existing.hash != entry.hash {
+                return Err(Error::Message {
+                    context: "YoStar API error: ",
+                    detail: format!("manifest contains conflicting duplicate path {path:?}"),
+                });
+            }
+            continue;
+        }
+        indexes.insert(key, files.len());
+        files.push(entry);
+    }
+    manifest.files = files;
+    Ok(())
 }
 
 impl YostarManifest {
@@ -378,6 +426,75 @@ mod tests {
             manifest.file_url("https://cdn.example/root/", &manifest.files[0]),
             "https://cdn.example/root/game/files/a%20b/%5Bx%5D.bin"
         );
+
+        let root_marked: YostarManifest = serde_json::from_str(
+            r#"{"source":"game/files","file":[{"path":"//Arknights.exe","size":"9","hash":"11051210869376104954"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            root_marked.file_url("https://cdn.example/root/", &root_marked.files[0]),
+            "https://cdn.example/root/game/files/Arknights.exe"
+        );
+    }
+
+    #[test]
+    fn manifest_normalizes_root_markers_and_collapses_identical_aliases() {
+        let mut manifest = YostarManifest {
+            source: "files".to_string(),
+            files: vec![
+                YostarManifestEntry {
+                    path: "//Arknights.exe".to_string(),
+                    size: 9,
+                    hash: "123".to_string(),
+                },
+                YostarManifestEntry {
+                    path: "/Arknights.exe".to_string(),
+                    size: 9,
+                    hash: "123".to_string(),
+                },
+                YostarManifestEntry {
+                    path: "//Arknights_Data/file.bin".to_string(),
+                    size: 12,
+                    hash: "456".to_string(),
+                },
+            ],
+        };
+        normalize_manifest_paths(&mut manifest).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        assert_eq!(manifest.files[0].path, "Arknights.exe");
+        assert_eq!(manifest.files[1].path, "Arknights_Data/file.bin");
+    }
+
+    #[test]
+    fn manifest_rejects_ambiguous_roots_and_conflicting_aliases() {
+        for path in ["///server/share.bin", "//\\server\\share.bin", "/"] {
+            let mut manifest = YostarManifest {
+                source: "files".to_string(),
+                files: vec![YostarManifestEntry {
+                    path: path.to_string(),
+                    size: 1,
+                    hash: "1".to_string(),
+                }],
+            };
+            assert!(normalize_manifest_paths(&mut manifest).is_err(), "{path:?}");
+        }
+
+        let mut conflicting = YostarManifest {
+            source: "files".to_string(),
+            files: vec![
+                YostarManifestEntry {
+                    path: "//Arknights.exe".to_string(),
+                    size: 9,
+                    hash: "123".to_string(),
+                },
+                YostarManifestEntry {
+                    path: "/Arknights.exe".to_string(),
+                    size: 10,
+                    hash: "456".to_string(),
+                },
+            ],
+        };
+        assert!(normalize_manifest_paths(&mut conflicting).is_err());
     }
 
     #[test]

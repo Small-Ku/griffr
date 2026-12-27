@@ -117,6 +117,12 @@ pub async fn ensure_yostar_files_with_pool(
         return Ok(summary);
     }
 
+    if crate::read_install_change(install_path)?.is_none() {
+        return Err(Error::Message {
+            context: "Install change error: ",
+            detail: "YoStar writes require an active install change".into(),
+        });
+    }
     let root = install_path.to_path_buf();
     let targets = planned
         .iter()
@@ -151,7 +157,7 @@ pub async fn ensure_yostar_files_with_pool(
                 transfer_class: TransferClass::General,
                 archive_repair: None,
             };
-            tasks.push(if skip_destination_check {
+            tasks.push(if skip_destination_check && index == 0 {
                 Task::materialize_file(spec)
             } else if metadata_only.contains(&normalize_logical_path(&entry.path)) {
                 Task::ensure_file_metadata(spec)
@@ -162,7 +168,7 @@ pub async fn ensure_yostar_files_with_pool(
         let task_progress = TaskProgress::new(progress.clone())
             .with_verify(ProgressLane::FILE_ENSURE_VERIFY, tasks.len())
             .with_download(ProgressLane::FILE_ENSURE_DOWNLOAD);
-        match runner.run_batch(tasks, task_progress) {
+        match runner.run_install_files(tasks, task_progress, install_path) {
             Ok(result) => match summarize_result(result.outcomes, &result.metrics.graph, true) {
                 Ok(summary) => {
                     if summary.issues.is_empty() {
@@ -476,6 +482,24 @@ mod tests {
         });
     }
 
+    fn start_test_change(root: &Path) {
+        let state = crate::InstallChangeState::new(
+            crate::InstallChangeKind::Repair,
+            crate::InstallChangeSource::Repair,
+            griffr_core::GameTarget::yostar(
+                griffr_core::GameId::ARKNIGHTS,
+                griffr_core::RegionId::Jp,
+            )
+            .unwrap(),
+            Some("1".into()),
+            "1",
+            None,
+            Vec::new(),
+            false,
+        );
+        crate::start_install_change(root, &state).unwrap();
+    }
+
     #[test]
     fn normal_update_trusts_same_manifest_size_but_full_verify_hashes() {
         compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -483,6 +507,7 @@ mod tests {
             std::fs::write(temp.path().join("data.bin"), b"abcdefghi").unwrap();
             let manifest = manifest();
             let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+            start_test_change(temp.path());
             let summary = ensure_yostar_files_with_pool(
                 temp.path(),
                 Some(&manifest),
@@ -525,6 +550,7 @@ mod tests {
             std::fs::write(source.path().join("data.bin"), b"123456789").unwrap();
             let manifest = manifest();
             let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+            start_test_change(temp.path());
             let summary = verify_yostar_files_with_pool(
                 temp.path(),
                 &manifest,

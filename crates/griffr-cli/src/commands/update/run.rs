@@ -34,7 +34,16 @@ pub(super) async fn update_internal(
     require_staged_predownload: bool,
     opts: GlobalOptions,
 ) -> Result<()> {
-    let mut local = detect_local_install(&path).await?;
+    let root = griffr_runtime::resolve_install_path(&path).await?;
+    if !griffr_runtime::path_is_dir_or_err(&root).await? {
+        anyhow::bail!("Install directory does not exist: {}", root.display());
+    }
+    let _write_lock = if opts.is_dry_run() {
+        None
+    } else {
+        Some(griffr_runtime::InstallWriteLock::acquire(&root).await?)
+    };
+    let mut local = detect_local_install(&root).await?;
     if local.backend() == BackendKind::Yostar {
         let mut reuse = explicit_reuse_paths;
         reuse.extend(peer_reuse_paths);

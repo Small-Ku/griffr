@@ -550,6 +550,7 @@ fn verified_file_callback_can_commit_before_a_later_entry_fails() -> Result<()> 
             &expected,
             64 * 1024,
             |_| {},
+            None,
             |source, normalized, _digest| {
                 if normalized == "second.bin" {
                     return Err(Error::Message {

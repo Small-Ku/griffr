@@ -2,10 +2,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use griffr_hypergryph_api::client::ApiClient;
-use griffr_runtime::task_pool::{Task, TaskOutcome, TaskPoolRunner, TaskProgress};
+use griffr_runtime::task_pool::{
+    InstallPayloadWriteMode, Task, TaskOutcome, TaskPoolRunner, TaskProgress,
+};
 use griffr_runtime::{
-    finish_vfs_plan, is_launcher_metadata_path, run_integrity_pool, sync_launcher_metadata,
-    ContentPlan, IntegritySelection, ProgressLane, VfsTaskPlan,
+    finish_vfs_plan, is_launcher_metadata_path, prune_update_resources, run_integrity_pool,
+    sync_launcher_metadata, ContentPlan, IntegritySelection, ProgressLane, VfsTaskPlan,
 };
 
 use crate::progress::CountAndByteProgress;
@@ -36,13 +38,19 @@ pub(super) async fn verify_updated_install(
         .await
         .context("Failed to refresh update delivery URLs")?;
     let install_path = content_plan.install_root().to_path_buf();
+    // The archive/patch DAG has completed, including its final base consumers.
+    // Reclaim obsolete managed resources before starting independent repairs.
+    let early_prune_ran = prune_update_resources(content_plan, &vfs_plan)
+        .await
+        .context("Failed to reclaim obsolete resources before update verification")?;
     if skip_verify {
         run_extra_tasks_without_integrity(
             std::mem::take(&mut vfs_plan.tasks),
+            &install_path,
             opts,
             task_pool_runner,
         )?;
-        finish_vfs_plan(&install_path, &vfs_plan, true)
+        finish_vfs_plan(&install_path, &vfs_plan, !early_prune_ran)
             .await
             .context("Failed to finish the resource baseline after update tasks")?;
         ui::print_info(
@@ -82,6 +90,7 @@ pub(super) async fn verify_updated_install(
         selection,
         &verified_artifacts,
         true,
+        InstallPayloadWriteMode::Direct,
         reuse_roots,
         allow_copy_fallback,
         false,
@@ -116,7 +125,7 @@ pub(super) async fn verify_updated_install(
         );
     }
 
-    finish_vfs_plan(&install_path, &vfs_plan, true)
+    finish_vfs_plan(&install_path, &vfs_plan, !early_prune_ran)
         .await
         .context("Failed to finish the resource baseline after update verification")?;
     content_plan
@@ -131,6 +140,7 @@ pub(super) async fn verify_updated_install(
 
 fn run_extra_tasks_without_integrity(
     extra_tasks: Vec<Task>,
+    install_path: &std::path::Path,
     opts: &GlobalOptions,
     task_pool_runner: &mut TaskPoolRunner,
 ) -> Result<()> {
@@ -150,7 +160,11 @@ fn run_extra_tasks_without_integrity(
         .with_verify(verify_lane, extra_tasks.len())
         .with_download(download_lane);
     let result = task_pool_runner
-        .run_batch(extra_tasks, task_progress)
+        .run_install_graph(
+            griffr_runtime::task_pool::TaskGraph::from_tasks(extra_tasks),
+            task_progress,
+            install_path,
+        )
         .context("Failed to run extra DAG tasks during deferred verification")?;
     progress_session.finish();
     progress.finish();

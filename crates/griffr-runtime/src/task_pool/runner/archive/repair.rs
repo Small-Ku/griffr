@@ -186,6 +186,7 @@ pub(crate) fn run_extract_archive_repair_file(
     repair: ArchiveFileRepairTask,
     progress_buffer_bytes: usize,
     event_tx: &flume::Sender<WorkerEvent>,
+    direct_write_root: Option<&std::path::Path>,
 ) -> TaskRun {
     let extractor = MultiVolumeExtractor::from_layout(repair.work.layout.clone());
     let expectation = ArtifactExpectation::new(
@@ -194,6 +195,19 @@ pub(crate) fn run_extract_archive_repair_file(
         Some(repair.expected_size),
     );
     let mut committed_proof = None;
+    // The repair task may refer to a relocated resource. Only use the direct
+    // archive path when it is the exact destination claimed by this task.
+    let direct_write_root = direct_write_root.filter(|root| {
+        crate::task_pool::fs_ops::path_safety::archive_direct_destination(
+            Some(root),
+            &repair.logical_path,
+            repair
+                .work
+                .expected_files
+                .get(&repair.logical_path.to_ascii_lowercase()),
+        )
+        .is_some_and(|path| path == repair.dest)
+    });
     let result = extractor.extract_entries_with_progress_and_file(
         &repair.staging_dir,
         None,
@@ -202,6 +216,7 @@ pub(crate) fn run_extract_archive_repair_file(
         &repair.work.expected_files,
         progress_buffer_bytes,
         |_| {},
+        direct_write_root,
         |source, _normalized, digest| {
             let digest = digest.as_ref().ok_or_else(|| Error::Message {
                 context: "Extraction error: ",

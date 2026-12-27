@@ -62,6 +62,19 @@ struct TaskFinish {
     run: TaskRun,
 }
 
+/// A coordinator error must not return to an installation caller while a
+/// dispatched worker can still write. Drop the coordinator sender first,
+/// then consume any outstanding finishes (including their capacity leases).
+struct DrainWorkerFinishes(flume::Receiver<TaskFinish>);
+
+impl Drop for DrainWorkerFinishes {
+    fn drop(&mut self) {
+        while let Ok(finish) = self.0.recv() {
+            drop(finish);
+        }
+    }
+}
+
 enum DispatchAttempt {
     Submitted,
     BlockingPoolBusy(Vec<ScheduledTask>),
@@ -316,10 +329,46 @@ impl TaskPoolRunner {
         self.run_graph(TaskGraph::from_tasks(root_tasks), progress)
     }
 
+    pub(crate) fn run_install_files(
+        &mut self,
+        root_tasks: Vec<Task>,
+        progress: TaskProgress,
+        install_root: &std::path::Path,
+    ) -> Result<TaskPoolResult> {
+        self.run_install_graph(TaskGraph::from_tasks(root_tasks), progress, install_root)
+    }
+
+    /// Execute an install-change graph whose payload outputs may be incomplete
+    /// until the caller completes the transaction. The caller must hold the
+    /// installation's write lock across planning, execution and metadata commit.
+    pub fn run_install_graph(
+        &mut self,
+        graph: TaskGraph,
+        progress: TaskProgress,
+        install_root: &std::path::Path,
+    ) -> Result<TaskPoolResult> {
+        if crate::read_install_change(install_root)?.is_none() {
+            return Err(Error::Message {
+                context: "Install change error: ",
+                detail: "Direct writes require an active install change".into(),
+            });
+        }
+        self.run_graph_with_direct_writes(graph, progress, Some(install_root))
+    }
+
     pub fn run_graph(
+        &mut self,
+        graph: TaskGraph,
+        progress: TaskProgress,
+    ) -> Result<TaskPoolResult> {
+        self.run_graph_with_direct_writes(graph, progress, None)
+    }
+
+    fn run_graph_with_direct_writes(
         &mut self,
         mut graph: TaskGraph,
         progress: TaskProgress,
+        direct_write_root: Option<&std::path::Path>,
     ) -> Result<TaskPoolResult> {
         let _waiters = self.global_capacity.clear_waiters_on_run_exit();
         // Keep late events from a failed coordinator isolated to its batch.
@@ -354,6 +403,7 @@ impl TaskPoolRunner {
             &mut volume_keys,
             ready_frontier_limit,
             &mut scheduler_trace,
+            direct_write_root,
         );
         let initial_routing_time = initial_routing_started_at.elapsed();
         let (initial_volume_cache_hits, initial_volume_cache_misses) = volume_keys.stats();
@@ -368,7 +418,11 @@ impl TaskPoolRunner {
             "task graph initial routing"
         );
 
-        let (finish_tx, finish_rx) = flume::unbounded::<TaskFinish>();
+        let (sender, finish_rx) = flume::unbounded::<TaskFinish>();
+        // Local variables drop in reverse declaration order. Keep this guard
+        // alive until the coordinator's own sender has been dropped.
+        let _drain_workers = DrainWorkerFinishes(finish_rx.clone());
+        let finish_tx = sender;
         let mut in_flight = 0usize;
         let mut first_task_start = None;
         let mut progress = TaskProgressReducer::new(progress);
@@ -384,6 +438,7 @@ impl TaskPoolRunner {
                 ready_frontier_limit,
                 in_flight,
                 &mut scheduler_trace,
+                direct_write_root,
             );
             let mut worker_events_handled = 0usize;
             for _ in 0..MAX_WORKER_EVENTS_PER_TICK {
@@ -453,6 +508,7 @@ impl TaskPoolRunner {
                         scheduled.pop().expect("single scheduled task missing"),
                         finish_tx.clone(),
                         &event_tx,
+                        direct_write_root,
                     )?
                 };
                 match attempt {
@@ -491,6 +547,7 @@ impl TaskPoolRunner {
                         &mut volume_keys,
                         ready_frontier_limit,
                         &mut scheduler_trace,
+                        direct_write_root,
                     ) > 0
                 {
                     continue;
@@ -713,7 +770,24 @@ impl TaskPoolRunner {
         scheduled: ScheduledTask,
         finish_tx: flume::Sender<TaskFinish>,
         event_tx: &flume::Sender<WorkerEvent>,
+        direct_write_root: Option<&std::path::Path>,
     ) -> Result<DispatchAttempt> {
+        // Only final payloads belong to the transaction's direct-write scope.
+        let direct_write = direct_write_root.is_some_and(|root| match &scheduled.task {
+            Task::SavePatchPlan { work, .. } => work.dest == root,
+            Task::ExtractArchiveShard { shard } => shard.work.dest == root,
+            Task::ExtractArchiveRepairFile { repair } => repair.work.dest == root,
+            Task::ApplyPatchEntry { patch, .. } => patch.plan().install_root == root,
+            task => task.final_file().is_some_and(|file| {
+                file.target().strip_prefix(root).is_ok_and(|relative| {
+                    !crate::is_griffr_private_path(relative)
+                        && !crate::is_launcher_metadata_path(&relative.to_string_lossy())
+                })
+            }),
+        });
+        let direct_write_root = direct_write_root
+            .filter(|_| direct_write)
+            .map(std::path::Path::to_path_buf);
         match scheduled.resources.run {
             RunClass::AsyncIo => {
                 let rejected_path = task_path(&scheduled.task);
@@ -749,6 +823,7 @@ impl TaskPoolRunner {
                         config.download_progress_buffer_bytes,
                         &config.user_agent,
                         &event_tx,
+                        direct_write_root.as_deref(),
                     ))
                     .catch_unwind()
                     .await
@@ -814,6 +889,7 @@ impl TaskPoolRunner {
                             config.extract_shards,
                             &event_tx,
                             &mut observed_storage_read_bytes,
+                            direct_write_root.as_deref(),
                         )
                     })) {
                         Ok(run) => run,
@@ -915,6 +991,7 @@ fn refill_ready_frontier(
     frontier_limit: usize,
     in_flight: usize,
     scheduler_trace: &mut SchedulerTraceRecorder,
+    direct_write_root: Option<&std::path::Path>,
 ) -> usize {
     let routed = queue.queued_len().saturating_add(in_flight);
     route_ready_tasks(
@@ -923,6 +1000,7 @@ fn refill_ready_frontier(
         volume_keys,
         frontier_limit.saturating_sub(routed),
         scheduler_trace,
+        direct_write_root,
     )
 }
 
@@ -932,13 +1010,14 @@ fn route_ready_tasks(
     volume_keys: &mut VolumeKeyCache,
     max_tasks: usize,
     scheduler_trace: &mut SchedulerTraceRecorder,
+    direct_write_root: Option<&std::path::Path>,
 ) -> usize {
     let mut routed = 0usize;
     while routed < max_tasks {
         let Some(ready) = ready.pop() else {
             break;
         };
-        let resources = task_resources_cached(&ready.task, volume_keys);
+        let resources = task_resources_cached(&ready.task, volume_keys, direct_write_root);
         let priority = if ready.dag_hint.uses_continuation_lane() {
             TaskPriority::Continuation
         } else {
@@ -956,6 +1035,28 @@ mod frontier_tests {
     use super::*;
     use crate::task_pool::{Task, TaskGraph};
     use std::path::PathBuf;
+
+    #[test]
+    fn coordinator_exit_drains_dispatched_workers_before_return() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let completed = Arc::new(AtomicBool::new(false));
+        let worker_completed = completed.clone();
+        let runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        {
+            let (sender, receiver) = flume::unbounded::<TaskFinish>();
+            let _drain = DrainWorkerFinishes(receiver);
+            let finish_tx = sender;
+            let worker_tx = finish_tx.clone();
+            let dispatched = runner.dispatcher.dispatch_blocking(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                worker_completed.store(true, Ordering::Release);
+                drop(worker_tx);
+            });
+            assert!(dispatched.is_ok());
+            // Simulate an error before the worker has emitted a finish.
+        }
+        assert!(completed.load(Ordering::Acquire));
+    }
 
     fn verify_task(path: PathBuf) -> Task {
         Task::Verify {
@@ -1010,7 +1111,14 @@ mod frontier_tests {
         let mut volumes = VolumeKeyCache::default();
 
         let mut trace = SchedulerTraceRecorder::new(false, Instant::now());
-        let routed = route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 256, &mut trace);
+        let routed = route_ready_tasks(
+            &mut queue,
+            &mut backlog,
+            &mut volumes,
+            256,
+            &mut trace,
+            None,
+        );
 
         assert_eq!(routed, 256);
         assert_eq!(queue.queued_len(), 256);
@@ -1442,7 +1550,7 @@ mod observatory_tests {
         let mut queue = SchedulerQueue::default();
         let mut volumes = VolumeKeyCache::default();
         assert_eq!(
-            route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace),
+            route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace, None),
             1
         );
         let scheduled = queue
@@ -1491,7 +1599,7 @@ mod observatory_tests {
             "B and two bulk roots become ready; C waits for B"
         );
         assert_eq!(
-            route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 8, &mut trace),
+            route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 8, &mut trace, None),
             3
         );
         let trace = trace.finish().unwrap().unwrap();
@@ -1532,7 +1640,7 @@ mod observatory_tests {
         backlog.extend(ready);
         let mut queue = SchedulerQueue::default();
         let mut volumes = VolumeKeyCache::default();
-        route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace);
+        route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace, None);
         let authority = global_capacity::GlobalCapacityAuthority::new(&config);
         let runner = authority.register();
         let scheduled = queue
@@ -1592,7 +1700,7 @@ mod observatory_tests {
         backlog.extend(ready);
         let mut queue = SchedulerQueue::default();
         let mut volumes = VolumeKeyCache::default();
-        route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace);
+        route_ready_tasks(&mut queue, &mut backlog, &mut volumes, 1, &mut trace, None);
         let authority = global_capacity::GlobalCapacityAuthority::new(&config);
         let runner = authority.register();
         let scheduled = queue

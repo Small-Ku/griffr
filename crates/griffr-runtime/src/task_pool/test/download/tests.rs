@@ -270,6 +270,16 @@ fn interrupted_download_child_process() {
     };
     let url = std::env::var("GRIFFR_TEST_INTERRUPTED_URL").unwrap();
     let payload = vec![42u8; 16 * 1024 * 1024];
+    if std::env::var_os("GRIFFR_TEST_DIRECT_WRITE").is_some() {
+        let dest = std::path::Path::new(&dest);
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        let _ = runner.run_install_files(
+            vec![direct_download_task(dest, url, &payload)],
+            TaskProgress::disabled(),
+            dest.parent().unwrap(),
+        );
+        return;
+    }
     let _ = do_download(
         "Griffr test",
         &url,
@@ -283,14 +293,35 @@ fn interrupted_download_child_process() {
 
 #[test]
 fn killed_download_process_keeps_resumable_prefix() {
+    killed_download_case(false, false);
+}
+
+#[test]
+fn transaction_download_process_kill_reduces_retained_bytes() {
+    let staged = killed_download_case(false, true);
+    let direct = killed_download_case(true, true);
+    eprintln!("interrupted replacement: staged_allocated={staged} direct_allocated={direct}");
+    assert!(staged >= direct + 12 * 1024 * 1024);
+}
+
+fn killed_download_case(direct: bool, replace_existing: bool) -> u64 {
     use std::io::Read;
     use std::time::{Duration, Instant};
     let tmp = tempdir().unwrap();
     let dest = tmp.path().join("payload.bin");
-    let part = make_partial_download_path(&dest).unwrap();
+    let part_path = make_partial_download_path(&dest).unwrap();
+    let part = if direct {
+        dest.clone()
+    } else {
+        part_path.clone()
+    };
     let payload = vec![42u8; 16 * 1024 * 1024];
     let size = payload.len() as u64;
     let hash = griffr_core::to_hex(&Md5::digest(&payload));
+    if replace_existing {
+        direct_install_marker(tmp.path());
+        std::fs::write(&dest, vec![21u8; payload.len()]).unwrap();
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -329,7 +360,12 @@ fn killed_download_process_keeps_resumable_prefix() {
         socket.write_all(&vec![42u8; 3 * 1024 * 1024]).unwrap();
         let _ = done_rx.recv_timeout(Duration::from_secs(20));
     });
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env_remove("GRIFFR_TEST_DIRECT_WRITE");
+    if direct {
+        command.env("GRIFFR_TEST_DIRECT_WRITE", "1");
+    }
+    let mut child = command
         .args([
             "--exact",
             "task_pool::test::download::tests::interrupted_download_child_process",
@@ -343,7 +379,7 @@ fn killed_download_process_keeps_resumable_prefix() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let prefix_written = loop {
-        if std::fs::metadata(&part).is_ok_and(|m| m.len() >= 1024 * 1024) {
+        if std::fs::metadata(&part).is_ok_and(|m| m.len() >= 1024 * 1024 && m.len() < size) {
             break true;
         }
         if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
@@ -358,41 +394,73 @@ fn killed_download_process_keeps_resumable_prefix() {
     assert!(prefix_written, "child never wrote prefix: {status}");
     kill.unwrap();
     assert!(!status.success());
-    assert!(!dest.exists());
+    if direct {
+        assert!(!part_path.exists());
+    } else if replace_existing {
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![21u8; payload.len()]);
+    } else {
+        assert!(!dest.exists());
+    }
     let prefix = std::fs::read(&part).unwrap();
     assert!(prefix.len() >= 1024 * 1024);
     assert!(prefix.len() < payload.len());
     assert_eq!(prefix, payload[..prefix.len()]);
     #[cfg(any(windows, target_os = "linux"))]
-    {
+    let retained = {
         let allocated = allocated_bytes(&part);
         eprintln!(
             "killed expected={size} prefix={} allocated={allocated}",
             prefix.len()
         );
         assert!(allocated <= prefix.len() as u64 + 1024 * 1024);
-    }
+        allocated
+            + if !direct && replace_existing {
+                allocated_bytes(&dest)
+            } else {
+                0
+            }
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let retained = prefix.len() as u64 + if !direct && replace_existing { size } else { 0 };
     let offset = prefix.len();
     let (url, server) = download_test_server(vec![(
         format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {offset}-{}/{size}\r\nConnection: close\r\n\r\n", payload.len()-offset, size-1),
         payload[offset..].to_vec(),
     )]);
-    assert_eq!(
-        do_download(
-            "Griffr test",
-            &url,
-            &dest,
-            &hash,
-            Some(size),
-            DEFAULT_PROGRESS_BUFFER_BYTES,
-            None::<fn(crate::task_pool::download::DownloadProgress)>
-        )
-        .unwrap(),
-        size
-    );
+    if direct {
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+        let result = runner
+            .run_install_files(
+                vec![direct_download_task(&dest, url, &payload)],
+                TaskProgress::disabled(),
+                tmp.path(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.metrics.graph.failed_nodes, 0,
+            "{:?}",
+            result.outcomes
+        );
+        assert!(crate::read_install_change(tmp.path()).unwrap().is_some());
+    } else {
+        assert_eq!(
+            do_download(
+                "Griffr test",
+                &url,
+                &dest,
+                &hash,
+                Some(size),
+                DEFAULT_PROGRESS_BUFFER_BYTES,
+                None::<fn(crate::task_pool::download::DownloadProgress)>
+            )
+            .unwrap(),
+            size
+        );
+    }
     assert!(server.join().unwrap()[0].contains(&format!("range: bytes={offset}-")));
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
-    assert!(!part.exists());
+    assert!(!part_path.exists());
+    retained
 }
 
 #[test]
@@ -535,4 +603,188 @@ fn repair_verification_retires_partial_but_read_only_verification_does_not() {
         0
     );
     assert!(parts.iter().all(|part| !part.exists()));
+}
+
+#[test]
+fn direct_download_replaces_link_without_staging_or_mutating_source() {
+    use crate::task_pool::download::do_prepared_download;
+    use crate::task_pool::DownloadResumeState;
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("other-install.bin");
+    let dest = tmp.path().join("payload.bin");
+    std::fs::write(&source, b"old").unwrap();
+    std::fs::hard_link(&source, &dest).unwrap();
+    let payload = b"new-data";
+    let hash = crate::ContentHash::from(griffr_core::to_hex(&Md5::digest(payload)));
+    let (url, server) = download_test_server(vec![(
+        format!(
+            "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+",
+            payload.len()
+        ),
+        payload.to_vec(),
+    )]);
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let proof = runtime
+        .block_on(do_prepared_download(
+            "Griffr test",
+            &url,
+            &dest,
+            &dest,
+            "payload.bin",
+            &hash,
+            Some(payload.len() as u64),
+            DownloadResumeState::new(0, hash.hasher()),
+            DEFAULT_PROGRESS_BUFFER_BYTES,
+            None::<fn(crate::task_pool::download::DownloadProgress)>,
+        ))
+        .unwrap();
+    server.join().unwrap();
+    assert!(proof.is_current());
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(std::fs::read(&source).unwrap(), b"old");
+    assert!(!make_partial_download_path(&dest).unwrap().exists());
+}
+
+fn direct_download_task(dest: &std::path::Path, url: String, payload: &[u8]) -> Task {
+    Task::Download {
+        url,
+        dest: dest.to_path_buf(),
+        logical_path: "payload.bin".into(),
+        expected_hash: crate::ContentHash::from(griffr_core::to_hex(&Md5::digest(payload))),
+        expected_size: Some(payload.len() as u64),
+        retry_count: 0,
+        transfer_class: TransferClass::General,
+        archive_repair: None,
+        resume: None,
+    }
+}
+
+#[test]
+fn transaction_download_resumes_at_destination_and_leaves_no_part() {
+    let temp = tempdir().unwrap();
+    direct_install_marker(temp.path());
+    let dest = temp.path().join("payload.bin");
+    let payload = b"hello world";
+    std::fs::write(&dest, &payload[..5]).unwrap();
+    let (url, server) = download_test_server(vec![(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 5-10/11\r\nConnection: close\r\n\r\n".to_string(),
+        payload[5..].to_vec(),
+    )]);
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    let result = runner
+        .run_install_files(
+            vec![direct_download_task(&dest, url, payload)],
+            TaskProgress::disabled(),
+            temp.path(),
+        )
+        .unwrap();
+    assert_eq!(
+        result.metrics.graph.failed_nodes, 0,
+        "{:?}",
+        result.outcomes
+    );
+    assert!(server.join().unwrap()[0].contains("range: bytes=5-"));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!make_partial_download_path(&dest).unwrap().exists());
+    assert!(crate::read_install_change(temp.path()).unwrap().is_some());
+}
+
+#[test]
+fn transaction_download_restarts_wrong_prefix_or_ignored_range() {
+    for ignore_range in [false, true] {
+        let temp = tempdir().unwrap();
+        direct_install_marker(temp.path());
+        let dest = temp.path().join("payload.bin");
+        let payload = b"hello world";
+        std::fs::write(&dest, b"wrong").unwrap();
+        let full_header =
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string();
+        let partial_header = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 5-10/11\r\nConnection: close\r\n\r\n".to_string();
+        let (url, server) = download_test_server(vec![
+            if ignore_range {
+                (full_header.clone(), payload.to_vec())
+            } else {
+                (partial_header, payload[5..].to_vec())
+            },
+            (full_header, payload.to_vec()),
+        ]);
+        let mut runner = TaskPoolRunner::new(TaskPoolConfig {
+            max_retries: 1,
+            ..TaskPoolConfig::default()
+        })
+        .unwrap();
+        let result = runner
+            .run_install_files(
+                vec![direct_download_task(&dest, url, payload)],
+                TaskProgress::disabled(),
+                temp.path(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.metrics.graph.failed_nodes, 0,
+            "{:?}",
+            result.outcomes
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("range: bytes=5-"));
+        assert!(!requests[1].contains("range: bytes="));
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!make_partial_download_path(&dest).unwrap().exists());
+    }
+}
+
+#[test]
+fn transaction_download_detaches_shared_short_destination() {
+    let temp = tempdir().unwrap();
+    direct_install_marker(temp.path());
+    let dest = temp.path().join("payload.bin");
+    let peer = temp.path().join("peer.bin");
+    std::fs::write(&peer, b"old").unwrap();
+    std::fs::hard_link(&peer, &dest).unwrap();
+    let payload = b"hello world";
+    let (url, server) = download_test_server(vec![(
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string(),
+        payload.to_vec(),
+    )]);
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    let result = runner
+        .run_install_files(
+            vec![direct_download_task(&dest, url, payload)],
+            TaskProgress::disabled(),
+            temp.path(),
+        )
+        .unwrap();
+    assert_eq!(
+        result.metrics.graph.failed_nodes, 0,
+        "{:?}",
+        result.outcomes
+    );
+    assert!(!server.join().unwrap()[0].contains("range: bytes="));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(std::fs::read(&peer).unwrap(), b"old");
+    assert!(!make_partial_download_path(&dest).unwrap().exists());
+}
+
+#[test]
+fn direct_download_batch_requires_install_marker() {
+    let temp = tempdir().unwrap();
+    let dest = temp.path().join("payload.bin");
+    std::fs::write(&dest, b"old").unwrap();
+    let mut runner = TaskPoolRunner::new(TaskPoolConfig::default()).unwrap();
+    assert!(runner
+        .run_install_files(
+            vec![direct_download_task(
+                &dest,
+                "http://127.0.0.1:1/unused".into(),
+                b"new-data"
+            )],
+            TaskProgress::disabled(),
+            temp.path()
+        )
+        .is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
 }

@@ -255,7 +255,7 @@ fn application_revalidates_persisted_base_metadata() {
     );
 
     let error =
-        prepare_planned_entry(&plan, &entry, &VerifiedArtifactCache::default()).unwrap_err();
+        prepare_planned_entry(&plan, &entry, &VerifiedArtifactCache::default(), None).unwrap_err();
     assert!(error
         .to_string()
         .contains("failed verification before applying"));
@@ -474,7 +474,7 @@ fn corrupt_local_payload_does_not_replace_existing_destination() {
     );
 
     let error =
-        prepare_planned_entry(&plan, &entry, &VerifiedArtifactCache::default()).unwrap_err();
+        prepare_planned_entry(&plan, &entry, &VerifiedArtifactCache::default(), None).unwrap_err();
 
     assert!(error.to_string().contains("failed verification"));
     assert_eq!(std::fs::read(&destination).unwrap(), b"old output");

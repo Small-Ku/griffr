@@ -13,6 +13,156 @@ use crate::task_pool::fs_ops::write_atomic_bytes;
 use crate::ResourceIdentity;
 
 pub const INSTALL_CHANGE_STATE_NAME: &str = "state.json";
+const INSTALL_WRITE_LOCK_NAME: &str = "write.lock";
+
+/// Command-lifetime ownership of writes to one installation. The stable
+/// lock file is not a recovery marker and its presence does not block launch.
+#[derive(Debug)]
+pub struct InstallWriteLock {
+    _file: std::fs::File,
+    root: PathBuf,
+}
+
+impl InstallWriteLock {
+    pub async fn acquire(install_root: &Path) -> Result<Self> {
+        let root = install_root.to_path_buf();
+        crate::compat_fs::run_blocking("lock installation", move || Self::acquire_sync(&root)).await
+    }
+
+    fn acquire_sync(root: &Path) -> Result<Self> {
+        let path = griffr_path(root).join(INSTALL_WRITE_LOCK_NAME);
+        crate::task_pool::fs_ops::path_safety::check_direct_path(root, &path)?;
+        std::fs::create_dir_all(griffr_path(root))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x00200000);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::Message {
+                context: "Install change error: ",
+                detail: format!("Invalid installation lock {}", path.display()),
+            });
+        }
+        file.try_lock().map_err(|error| Error::Message {
+            context: "Install change error: ",
+            detail: format!("Cannot acquire write lock for {}: {error}", root.display()),
+        })?;
+        Ok(Self {
+            _file: file,
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// Remove the installation or only its private state. Keep the stable lock
+    /// name until every recursive deletion has finished. After removing the
+    /// lock, only non-recursive directory removal is allowed: a new writer
+    /// that creates a new installation must not be recursively deleted.
+    pub async fn remove_install(self, detach: bool) -> Result<()> {
+        crate::compat_fs::run_blocking("remove installation", move || {
+            let root = self.root.clone();
+            let private = griffr_path(&root);
+            if !detach {
+                remove_children_except(&root, crate::GRIFFR_DIR)?;
+            }
+            remove_children_except(&private, INSTALL_WRITE_LOCK_NAME)?;
+            std::fs::remove_file(private.join(INSTALL_WRITE_LOCK_NAME))?;
+            drop(self);
+            std::fs::remove_dir(&private)?;
+            if !detach {
+                std::fs::remove_dir(&root)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn name_matches(name: &std::ffi::OsStr, expected: &str) -> bool {
+    if cfg!(windows) {
+        name.to_string_lossy().eq_ignore_ascii_case(expected)
+    } else {
+        name == expected
+    }
+}
+
+fn remove_children_except(directory: &Path, keep: &str) -> Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if name_matches(&entry.file_name(), keep) {
+            continue;
+        }
+        // remove_dir_all does not follow directory symlinks/junctions.
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            #[cfg(windows)]
+            if std::os::windows::fs::FileTypeExt::is_symlink_dir(&entry.file_type()?) {
+                std::fs::remove_dir(entry.path())?;
+                continue;
+            }
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// A write lock by itself does not establish that the directory belongs to Griffr.
+pub fn has_private_install_state(root: &Path) -> Result<bool> {
+    let private = griffr_path(root);
+    match std::fs::symlink_metadata(&private) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    crate::task_pool::fs_ops::path_safety::check_direct_path(root, &private)?;
+    for entry in std::fs::read_dir(private)? {
+        let entry = entry?;
+        if !name_matches(&entry.file_name(), INSTALL_WRITE_LOCK_NAME) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A lock-only private directory does not make a fresh installation nonempty.
+pub async fn install_has_entries(root: &Path) -> Result<bool> {
+    let root = root.to_path_buf();
+    crate::compat_fs::run_blocking("scan installation", move || {
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !name_matches(&entry.file_name(), crate::GRIFFR_DIR) || !entry.file_type()?.is_dir()
+            {
+                return Ok(true);
+            }
+            for private in std::fs::read_dir(entry.path())? {
+                let private = private?;
+                if !name_matches(&private.file_name(), INSTALL_WRITE_LOCK_NAME)
+                    || !private.file_type()?.is_file()
+                    || private.metadata()?.len() != 0
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
+    .await
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

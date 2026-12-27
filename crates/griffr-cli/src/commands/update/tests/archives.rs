@@ -161,6 +161,22 @@ async fn download_and_extract_archives_recovers_partial_part_on_rerun() {
         opts.download_progress_buffer_bytes,
     );
     let mut pool_runner = TaskPoolRunner::new(pool_cfg).unwrap();
+    let marker = griffr_runtime::InstallChangeState::new(
+        griffr_runtime::InstallChangeKind::Update,
+        griffr_runtime::InstallChangeSource::PatchArchive,
+        griffr_core::GameTarget::hypergryph(
+            griffr_core::GameId::ENDFIELD,
+            griffr_core::RegionId::Cn,
+            griffr_core::ChannelPair::parse(griffr_core::RegionId::Cn, None, None).unwrap(),
+        )
+        .unwrap(),
+        Some("1".into()),
+        "2",
+        None,
+        Vec::new(),
+        false,
+    );
+    griffr_runtime::start_install_change(&install_path, &marker).unwrap();
     let result = download_and_extract_archives(
         &archives,
         &install_path,
@@ -241,6 +257,22 @@ async fn download_and_extract_archives_applies_delete_files_manifest() {
     );
     let mut pool_runner = TaskPoolRunner::new(pool_cfg).unwrap();
 
+    let marker = griffr_runtime::InstallChangeState::new(
+        griffr_runtime::InstallChangeKind::Update,
+        griffr_runtime::InstallChangeSource::PatchArchive,
+        griffr_core::GameTarget::hypergryph(
+            griffr_core::GameId::ENDFIELD,
+            griffr_core::RegionId::Cn,
+            griffr_core::ChannelPair::parse(griffr_core::RegionId::Cn, None, None).unwrap(),
+        )
+        .unwrap(),
+        Some("1".into()),
+        "2",
+        None,
+        Vec::new(),
+        false,
+    );
+    griffr_runtime::start_install_change(&install_path, &marker).unwrap();
     let result = download_and_extract_archives(
         &archives,
         &install_path,
