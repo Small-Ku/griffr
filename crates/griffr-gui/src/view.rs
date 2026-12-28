@@ -151,6 +151,7 @@ enum Overlay {
     Library,
     Channels(String),
     GameActions,
+    UpdateInfo,
     Confirmation,
     Settings(SettingsPage, SettingsBack),
 }
@@ -296,7 +297,10 @@ pub(super) fn app() -> impl IntoElement {
         overlay.read().clone()
     };
     let modal_open = matches!(visible_overlay, Overlay::Library | Overlay::Settings(..));
-    let popover_open = matches!(visible_overlay, Overlay::Channels(_) | Overlay::GameActions);
+    let popover_open = matches!(
+        visible_overlay,
+        Overlay::Channels(_) | Overlay::GameActions | Overlay::UpdateInfo
+    );
     #[cfg(target_os = "windows")]
     super::MODAL_OPEN.store(modal_open || popover_open, Ordering::Release);
     let known_groups: Vec<String> = grouped_paths(&m)
@@ -425,7 +429,7 @@ pub(super) fn app() -> impl IntoElement {
             );
         }
     }
-    if matches!(visible_overlay, Overlay::Channels(_) | Overlay::GameActions) {
+    if popover_open {
         root = root.child(
             rect()
                 .position(Position::new_global().top(0.).left(0.))
@@ -645,10 +649,7 @@ fn home(
 ) -> impl IntoElement {
     let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(..));
     let channel_open = matches!(visible, Overlay::Channels(_));
-    let pending_channel_group = match visible {
-        Overlay::Channels(name) => Some(name.as_str()),
-        _ => None,
-    };
+    let info_open = matches!(visible, Overlay::UpdateInfo);
     let actions_open = matches!(visible, Overlay::GameActions);
     let group = group_for(m).unwrap_or_default();
     let title = match group.as_str() {
@@ -871,8 +872,7 @@ fn home(
             && (!current
                 || primary != Some(Primary::Launch)
                 || m.snapshot.as_ref().is_some_and(|s| s.update.is_err())));
-    // The CTA and install identity already express the quiet, ready state.
-    // Expose extra context only for work, errors, offline or actionable states.
+
     let mut status_card = glass()
         .width(Size::px(ACTION_ROW_WIDTH))
         .padding((10., 12.))
@@ -891,16 +891,10 @@ fn home(
                 .color(MUTED)
                 .max_lines(3),
         );
-    let picker_label = match pending_channel_group {
-        Some(name) if name != group.as_str() => {
-            format!("{} · 選擇渠道", game_title(name))
-        }
-        _ => identity,
-    };
-    let channel_group = group.clone();
+
     let (accent, hover) = colors(group == "Endfield");
-    // Every active phase uses the same context card and primary action coordinates.
-    if !channel_open && (m.busy || failed_lane) {
+    // Progress belongs to the selected installation, even while its CTA is disabled.
+    if info_open && (m.busy || failed_lane) {
         let mut lanes = rect().width(Size::fill()).spacing(6.);
         for lane in &m.lanes {
             lanes = lanes.child(progress(lane, accent));
@@ -933,12 +927,12 @@ fn home(
         )
         .spacing(9.)
         .cross_align(Alignment::End);
-    let mut area = if matches!(visible, Overlay::GameActions | Overlay::Channels(_)) {
+    let mut area = if actions_open || info_open {
         action_area.layer(35)
     } else {
         action_area
     };
-    if status_needed && !channel_open && !actions_open && m.confirmation.is_none() {
+    if info_open {
         area = area.child(status_card);
     }
     if let Some(confirm) = &m.confirmation {
@@ -1006,7 +1000,7 @@ fn home(
                 ),
         );
     } else {
-        let btn = if modal_open || channel_open || actions_open {
+        let btn = if modal_open || channel_open || actions_open || info_open {
             pill(
                 if current {
                     primary.map(action_text).unwrap_or("選擇遊戲")
@@ -1123,58 +1117,51 @@ fn home(
                     .child(menu),
             );
         }
-        if let Overlay::Channels(name) = visible {
-            screen = screen.child(
-                rect()
-                    .position(
-                        Position::new_absolute()
-                            .bottom(FOOTER_BOTTOM + CTA_HEIGHT + 9. + 40. + 8.)
-                            .right(FOOTER_RIGHT),
-                    )
-                    .layer(Layer::OverlayLevel(2))
-                    .child(channel_menu(m, model, overlay, name, ACTION_ROW_WIDTH)),
-            );
-        }
-        // Registered installs, not a game config mutation. A pending rail
-        // selection names its own group even before the active install changes.
-        if !channel_group.is_empty() || channel_open {
+        if m.selected.is_some() {
             area = area.child(
-                Button::new()
-                    .filled()
-                    .width(Size::px(ACTION_ROW_WIDTH))
-                    .height(Size::px(40.))
-                    .padding((0., 14.))
-                    .corner_radius(20.)
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
                     .background((24, 23, 26, 214))
-                    .hover_background((52, 50, 56, 230))
-                    .color(WHITE)
-                    .enabled(!m.busy && !modal_open && !actions_open && m.confirmation.is_none())
+                    .corner_radius(20.)
+                    .padding((0., 2., 0., 14.))
                     .child(
-                        rect()
-                            .horizontal()
-                            .width(Size::fill())
-                            .content(Content::Flex)
-                            .cross_align(Alignment::Center)
-                            .child(
-                                label()
-                                    .text(picker_label)
-                                    .font_size(13.)
-                                    .color(WHITE)
-                                    .max_lines(1),
-                            )
-                            .child(rect().width(Size::flex(1.)))
-                            .child(icon(CHEVRON_ICON, "切換伺服器與渠道")),
+                        label()
+                            .text(identity)
+                            .max_lines(1)
+                            .font_size(13.)
+                            .color(WHITE),
                     )
-                    .on_press(move |_| {
-                        let already_open = matches!(*overlay.read(), Overlay::Channels(_));
-                        *overlay.write() = if already_open {
-                            Overlay::None
-                        } else if channel_group.is_empty() {
-                            Overlay::Library
-                        } else {
-                            Overlay::Channels(channel_group.clone())
-                        };
-                    }),
+                    .child(
+                        TooltipContainer::new(Tooltip::new_text("更新與下載資訊")).child(
+                            Button::new()
+                                .flat()
+                                .width(Size::px(36.))
+                                .height(Size::px(36.))
+                                .padding(0.)
+                                .corner_radius(18.)
+                                .background(if info_open || status_needed {
+                                    accent
+                                } else {
+                                    (214, 218, 224)
+                                })
+                                .hover_background(WHITE)
+                                .enabled(!modal_open && !actions_open && !channel_open)
+                                .child(centered_glyph(icon_sized(
+                                    DOWNLOAD_ICON,
+                                    "更新與下載資訊",
+                                    20.,
+                                )))
+                                .on_press(move |_| {
+                                    *overlay.write() = if info_open {
+                                        Overlay::None
+                                    } else {
+                                        Overlay::UpdateInfo
+                                    };
+                                }),
+                        ),
+                    ),
             );
         }
         area = area.child(
@@ -1205,7 +1192,13 @@ fn home(
                                     .corner_radius(MENU_DIAMETER / 2.)
                                     .background((24, 23, 26, 199))
                                     .hover_background((52, 50, 56, 224))
-                                    .enabled(current && !m.busy && !modal_open && !channel_open)
+                                    .enabled(
+                                        current
+                                            && !m.busy
+                                            && !modal_open
+                                            && !channel_open
+                                            && !info_open,
+                                    )
                                     .child(centered_glyph(if actions_open {
                                         icon_sized(CLOSE_ICON, "關閉遊戲設定", 24.)
                                     } else {
@@ -1258,7 +1251,6 @@ const DOWNLOAD_ICON: &[u8] = include_bytes!("../assets/chrome/download.svg");
 const AK_FALLBACK: &[u8] = include_bytes!("../assets/chrome/ak-fallback.svg");
 const EF_FALLBACK: &[u8] = include_bytes!("../assets/chrome/ef-fallback.svg");
 const UNKNOWN_FALLBACK: &[u8] = include_bytes!("../assets/chrome/unknown-fallback.svg");
-const CHEVRON_ICON: &[u8] = include_bytes!("../assets/chrome/chevron.svg");
 fn icon(data: &'static [u8], name: &'static str) -> SvgViewer {
     icon_sized(data, name, 19.)
 }
@@ -1487,18 +1479,25 @@ fn game_rail(
 ) -> impl IntoElement {
     let modal_open = matches!(
         visible,
-        Overlay::Library | Overlay::Settings(..) | Overlay::Channels(_) | Overlay::GameActions
+        Overlay::Library
+            | Overlay::Settings(..)
+            | Overlay::Channels(_)
+            | Overlay::GameActions
+            | Overlay::UpdateInfo
     );
     let selected = group_for(m);
     let mut items = rect().width(Size::fill()).spacing(10.).center();
     for (name, paths) in grouped_paths(m) {
-        let active = selected.as_deref() == Some(name.as_str())
-            || matches!(visible,Overlay::Channels(group) if group==&name);
+        let active = match visible {
+            Overlay::Channels(group) => group == &name,
+            _ => selected.as_deref() == Some(name.as_str()),
+        };
         let n = name.clone();
         let title = game_title(&name).to_owned();
         let art = game_icon(m, &name, 48.);
-        items = items.child(
-            TooltipContainer::new(Tooltip::new_text(title.clone())).child(
+        let count = paths.len();
+        let mut slot = rect().width(Size::px(58.)).height(Size::px(58.)).child(
+            TooltipContainer::new(Tooltip::new_text(format!("{title} · {count} 個安裝"))).child(
                 rect()
                     .width(Size::px(58.))
                     .height(Size::px(58.))
@@ -1534,14 +1533,40 @@ fn game_rail(
                                     .background(SURFACE_DARK)
                                     .overflow(Overflow::Clip)
                                     .center()
-                                    .child(art),
+                                    .child(art)
+                                    .child(
+                                        rect()
+                                            .position(Position::new_absolute().bottom(0.).right(0.))
+                                            .layer(2)
+                                            .background((24, 23, 26, 245))
+                                            .corner_radius(8.)
+                                            .padding((1., 5.))
+                                            .child(
+                                                label()
+                                                    .text(count.to_string())
+                                                    .font_size(11.)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .color(WHITE),
+                                            ),
+                                    ),
                             )
-                            .on_press(move |_| {
-                                choose_group(overlay, model, n.clone(), paths.clone())
-                            }),
+                            .on_press(move |_| *overlay.write() = Overlay::Channels(n.clone())),
                     ),
             ),
         );
+        if matches!(visible, Overlay::Channels(group) if group == &name) {
+            slot = slot.child(
+                rect()
+                    .position(
+                        Position::new_absolute()
+                            .left((58. + RAIL_WIDTH) / 2. + ROOT_GAP)
+                            .top(-48.),
+                    )
+                    .layer(Layer::OverlayLevel(2))
+                    .child(channel_menu(m, model, overlay, &name, ACTION_ROW_WIDTH)),
+            );
+        }
+        items = items.child(slot);
     }
     rect()
         .width(Size::px(RAIL_WIDTH))
@@ -1628,7 +1653,7 @@ fn channel_menu(
                 .cross_align(Alignment::Center)
                 .child(
                     label()
-                        .text(format!("{} · 選擇渠道", game_title(name)))
+                        .text(format!("{} · 伺服器", game_title(name)))
                         .font_size(16.)
                         .font_weight(FontWeight::BOLD),
                 )
@@ -1638,11 +1663,11 @@ fn channel_menu(
                         .flat()
                         .width(Size::px(30.))
                         .height(Size::px(30.))
-                        .child(icon(CLOSE_ICON, "關閉渠道"))
+                        .child(icon(CLOSE_ICON, "關閉伺服器與渠道"))
                         .on_press(move |_| *overlay.write() = Overlay::None),
                 ),
         );
-    let row_height = (rows.len() as f32 * 52.).clamp(52., 208.);
+    let row_height = (rows.len() as f32 * 52.).clamp(52., 156.);
     let mut items = rect().width(Size::fill()).spacing(4.);
     for path in rows {
         let desc = m
@@ -1654,7 +1679,7 @@ fn channel_menu(
             .split_once(" · ")
             .map(|(_, v)| v.to_owned())
             .unwrap_or_else(|| desc.clone());
-        let is_current = m.selected.as_ref() == Some(&path) && m.snapshot_is_current();
+        let is_current = m.selected.as_ref() == Some(&path);
         items = items.child(
             Button::new()
                 .flat()
@@ -1682,11 +1707,17 @@ fn channel_menu(
                         )
                         .child(
                             label()
-                                .text(if is_current {
-                                    "目前使用"
-                                } else {
-                                    "已加入遊戲庫"
-                                })
+                                .text(
+                                    if is_current {
+                                        "目前使用"
+                                    } else {
+                                        path.file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("已加入遊戲庫")
+                                    }
+                                    .to_owned(),
+                                )
+                                .max_lines(1)
                                 .font_size(11.)
                                 .color(MUTED),
                         ),
