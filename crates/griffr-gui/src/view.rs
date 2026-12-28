@@ -344,12 +344,12 @@ pub(super) fn app() -> impl IntoElement {
         .padding(if square { 0. } else { ROOT_PAD })
         .spacing(ROOT_GAP)
         .corner_radius(if square { 0. } else { ROOT_RADIUS })
-        // Restored windows expose the transparent outer shell. A maximized
-        // window must cover its entire monitor, including the rail gutter.
+        // The actual window canvas is transparent; this is the rounded,
+        // translucent white shell behind the navigation rail and artwork stage.
         .background(if square {
-            (24, 23, 26, 255)
+            (255, 255, 255, 255)
         } else {
-            (0, 0, 0, 0)
+            (255, 255, 255, 112)
         })
         .overflow(Overflow::Clip)
         .on_global_key_down(move |e: Event<KeyboardEventData>| {
@@ -703,9 +703,9 @@ fn home(
             .background(
                 LinearGradient::new()
                     .angle(0.)
-                    .stop(((24, 23, 26, 132), 0.))
-                    .stop(((24, 23, 26, 56), 45.))
-                    .stop(((24, 23, 26, 0), 100.)),
+                    .stop(((24, 23, 26, 0), 0.))
+                    .stop(((24, 23, 26, 56), 55.))
+                    .stop(((24, 23, 26, 132), 100.)),
             ),
     );
     if !visible_art {
@@ -1059,7 +1059,8 @@ fn home(
                 .width(Size::px(220.))
                 .padding(10.)
                 .spacing(3.)
-                .background((24, 23, 26, 230))
+                .background((24, 23, 26, 255))
+                .backdrop_blur(0.)
                 .child(
                     label()
                         .text("管理遊戲")
@@ -1109,10 +1110,30 @@ fn home(
                         .color(MUTED),
                 );
             }
-            area = area.child(menu);
+            // Anchor above the actual gear trigger, not the right edge of the CTA
+            // or the top of the channel picker.
+            screen = screen.child(
+                rect()
+                    .position(
+                        Position::new_absolute()
+                            .bottom(FOOTER_BOTTOM + CTA_HEIGHT + 8.)
+                            .right(FOOTER_RIGHT + ACTION_ROW_WIDTH - 220.),
+                    )
+                    .layer(Layer::OverlayLevel(2))
+                    .child(menu),
+            );
         }
         if let Overlay::Channels(name) = visible {
-            area = area.child(channel_menu(m, model, overlay, name, ACTION_ROW_WIDTH));
+            screen = screen.child(
+                rect()
+                    .position(
+                        Position::new_absolute()
+                            .bottom(FOOTER_BOTTOM + CTA_HEIGHT + 9. + 40. + 8.)
+                            .right(FOOTER_RIGHT),
+                    )
+                    .layer(Layer::OverlayLevel(2))
+                    .child(channel_menu(m, model, overlay, name, ACTION_ROW_WIDTH)),
+            );
         }
         // Registered installs, not a game config mutation. A pending rail
         // selection names its own group even before the active install changes.
@@ -1595,27 +1616,32 @@ fn channel_menu(
     width: f32,
 ) -> impl IntoElement {
     let rows = grouped_paths(m).remove(name).unwrap_or_default();
-    let box_ = glass().width(Size::px(width)).spacing(4.).child(
-        rect()
-            .horizontal()
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .child(
-                label()
-                    .text(format!("{} · 選擇渠道", game_title(name)))
-                    .font_size(16.)
-                    .font_weight(FontWeight::BOLD),
-            )
-            .child(rect().width(Size::flex(1.)))
-            .child(
-                Button::new()
-                    .flat()
-                    .width(Size::px(30.))
-                    .height(Size::px(30.))
-                    .child(icon(CLOSE_ICON, "關閉渠道"))
-                    .on_press(move |_| *overlay.write() = Overlay::None),
-            ),
-    );
+    let box_ = glass()
+        .width(Size::px(width))
+        .spacing(4.)
+        .background((24, 23, 26, 255))
+        .backdrop_blur(0.)
+        .child(
+            rect()
+                .horizontal()
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .child(
+                    label()
+                        .text(format!("{} · 選擇渠道", game_title(name)))
+                        .font_size(16.)
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(rect().width(Size::flex(1.)))
+                .child(
+                    Button::new()
+                        .flat()
+                        .width(Size::px(30.))
+                        .height(Size::px(30.))
+                        .child(icon(CLOSE_ICON, "關閉渠道"))
+                        .on_press(move |_| *overlay.write() = Overlay::None),
+                ),
+        );
     let row_height = (rows.len() as f32 * 52.).clamp(52., 208.);
     let mut items = rect().width(Size::fill()).spacing(4.);
     for path in rows {
