@@ -117,7 +117,7 @@ try {
         $root = [Windows.Automation.AutomationElement]::FromHandle($h)
         return $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
     }
-    function Find-Name([string]$Name, [bool]$Chrome = $false) {
+    function Find-Name([string]$Name, [bool]$Chrome = $false, [bool]$Button = $false) {
         $elements = Get-Elements
         $wr = New-Object LauncherProbe+Rect
         [LauncherProbe]::GetWindowRect($h, [ref]$wr) | Out-Null
@@ -125,21 +125,33 @@ try {
             $c = $el.Current
             $rect = $c.BoundingRectangle
             if ($c.Name -ne $Name -or $rect.IsEmpty -or !$c.IsEnabled) { continue }
+            if ($Button -and $c.ControlType -ne [Windows.Automation.ControlType]::Button) { continue }
             if ($Chrome -and ($rect.Top -gt ($wr.Top + 80) -or $rect.Left -lt ($wr.Right - 250))) { continue }
             return $el
         }
         return $null
     }
-    function Wait-Name([string]$Name, [bool]$Chrome = $false) {
-        Wait-For { $null -ne (Find-Name $Name $Chrome) } "accessible element $Name"
-        return Find-Name $Name $Chrome
+    function Wait-Name([string]$Name, [bool]$Chrome = $false, [bool]$Button = $false) {
+        Wait-For { $null -ne (Find-Name $Name $Chrome $Button) } "accessible element $Name"
+        return Find-Name $Name $Chrome $Button
     }
-    function Wait-Channel([string]$Group,[string]$Visible) {
-        $full="$Group · $Visible"
-        Wait-For { $null -ne (Find-Name $full) -or $null -ne (Find-Name $Visible) } "channel $full"
-        $el=Find-Name $full
-        if ($null -eq $el) { $el=Find-Name $Visible }
+    function Wait-Button([string]$Name) {
+        $el = Wait-Name $Name $false $true
+        Assert-True ($el.Current.ControlType -eq [Windows.Automation.ControlType]::Button) "accessible button $Name"
         return $el
+    }
+    function Open-Channel([string]$Game, [string]$Installation) {
+        $rail = Wait-Button "$Game 2"
+        $railRect = $rail.Current.BoundingRectangle
+        Activate-Element $rail
+        $header = Wait-Name "$Game · 伺服器"
+        $row = Wait-Button $Installation
+        $headerRect = $header.Current.BoundingRectangle
+        $rowRect = $row.Current.BoundingRectangle
+        $dpiScale = [LauncherProbe]::GetDpiForWindow($h) / 96.0
+        Assert-True ($headerRect.Left -gt $railRect.Right -and $rowRect.Left -gt $railRect.Right -and
+            [Math]::Abs($headerRect.Top-$railRect.Top) -lt 96*$dpiScale) 'server popover anchors beside the selected game rail button'
+        return $row
     }
     function Capture-Accessibility([string]$Name) {
         $elements = Get-Elements
@@ -151,18 +163,38 @@ try {
         }
         $items | ConvertTo-Json -Depth 3 | Out-File (Join-Path $Output "$Name.json") -Encoding utf8
     }
-    function Activate-Element($el) {
-        # Click the semantic Button owner, rather than an individual text or
-        # image child inside its changing layout.
+    function Button-Owner($el) {
         $walker = [Windows.Automation.TreeWalker]::RawViewWalker
         $target = $el
         for ($i = 0; $i -lt 6 -and $target; ++$i) {
-            if ($target.Current.ControlType -eq [Windows.Automation.ControlType]::Button) { break }
+            if ($target.Current.ControlType -eq [Windows.Automation.ControlType]::Button) { return $target }
             $target = $walker.GetParent($target)
         }
-        if (!$target -or $target.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or !$target.Current.IsEnabled) {
-            throw "No enabled Button owner for $($el.Current.Name)"
-        }
+        throw "No Button owner for $($el.Current.Name)"
+    }
+    function Assert-ActionCluster($primary, $settings, [string]$Description) {
+        $pb = (Button-Owner $primary).Current.BoundingRectangle
+        $sb = (Button-Owner $settings).Current.BoundingRectangle
+        $dpiScale = [LauncherProbe]::GetDpiForWindow($h) / 96.0
+        $gap = $pb.Left - $sb.Right
+        $centerDelta = [Math]::Abs(($sb.Top+$sb.Height/2)-($pb.Top+$pb.Height/2))
+        Assert-True ($gap -ge 0 -and $gap -le 24*$dpiScale -and $centerDelta -le 6*$dpiScale) $Description
+    }
+    function Open-UpdateInfo([string]$Status, [string]$Description) {
+        $trigger = Wait-Name '更新與下載資訊'
+        $triggerRect = (Button-Owner $trigger).Current.BoundingRectangle
+        Activate-Element $trigger
+        $statusElement = Wait-Name $Status
+        $details = Wait-Name $Description
+        $statusRect = $statusElement.Current.BoundingRectangle
+        $detailsRect = $details.Current.BoundingRectangle
+        Assert-True ($statusRect.Bottom -lt $triggerRect.Top -and $detailsRect.Bottom -lt $triggerRect.Top) 'update information opens above its footer trigger'
+    }
+    function Activate-Element($el) {
+        # Click the semantic Button owner, rather than an individual text or
+        # image child inside its changing layout.
+        $target = Button-Owner $el
+        if (!$target.Current.IsEnabled) { throw "Disabled Button owner for $($el.Current.Name)" }
         $rect = $target.Current.BoundingRectangle
         Write-Host "Activate $($el.Current.Name) owner=$($target.Current.Name) rect=$rect"
         $x = [int]($rect.Left + $rect.Width / 2)
@@ -249,17 +281,14 @@ try {
     [LauncherProbe]::ShowWindow($h,9) | Out-Null
     [LauncherProbe]::SetForegroundWindow($h) | Out-Null
     Wait-For { ![LauncherProbe]::IsIconic($h) -and [LauncherProbe]::GetForegroundWindow() -eq $h } 'restore after minimize'
-    Activate-Element (Wait-Name '明日方舟')
-    $null = Wait-Name '明日方舟 · 選擇渠道'
-    $ready = Wait-Channel 'Arknights' 'Ready'
+    $ready = Open-Channel '明日方舟' 'Ready arknights-ready'
+    $null = Wait-Button 'Recovery arknights-blocked'
     Capture 'arknights-group'
     Capture-Accessibility 'arknights-group'
     Activate-Element $ready
     $primary = Wait-Name '開始遊戲'
     $settings = Wait-Name '遊戲設定'
-    $pb = $primary.Current.BoundingRectangle
-    $sb = $settings.Current.BoundingRectangle
-    Assert-True ($sb.X -ge $pb.X -and [Math]::Abs($sb.Y-$pb.Y) -lt 60) 'game settings belongs to bottom primary action cluster'
+    Assert-ActionCluster $primary $settings 'game settings sits left of the bottom primary action'
     Activate-Element $settings
     $null = Wait-Name '管理遊戲'
     Capture 'game-settings'
@@ -269,6 +298,13 @@ try {
     [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
     Wait-For { !(Find-Name '管理遊戲') } 'Escape dismisses settings'
+    Open-UpdateInfo '已就緒' '已核對發行渠道版本'
+    Capture 'ready-update-info'
+    Capture-Accessibility 'ready-update-info'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    Wait-For { !(Find-Name '已核對發行渠道版本') } 'Escape dismisses update information'
+    $null = Wait-Button '開始遊戲'
     Capture 'ready'
     [LauncherProbe]::keybd_event(113,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(113,0,2,[UIntPtr]::Zero)
@@ -288,15 +324,15 @@ try {
     [LauncherProbe]::GetWindowRect($h,[ref]$saved) | Out-Null
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,10,10,820,620,4) | Out-Null
     Start-Sleep -Milliseconds 350
-    $narrowPrimary = (Wait-Name '開始遊戲').Current.BoundingRectangle
-    $narrowSettings = (Wait-Name '遊戲設定').Current.BoundingRectangle
-    Assert-True ($narrowSettings.Left -ge $narrowPrimary.Left -and [Math]::Abs($narrowSettings.Top-$narrowPrimary.Top) -lt 60) 'narrow action cluster stays coherent'
+    Assert-ActionCluster (Wait-Name '開始遊戲') (Wait-Name '遊戲設定') 'narrow action cluster stays coherent'
     Capture 'ready-narrow'
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
     Start-Sleep -Milliseconds 300
-    Activate-Element (Wait-Name '明日方舟：終末地')
-    $null = Wait-Name '明日方舟：終末地 · 選擇渠道'
-    Activate-Element (Wait-Channel 'Endfield' 'Update')
+    $update = Open-Channel '明日方舟：終末地' 'Update endfield-update'
+    $null = Wait-Button 'Offline endfield-offline'
+    Capture 'endfield-group'
+    Capture-Accessibility 'endfield-group'
+    Activate-Element $update
     # Slow read-only inspection must not lock the shell; deliberate native
     # navigation supersedes the old request while the action is still disabled.
     Wait-For { @(Get-Elements | Where-Object { $_.Current.Name -eq '正在檢查安裝' }).Count -gt 0 } 'checking state visible'
@@ -308,16 +344,22 @@ try {
     Capture 'checking-settings'
     [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    Activate-Element (Wait-Name '明日方舟')
+    Activate-Element (Open-Channel '明日方舟' 'Ready arknights-ready')
     $null = Wait-Name '開始遊戲'
     Start-Sleep -Milliseconds 5200
     $null = Wait-Name '開始遊戲'
     Assert-True (!(Find-Name '更新遊戲')) 'superseded inspection cannot replace selected game'
-    Activate-Element (Wait-Name '明日方舟：終末地')
-    Activate-Element (Wait-Channel 'Endfield' 'Update')
+    Activate-Element (Open-Channel '明日方舟：終末地' 'Update endfield-update')
 
     $null = Wait-Name '更新遊戲'
     Capture 'update'
+    Open-UpdateInfo '有新版本' '可更新至 1.7.2'
+    Capture 'update-info'
+    Capture-Accessibility 'update-info'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    Wait-For { !(Find-Name '可更新至 1.7.2') } 'Escape dismisses update information for pending update'
+    $null = Wait-Button '更新遊戲'
     # Preview is entirely synthetic and never commits any file changes.
     Activate-Element (Wait-Name '更新遊戲')
     $null = Wait-Name '確認更新'
