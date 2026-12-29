@@ -1311,7 +1311,13 @@ fn chrome_button(
                 .hover_background(if close { (190, 43, 54) } else { (58, 56, 62) })
                 .padding(0.)
                 .enabled(enabled)
-                .child(centered_glyph(icon_sized(data, name, glyph_px)))
+                // The semantic glyph frame is stable even when the SVG's
+                // raster/accessibility node is rebuilt after a window resize.
+                .child(
+                    centered_glyph(icon_sized(data, name, glyph_px))
+                        .a11y_role(AccessibilityRole::Image)
+                        .a11y_alt(name),
+                )
                 .on_press(on_press),
         )
 }
@@ -1323,6 +1329,7 @@ fn window_controls(
     overlay: State<Overlay>,
 ) -> impl IntoElement {
     rect()
+        .key("launcher-window-controls")
         .position(Position::new_global().top(INSET).right(INSET))
         .layer(30)
         .horizontal()

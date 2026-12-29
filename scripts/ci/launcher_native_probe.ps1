@@ -173,7 +173,9 @@ try {
         $items = foreach($el in $elements) {
             try {
                 $c = $el.Current
-                if ($c.Name) { [pscustomobject]@{ Name=$c.Name; Type=$c.ControlType.ProgrammaticName; Enabled=$c.IsEnabled; Rect=$c.BoundingRectangle.ToString() } }
+                if ($c.Name -or $c.ControlType -eq [Windows.Automation.ControlType]::Button) {
+                    [pscustomobject]@{ Name=$c.Name; Type=$c.ControlType.ProgrammaticName; Enabled=$c.IsEnabled; IsOffscreen=$c.IsOffscreen; Rect=$c.BoundingRectangle.ToString() }
+                }
             } catch [Windows.Automation.ElementNotAvailableException] { }
         }
         $items | ConvertTo-Json -Depth 3 | Out-File (Join-Path $Output "$Name.json") -Encoding utf8
@@ -260,9 +262,9 @@ try {
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 250
     Capture-Accessibility 'accessibility'
-    $max = Wait-Name '最大化' $true
-    $null = Wait-Name '最小化' $true
-    $null = Wait-Name '關閉' $true
+    $max = Wait-Name '最大化' $true $true
+    $null = Wait-Name '最小化' $true $true
+    $null = Wait-Name '關閉' $true $true
     $null = Wait-Name '明日方舟'
     $null = Wait-Name '明日方舟：終末地'
     # WM_NCHITTEST observes native Windows Snap affordance. HTMAXBUTTON=9.
@@ -286,12 +288,12 @@ try {
     Activate-Element $max
     Wait-For { [LauncherProbe]::IsZoomed($h) } 'custom maximize'
     Assert-True ([LauncherProbe]::IsZoomed($h)) 'custom maximize changed native HWND state'
-    $restore = Wait-Name '還原' $true
+    $restore = Wait-Name '還原' $true $true
     Capture 'maximized'
     Activate-Element $restore
     Wait-For { ![LauncherProbe]::IsZoomed($h) } 'custom restore'
     Assert-True (![LauncherProbe]::IsZoomed($h)) 'custom restore changed native HWND state'
-    $min = Wait-Name '最小化' $true
+    $min = Wait-Name '最小化' $true $true
     Activate-Element $min
     Wait-For { [LauncherProbe]::IsIconic($h) } 'custom minimize'
     Assert-True ([LauncherProbe]::IsIconic($h)) 'custom minimize changed native HWND state'
@@ -367,6 +369,7 @@ try {
     Capture 'endfield-hypergryph-details-narrow'
     Activate-Element (Wait-Name '關閉渠道資訊')
     $null = Wait-Name '開始遊戲'
+    $null = Wait-Name 'CN · Bilibili · 80.0.0'
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
     Start-Sleep -Milliseconds 300
     Select-Channel '明日方舟：終末地' 'Gryphline'
@@ -374,9 +377,9 @@ try {
     # navigation supersedes the old request while the action is still disabled.
     Wait-For { @(Get-Elements | Where-Object { $_.Current.Name -eq '正在檢查安裝' }).Count -gt 0 } 'checking state visible'
     Capture 'checking'
-    $null = Wait-Name '啟動器設定' $true
-    [LauncherProbe]::keybd_event(113,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(113,0,2,[UIntPtr]::Zero)
+    # Verify the persistent semantic chrome Button after resize/restore and
+    # repeated channel popovers, then exercise it while inspection is active.
+    Activate-Element (Wait-Name '啟動器設定' $true $true)
     $null = Wait-Name '開啟時回到上次遊戲'
     Capture 'checking-settings'
     [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
@@ -403,7 +406,7 @@ try {
     Capture 'update-preview'
     Activate-Element (Wait-Name '取消')
     $null = Wait-Name '更新遊戲'
-    $close = Wait-Name '關閉' $true
+    $close = Wait-Name '關閉' $true $true
     Activate-Element $close
     Assert-True ($p.WaitForExit(10000)) 'custom close exits fixture'
     $exitCode = [uint32]::MaxValue
