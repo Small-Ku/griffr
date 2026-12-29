@@ -348,13 +348,8 @@ pub(super) fn app() -> impl IntoElement {
         .padding(if square { 0. } else { ROOT_PAD })
         .spacing(ROOT_GAP)
         .corner_radius(if square { 0. } else { ROOT_RADIUS })
-        // The actual window canvas is transparent; this is the rounded,
-        // translucent white shell behind the navigation rail and artwork stage.
-        .background(if square {
-            (255, 255, 255, 255)
-        } else {
-            (255, 255, 255, 112)
-        })
+        // Keep the window canvas transparent outside the rounded white shell.
+        .background((255, 255, 255, 255))
         .overflow(Overflow::Clip)
         .on_global_key_down(move |e: Event<KeyboardEventData>| {
             if e.key == Key::Named(NamedKey::Escape) {
