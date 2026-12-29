@@ -149,7 +149,7 @@ fn action_text(p: Primary) -> &'static str {
 enum Overlay {
     None,
     Library,
-    Channels(String),
+    InstallDetails(PathBuf),
     GameActions,
     UpdateInfo,
     Confirmation,
@@ -236,28 +236,17 @@ fn choose_install(mut overlay: State<Overlay>, model: State<Model>, path: PathBu
     *overlay.write() = Overlay::None;
     inspect(model, path);
 }
-fn choose_group(
-    mut overlay: State<Overlay>,
-    model: State<Model>,
-    name: String,
-    paths: Vec<PathBuf>,
-) {
+fn choose_group(overlay: State<Overlay>, model: State<Model>, name: String, paths: Vec<PathBuf>) {
     let target = {
         let m = model.read();
-        if paths.len() > 1 && m.selected.as_ref().is_some_and(|p| paths.contains(p)) {
-            None
-        } else {
-            m.last_by_game
-                .get(&name)
-                .filter(|p| paths.contains(p))
-                .cloned()
-                .or_else(|| (paths.len() == 1).then(|| paths[0].clone()))
-        }
+        m.last_by_game
+            .get(&name)
+            .filter(|p| paths.contains(p))
+            .cloned()
+            .or_else(|| paths.first().cloned())
     };
     if let Some(path) = target {
         choose_install(overlay, model, path);
-    } else {
-        *overlay.write() = Overlay::Channels(name);
     }
 }
 
@@ -284,6 +273,9 @@ pub(super) fn app() -> impl IntoElement {
             Overlay::Library
         }
     });
+    // Keep the exact tile's measured window position outside the scroll view so
+    // a details popover is not a descendant of its clipped accessibility tree.
+    let rail_anchors = use_state(BTreeMap::<PathBuf, f32>::new);
     let launch_target = startup.read().clone();
     use_side_effect_with_deps(&launch_target, move |target| {
         if let Some(path) = target.clone() {
@@ -299,7 +291,7 @@ pub(super) fn app() -> impl IntoElement {
     let modal_open = matches!(visible_overlay, Overlay::Library | Overlay::Settings(..));
     let popover_open = matches!(
         visible_overlay,
-        Overlay::Channels(_) | Overlay::GameActions | Overlay::UpdateInfo
+        Overlay::InstallDetails(_) | Overlay::GameActions | Overlay::UpdateInfo
     );
     #[cfg(target_os = "windows")]
     super::MODAL_OPEN.store(modal_open || popover_open, Ordering::Release);
@@ -377,7 +369,13 @@ pub(super) fn app() -> impl IntoElement {
                 }
             }
         })
-        .child(game_rail(&m, model, overlay, &visible_overlay))
+        .child(game_rail(
+            &m,
+            model,
+            overlay,
+            &visible_overlay,
+            rail_anchors,
+        ))
         .child(
             rect()
                 .width(Size::flex(1.))
@@ -457,6 +455,25 @@ pub(super) fn app() -> impl IntoElement {
                 modal_frame(size.width, size.height, width, height)
                     .child(library_dialog(&m, model, overlay)),
             );
+        }
+        Overlay::InstallDetails(path) => {
+            if let Some(install) = rail_installs(&m).into_iter().find(|i| i.path == path) {
+                if let Some(top) = rail_anchors.read().get(&path).copied() {
+                    let pad = if square { 0. } else { ROOT_PAD };
+                    root = root.child(
+                        rect()
+                            .position(
+                                Position::new_global()
+                                    .left(pad + RAIL_WIDTH + ROOT_GAP)
+                                    .top(
+                                        (top - 20.).clamp(pad, (size.height - 160. - pad).max(pad)),
+                                    ),
+                            )
+                            .layer(Layer::OverlayLevel(2))
+                            .child(install_popover(&m, overlay, &install, ACTION_ROW_WIDTH)),
+                    );
+                }
+            }
         }
         Overlay::Settings(page, _) => {
             let width = (size.width - 100.).clamp(660., 780.);
@@ -648,7 +665,7 @@ fn home(
     width: f32,
 ) -> impl IntoElement {
     let modal_open = matches!(visible, Overlay::Library | Overlay::Settings(..));
-    let channel_open = matches!(visible, Overlay::Channels(_));
+    let channel_open = matches!(visible, Overlay::InstallDetails(_));
     let info_open = matches!(visible, Overlay::UpdateInfo);
     let actions_open = matches!(visible, Overlay::GameActions);
     let group = group_for(m).unwrap_or_default();
@@ -1471,101 +1488,240 @@ fn game_icon(m: &Model, name: &str, px: f32) -> Element {
             .into_element()
     }
 }
+// Publisher identification is derived from the existing canonical channel
+// display. Never infer a publisher from the installation directory name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublisherBadge {
+    Bilibili,
+    Gryphline,
+    Hypergryph,
+    Yostar,
+    Epic,
+    GooglePlay,
+    Unknown,
+}
+impl PublisherBadge {
+    fn from_channel(channel: &str) -> Self {
+        match channel.split_once(" · ") {
+            Some((_, "Bilibili")) => Self::Bilibili,
+            Some(("Global", "Official")) => Self::Gryphline,
+            Some(("CN", "Official")) => Self::Hypergryph,
+            Some((_, "YoStar" | "Yostar")) => Self::Yostar,
+            Some((_, "Epic")) => Self::Epic,
+            Some((_, "Google Play")) => Self::GooglePlay,
+            _ => Self::Unknown,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bilibili => "Bilibili",
+            Self::Gryphline => "Gryphline",
+            Self::Hypergryph => "Hypergryph",
+            Self::Yostar => "Yostar",
+            Self::Epic => "Epic",
+            Self::GooglePlay => "Google Play",
+            Self::Unknown => "未知渠道",
+        }
+    }
+    fn image(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Bilibili => Some(include_bytes!("../assets/publishers/bilibili.png")),
+            Self::Gryphline => Some(include_bytes!("../assets/publishers/gryphline.png")),
+            Self::Hypergryph => Some(include_bytes!("../assets/publishers/hypergryph.png")),
+            Self::Yostar => Some(include_bytes!("../assets/publishers/yostar.png")),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RailInstall {
+    path: PathBuf,
+    game: String,
+    channel: String,
+    badge: PublisherBadge,
+}
+fn rail_installs(m: &Model) -> Vec<RailInstall> {
+    grouped_paths(m)
+        .into_iter()
+        .flat_map(|(game, paths)| {
+            paths.into_iter().map(move |path| {
+                let channel = m
+                    .labels
+                    .get(&path)
+                    .and_then(|label| label.split_once(" · ").map(|(_, channel)| channel))
+                    .unwrap_or("未辨識的渠道")
+                    .to_owned();
+                RailInstall {
+                    path,
+                    game: game.clone(),
+                    badge: PublisherBadge::from_channel(&channel),
+                    channel,
+                }
+            })
+        })
+        .collect()
+}
+fn channel_caption(install: &RailInstall) -> String {
+    if install.badge == PublisherBadge::Unknown {
+        return install.channel.clone();
+    }
+    match install.channel.split_once(" · ") {
+        Some((region, _)) => format!("{region} · {}", install.badge.name()),
+        None => install.badge.name().into(),
+    }
+}
+fn channel_badge(install: &RailInstall) -> Element {
+    let badge = install.badge;
+    let region = install
+        .channel
+        .split_once(" · ")
+        .map(|(region, _)| region)
+        .unwrap_or("");
+    let accessible_name = if region.is_empty() {
+        badge.name().to_owned()
+    } else {
+        format!("{region} {}", badge.name())
+    };
+    let bg = if badge == PublisherBadge::Hypergryph {
+        (22, 22, 24)
+    } else {
+        (250, 250, 250)
+    };
+    let frame = rect()
+        .position(Position::new_absolute().right(0.).bottom(0.))
+        .layer(2)
+        .width(Size::px(19.))
+        .height(Size::px(19.))
+        .corner_radius(5.)
+        .border(
+            Border::new()
+                .width(1.)
+                .fill((0, 0, 0, 65))
+                .alignment(BorderAlignment::Inner),
+        )
+        .background(bg)
+        .center();
+    if let Some(bytes) = badge.image() {
+        frame
+            .child(
+                ImageViewer::new((badge.name(), bytes))
+                    .width(Size::px(15.))
+                    .height(Size::px(15.))
+                    .image_cover(ImageCover::Center)
+                    .a11y_alt(accessible_name),
+            )
+            .into_element()
+    } else {
+        let text = match badge {
+            PublisherBadge::Epic => "E",
+            PublisherBadge::GooglePlay => "GP",
+            _ => "?",
+        };
+        frame
+            .child(
+                label()
+                    .text(text)
+                    .a11y_alt(accessible_name)
+                    .font_size(10.)
+                    .font_weight(FontWeight::BOLD)
+                    .color(SURFACE_DARK),
+            )
+            .into_element()
+    }
+}
 fn game_rail(
     m: &Model,
     model: State<Model>,
     mut overlay: State<Overlay>,
     visible: &Overlay,
+    anchors: State<BTreeMap<PathBuf, f32>>,
 ) -> impl IntoElement {
     let modal_open = matches!(
         visible,
         Overlay::Library
             | Overlay::Settings(..)
-            | Overlay::Channels(_)
+            | Overlay::InstallDetails(_)
             | Overlay::GameActions
             | Overlay::UpdateInfo
     );
-    let selected = group_for(m);
     let mut items = rect().width(Size::fill()).spacing(10.).center();
-    for (name, paths) in grouped_paths(m) {
-        let active = match visible {
-            Overlay::Channels(group) => group == &name,
-            _ => selected.as_deref() == Some(name.as_str()),
-        };
-        let n = name.clone();
-        let title = game_title(&name).to_owned();
-        let art = game_icon(m, &name, 48.);
-        let count = paths.len();
-        let mut slot = rect().width(Size::px(58.)).height(Size::px(58.)).child(
-            TooltipContainer::new(Tooltip::new_text(format!("{title} · {count} 個安裝"))).child(
-                rect()
-                    .width(Size::px(58.))
-                    .height(Size::px(58.))
-                    .corner_radius(12.)
-                    .border(
-                        Border::new()
-                            .width(2.)
-                            .fill(if active {
-                                (255, 255, 255, 191)
-                            } else {
-                                (255, 255, 255, 0)
-                            })
-                            .alignment(BorderAlignment::Inner),
-                    )
-                    .center()
+    for install in rail_installs(m) {
+        let active = m.selected.as_ref() == Some(&install.path);
+        let path = install.path.clone();
+        let detail_path = path.clone();
+        let title = game_title(&install.game).to_owned();
+        let art = game_icon(m, &install.game, 48.);
+        let tooltip = format!("{title} · {}", channel_caption(&install));
+        let anchor_path = install.path.clone();
+        let mut anchors = anchors;
+        let slot = rect()
+            .width(Size::px(58.))
+            .height(Size::px(58.))
+            .on_sized(move |e: Event<SizedEventData>| {
+                let top = e.area.min_y();
+                if anchors.peek().get(&anchor_path).copied() != Some(top) {
+                    anchors.write().insert(anchor_path.clone(), top);
+                }
+            })
+            .child(
+                TooltipContainer::new(Tooltip::new_text(tooltip.clone()))
+                    .position(AttachedPosition::Right)
                     .child(
-                        Button::new()
-                            .flat()
-                            .width(Size::px(54.))
-                            .height(Size::px(54.))
-                            .padding(3.)
-                            .corner_radius(10.)
-                            .background((255, 255, 255, 0))
-                            .hover_background((255, 255, 255, 36))
-                            .enabled(!m.busy && !modal_open && m.confirmation.is_none())
+                        rect()
+                            .width(Size::px(58.))
+                            .height(Size::px(58.))
+                            .corner_radius(12.)
+                            .border(
+                                Border::new()
+                                    .width(2.)
+                                    .fill(if active {
+                                        (255, 255, 255, 191)
+                                    } else {
+                                        (255, 255, 255, 0)
+                                    })
+                                    .alignment(BorderAlignment::Inner),
+                            )
+                            .center()
                             .child(
-                                rect()
-                                    .width(Size::px(48.))
-                                    .height(Size::px(48.))
-                                    .corner_radius(8.)
-                                    .border(hairline(0.5))
-                                    .shadow((0., 2., 6., 0., (0, 0, 0, 140)))
-                                    .background(SURFACE_DARK)
-                                    .overflow(Overflow::Clip)
-                                    .center()
-                                    .child(art)
+                                Button::new()
+                                    .flat()
+                                    .width(Size::px(54.))
+                                    .height(Size::px(54.))
+                                    .padding(3.)
+                                    .corner_radius(10.)
+                                    .background((255, 255, 255, 0))
+                                    .hover_background((255, 255, 255, 36))
+                                    .enabled(!m.busy && !modal_open && m.confirmation.is_none())
                                     .child(
                                         rect()
-                                            .position(Position::new_absolute().bottom(0.).right(0.))
-                                            .layer(2)
-                                            .background((24, 23, 26, 245))
+                                            .width(Size::px(48.))
+                                            .height(Size::px(48.))
                                             .corner_radius(8.)
-                                            .padding((1., 5.))
-                                            .child(
-                                                label()
-                                                    .text(count.to_string())
-                                                    .font_size(11.)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .color(WHITE),
-                                            ),
-                                    ),
-                            )
-                            .on_press(move |_| *overlay.write() = Overlay::Channels(n.clone())),
+                                            .border(hairline(0.5))
+                                            .shadow((0., 2., 6., 0., (0, 0, 0, 140)))
+                                            .background(SURFACE_DARK)
+                                            .overflow(Overflow::Clip)
+                                            .a11y_role(AccessibilityRole::Image)
+                                            .a11y_alt(tooltip)
+                                            .center()
+                                            .child(art)
+                                            .child(channel_badge(&install)),
+                                    )
+                                    .on_secondary_down(move |_| {
+                                        *overlay.write() =
+                                            Overlay::InstallDetails(detail_path.clone())
+                                    })
+                                    .on_press(move |_| {
+                                        if model.read().selected.as_ref() == Some(&path) {
+                                            *overlay.write() =
+                                                Overlay::InstallDetails(path.clone());
+                                        } else {
+                                            choose_install(overlay, model, path.clone());
+                                        }
+                                    }),
+                            ),
                     ),
-            ),
-        );
-        if matches!(visible, Overlay::Channels(group) if group == &name) {
-            slot = slot.child(
-                rect()
-                    .position(
-                        Position::new_absolute()
-                            .left((58. + RAIL_WIDTH) / 2. + ROOT_GAP)
-                            .top(-48.),
-                    )
-                    .layer(Layer::OverlayLevel(2))
-                    .child(channel_menu(m, model, overlay, &name, ACTION_ROW_WIDTH)),
             );
-        }
         items = items.child(slot);
     }
     rect()
@@ -1598,7 +1754,7 @@ fn game_rail(
                 .width(Size::fill())
                 .height(Size::flex(1.))
                 .center()
-                .child(items),
+                .child(ScrollView::new().height(Size::fill()).child(items)),
         )
         .child(
             TooltipContainer::new(Tooltip::new_text("所有遊戲")).child(
@@ -1633,17 +1789,21 @@ fn game_rail(
             ),
         )
 }
-fn channel_menu(
+fn install_popover(
     m: &Model,
-    model: State<Model>,
     mut overlay: State<Overlay>,
-    name: &str,
+    install: &RailInstall,
     width: f32,
 ) -> impl IntoElement {
-    let rows = grouped_paths(m).remove(name).unwrap_or_default();
-    let box_ = glass()
+    let version = m
+        .snapshot
+        .as_ref()
+        .filter(|s| m.snapshot_is_current() && s.local.path == install.path)
+        .and_then(|s| s.local.version.as_deref())
+        .unwrap_or("—");
+    glass()
         .width(Size::px(width))
-        .spacing(4.)
+        .spacing(6.)
         .background((24, 23, 26, 255))
         .backdrop_blur(0.)
         .child(
@@ -1653,7 +1813,7 @@ fn channel_menu(
                 .cross_align(Alignment::Center)
                 .child(
                     label()
-                        .text(format!("{} · 伺服器", game_title(name)))
+                        .text(format!("{} · 渠道資訊", game_title(&install.game)))
                         .font_size(16.)
                         .font_weight(FontWeight::BOLD),
                 )
@@ -1663,70 +1823,31 @@ fn channel_menu(
                         .flat()
                         .width(Size::px(30.))
                         .height(Size::px(30.))
-                        .child(icon(CLOSE_ICON, "關閉伺服器與渠道"))
+                        .child(icon(CLOSE_ICON, "關閉渠道資訊"))
                         .on_press(move |_| *overlay.write() = Overlay::None),
                 ),
-        );
-    let row_height = (rows.len() as f32 * 52.).clamp(52., 156.);
-    let mut items = rect().width(Size::fill()).spacing(4.);
-    for path in rows {
-        let desc = m
-            .labels
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| "未辨識的安裝".into());
-        let channel = desc
-            .split_once(" · ")
-            .map(|(_, v)| v.to_owned())
-            .unwrap_or_else(|| desc.clone());
-        let is_current = m.selected.as_ref() == Some(&path);
-        items = items.child(
-            Button::new()
-                .flat()
-                .width(Size::fill())
-                .height(Size::px(48.))
-                .padding((0., 10.))
-                .corner_radius(7.)
-                .background(if is_current {
-                    (255, 255, 255, 40)
-                } else {
-                    (255, 255, 255, 0)
-                })
-                .hover_background((255, 255, 255, 35))
-                .enabled(!m.busy)
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .spacing(3.)
-                        .child(
-                            label()
-                                .text(channel)
-                                .a11y_alt(desc)
-                                .font_size(14.)
-                                .color(WHITE),
-                        )
-                        .child(
-                            label()
-                                .text(
-                                    if is_current {
-                                        "目前使用"
-                                    } else {
-                                        path.file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("已加入遊戲庫")
-                                    }
-                                    .to_owned(),
-                                )
-                                .max_lines(1)
-                                .font_size(11.)
-                                .color(MUTED),
-                        ),
-                )
-                .on_press(move |_| choose_install(overlay, model, path.clone())),
-        );
-    }
-    box_.child(ScrollView::new().height(Size::px(row_height)).child(items))
+        )
+        .child(
+            label()
+                .text(channel_caption(install))
+                .font_size(14.)
+                .color(WHITE),
+        )
+        .child(
+            label()
+                .text(format!("版本 {version}"))
+                .font_size(12.)
+                .color(MUTED),
+        )
+        .child(
+            label()
+                .text(install.path.to_string_lossy().into_owned())
+                .font_size(12.)
+                .color(MUTED)
+                .max_lines(2),
+        )
 }
+
 fn modal_backdrop(overlay: State<Overlay>) -> Rect {
     rect()
         .position(Position::new_global().top(0.).left(0.))
@@ -2304,25 +2425,46 @@ fn progress(lane: &LaneView, accent: Rgb) -> impl IntoElement {
 mod tests {
     use super::*;
     #[test]
-    fn rail_groups_installations_not_channels() {
+    fn rail_preserves_each_install_and_publisher_identity() {
         let a = PathBuf::from("arknights/bili");
         let b = PathBuf::from("arknights/official");
-        let e = PathBuf::from("endfield/bili");
+        let y = PathBuf::from("arknights/yostar");
+        let e = PathBuf::from("endfield/global");
         let m = Model {
-            paths: vec![a.clone(), b.clone(), e.clone()],
+            paths: vec![a.clone(), b.clone(), y.clone(), e.clone()],
             labels: [
                 (a.clone(), "Arknights · CN · Bilibili".into()),
                 (b.clone(), "Arknights · CN · Official".into()),
-                (e.clone(), "Endfield · CN · Bilibili".into()),
+                (y.clone(), "Arknights · JP · YoStar".into()),
+                (e.clone(), "Endfield · Global · Official".into()),
             ]
             .into_iter()
             .collect(),
+            selected: Some(b.clone()),
             ..Model::default()
         };
-        let groups = grouped_paths(&m);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups["Arknights"], vec![a, b]);
-        assert_eq!(groups["Endfield"], vec![e]);
+        let rail = rail_installs(&m);
+        assert_eq!(
+            rail.iter()
+                .map(|item| (&item.path, item.badge))
+                .collect::<Vec<_>>(),
+            vec![
+                (&a, PublisherBadge::Bilibili),
+                (&b, PublisherBadge::Hypergryph),
+                (&y, PublisherBadge::Yostar),
+                (&e, PublisherBadge::Gryphline),
+            ]
+        );
+        assert_eq!(
+            rail.iter()
+                .filter(|item| Some(&item.path) == m.selected.as_ref())
+                .count(),
+            1
+        );
+        assert_eq!(
+            PublisherBadge::from_channel("CN · 99/99"),
+            PublisherBadge::Unknown
+        );
     }
     #[test]
     fn local_status_and_confirmation_do_not_overlap_at_minimum_width() {

@@ -140,18 +140,33 @@ try {
         Assert-True ($el.Current.ControlType -eq [Windows.Automation.ControlType]::Button) "accessible button $Name"
         return $el
     }
-    function Open-Channel([string]$Game, [string]$Installation) {
-        $rail = Wait-Button "$Game 2"
+    function Wait-Channel([string]$Game, [string]$Publisher) {
+        $find = {
+            @(Get-Elements | Where-Object {
+                $c=$_.Current
+                $c.IsEnabled -and !$c.BoundingRectangle.IsEmpty -and
+                $c.ControlType -eq [Windows.Automation.ControlType]::Button -and
+                $c.Name.Contains($Game) -and $c.Name.Contains($Publisher)
+            })
+        }
+        Wait-For { @(& $find).Count -eq 1 } "unique channel button $Game $Publisher"
+        return @(& $find)[0]
+    }
+    function Select-Channel([string]$Game, [string]$Publisher) {
+        Activate-Element (Wait-Channel $Game $Publisher)
+    }
+    function Open-ChannelDetails([string]$Game, [string]$Publisher, [string]$Channel, [bool]$Secondary = $false) {
+        $rail = Wait-Channel $Game $Publisher
         $railRect = $rail.Current.BoundingRectangle
-        Activate-Element $rail
-        $header = Wait-Name "$Game · 伺服器"
-        $row = Wait-Button $Installation
+        Activate-Element $rail $Secondary
+        $header = Wait-Name "$Game · 渠道資訊"
+        $detail = Wait-Name $Channel
         $headerRect = $header.Current.BoundingRectangle
-        $rowRect = $row.Current.BoundingRectangle
+        $detailRect = $detail.Current.BoundingRectangle
         $dpiScale = [LauncherProbe]::GetDpiForWindow($h) / 96.0
-        Assert-True ($headerRect.Left -gt $railRect.Right -and $rowRect.Left -gt $railRect.Right -and
-            [Math]::Abs($headerRect.Top-$railRect.Top) -lt 96*$dpiScale) 'server popover anchors beside the selected game rail button'
-        return $row
+        Assert-True ($headerRect.Left -gt $railRect.Right -and $detailRect.Left -gt $railRect.Right -and
+            [Math]::Abs($headerRect.Top-$railRect.Top) -lt 96*$dpiScale) 'channel details anchors beside the exact channel button'
+        Assert-True (!$header.Current.IsOffscreen -and !$detail.Current.IsOffscreen) 'channel details are not clipped by the rail'
     }
     function Capture-Accessibility([string]$Name) {
         $elements = Get-Elements
@@ -190,7 +205,7 @@ try {
         $detailsRect = $details.Current.BoundingRectangle
         Assert-True ($statusRect.Bottom -lt $triggerRect.Top -and $detailsRect.Bottom -lt $triggerRect.Top) 'update information opens above its footer trigger'
     }
-    function Activate-Element($el) {
+    function Activate-Element($el, [bool]$Secondary = $false) {
         # Click the semantic Button owner, rather than an individual text or
         # image child inside its changing layout.
         $target = Button-Owner $el
@@ -204,9 +219,11 @@ try {
         Assert-True ([LauncherProbe]::GetForegroundWindow() -eq $h) 'fixture still owns foreground before click'
         [LauncherProbe]::SetCursorPos($x, $y) | Out-Null
         Start-Sleep -Milliseconds 100
-        [LauncherProbe]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        $down = if ($Secondary) { 8 } else { 2 }
+        $up = if ($Secondary) { 16 } else { 4 }
+        [LauncherProbe]::mouse_event($down,0,0,0,[UIntPtr]::Zero)
         Start-Sleep -Milliseconds 80
-        [LauncherProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+        [LauncherProbe]::mouse_event($up,0,0,0,[UIntPtr]::Zero)
     }
     function Capture([string]$Name) {
         Start-Sleep -Milliseconds 250
@@ -281,11 +298,25 @@ try {
     [LauncherProbe]::ShowWindow($h,9) | Out-Null
     [LauncherProbe]::SetForegroundWindow($h) | Out-Null
     Wait-For { ![LauncherProbe]::IsIconic($h) -and [LauncherProbe]::GetForegroundWindow() -eq $h } 'restore after minimize'
-    $ready = Open-Channel '明日方舟' 'Ready arknights-ready'
-    $null = Wait-Button 'Recovery arknights-blocked'
-    Capture 'arknights-group'
-    Capture-Accessibility 'arknights-group'
-    Activate-Element $ready
+    $railButtons=@(
+        (Wait-Channel '明日方舟' 'Bilibili'),
+        (Wait-Channel '明日方舟' 'Yostar'),
+        (Wait-Channel '明日方舟：終末地' 'Gryphline'),
+        (Wait-Channel '明日方舟：終末地' 'Hypergryph')
+    )
+    $railRects=@($railButtons | ForEach-Object {$_.Current.BoundingRectangle})
+    Assert-True (($railRects | ForEach-Object {$_.Left} | Select-Object -Unique).Count -eq 1) 'publisher tiles form one vertical rail'
+    Assert-True (($railRects | ForEach-Object {$_.Top} | Select-Object -Unique).Count -eq 4) 'each channel receives its own tile'
+    Capture 'publisher-rail'
+    Capture-Accessibility 'publisher-rail'
+    Select-Channel '明日方舟' 'Bilibili'
+    Assert-True (!(Find-Name '明日方舟 · 渠道資訊')) 'first channel click selects directly'
+    $primary = Wait-Name '開始遊戲'
+    Open-ChannelDetails '明日方舟' 'Bilibili' 'CN · Bilibili'
+    Capture 'arknights-bilibili-details'
+    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
+    Wait-For { !(Find-Name '明日方舟 · 渠道資訊') } 'Escape dismisses channel details'
     $primary = Wait-Name '開始遊戲'
     $settings = Wait-Name '遊戲設定'
     Assert-ActionCluster $primary $settings 'game settings sits left of the bottom primary action'
@@ -326,13 +357,19 @@ try {
     Start-Sleep -Milliseconds 350
     Assert-ActionCluster (Wait-Name '開始遊戲') (Wait-Name '遊戲設定') 'narrow action cluster stays coherent'
     Capture 'ready-narrow'
+    # A secondary click shows each exact installation's information without
+    # switching the one being inspected, even for the lowermost rail tile.
+    Open-ChannelDetails '明日方舟' 'Yostar' 'EN · Yostar' $true
+    Activate-Element (Wait-Name '關閉渠道資訊')
+    Open-ChannelDetails '明日方舟：終末地' 'Gryphline' 'Global · Gryphline' $true
+    Activate-Element (Wait-Name '關閉渠道資訊')
+    Open-ChannelDetails '明日方舟：終末地' 'Hypergryph' 'CN · Hypergryph' $true
+    Capture 'endfield-hypergryph-details-narrow'
+    Activate-Element (Wait-Name '關閉渠道資訊')
+    $null = Wait-Name '開始遊戲'
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
     Start-Sleep -Milliseconds 300
-    $update = Open-Channel '明日方舟：終末地' 'Update endfield-update'
-    $null = Wait-Button 'Offline endfield-offline'
-    Capture 'endfield-group'
-    Capture-Accessibility 'endfield-group'
-    Activate-Element $update
+    Select-Channel '明日方舟：終末地' 'Gryphline'
     # Slow read-only inspection must not lock the shell; deliberate native
     # navigation supersedes the old request while the action is still disabled.
     Wait-For { @(Get-Elements | Where-Object { $_.Current.Name -eq '正在檢查安裝' }).Count -gt 0 } 'checking state visible'
@@ -344,12 +381,12 @@ try {
     Capture 'checking-settings'
     [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    Activate-Element (Open-Channel '明日方舟' 'Ready arknights-ready')
+    Select-Channel '明日方舟' 'Bilibili'
     $null = Wait-Name '開始遊戲'
     Start-Sleep -Milliseconds 5200
     $null = Wait-Name '開始遊戲'
     Assert-True (!(Find-Name '更新遊戲')) 'superseded inspection cannot replace selected game'
-    Activate-Element (Open-Channel '明日方舟：終末地' 'Update endfield-update')
+    Select-Channel '明日方舟：終末地' 'Gryphline'
 
     $null = Wait-Name '更新遊戲'
     Capture 'update'

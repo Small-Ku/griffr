@@ -125,6 +125,16 @@ struct Model {
     removed_entries: Vec<RemovedEntry>,
     preference_error: Option<String>,
 }
+fn install_title(local: &Local) -> String {
+    if local.game.as_deref() == Some("endfield") {
+        "Endfield".into()
+    } else {
+        local.title()
+    }
+}
+fn install_label(local: &Local) -> String {
+    format!("{} · {}", install_title(local), local.display_channel())
+}
 impl Model {
     fn accepts_inspection(&self, generation: u64) -> bool {
         self.inspection_generation == generation
@@ -240,15 +250,9 @@ impl Model {
             let paths: Vec<_> = fixture_paths().iter().map(PathBuf::from).collect();
             let labels = paths
                 .iter()
-                .map(|p| {
-                    let name = p.file_name().unwrap().to_string_lossy();
-                    let label = match name.as_ref() {
-                        "arknights-ready" => "Arknights · Ready",
-                        "endfield-update" => "Endfield · Update",
-                        "arknights-blocked" => "Arknights · Recovery",
-                        _ => "Endfield · Offline",
-                    };
-                    (p.clone(), label.to_owned())
+                .filter_map(|p| {
+                    let local = griffr_gui::client::fixture_local(p)?;
+                    Some((p.clone(), install_label(&local)))
                 })
                 .collect();
             return Self {
@@ -287,25 +291,8 @@ impl Model {
     }
     fn install_snapshot(&mut self, s: Snapshot) {
         let path = s.local.path.clone();
-        let title = if s.local.game.as_deref() == Some("endfield") {
-            "Endfield".into()
-        } else {
-            s.local.title()
-        };
-        let context = if fixture() {
-            match s.primary() {
-                Primary::Launch if s.update.is_err() => "Offline".to_owned(),
-                Primary::Launch => "Ready".to_owned(),
-                Primary::PreviewUpdate => "Update".to_owned(),
-                Primary::ResumePatch | Primary::ResumeUpdate | Primary::ResumeRepair => {
-                    "Recovery".to_owned()
-                }
-                _ => "Blocked".to_owned(),
-            }
-        } else {
-            s.local.display_channel()
-        };
-        let label = format!("{title} · {context}");
+        let title = install_title(&s.local);
+        let label = install_label(&s.local);
         self.labels.insert(path.clone(), label.clone());
         self.last_by_game.insert(title.clone(), path.clone());
         if !fixture() {

@@ -620,9 +620,27 @@ fn fixture(path: &Path, completed: bool) -> Result<Snapshot, String> {
         return Err("Select one of the synthetic fixture paths".into());
     }
     let endfield = p.contains("endfield");
+    let (backend, region, channel) = if p.ends_with("arknights-blocked") {
+        ("yostar", "en", None)
+    } else if p.ends_with("endfield-update") {
+        (
+            "hypergryph",
+            "sg",
+            Some(griffr_core::ChannelId::SG_OFFICIAL),
+        )
+    } else if p.ends_with("endfield-offline") {
+        (
+            "hypergryph",
+            "cn",
+            Some(griffr_core::ChannelId::CN_OFFICIAL),
+        )
+    } else {
+        ("hypergryph", "cn", Some(griffr_core::ChannelId::BILIBILI))
+    };
+    let channel = channel.map(|id| id.to_string());
     let local = Local {
         path: path.to_owned(),
-        backend: "hypergryph".into(),
+        backend: backend.into(),
         version: Some(
             if endfield && completed {
                 "1.7.2"
@@ -634,9 +652,9 @@ fn fixture(path: &Path, completed: bool) -> Result<Snapshot, String> {
             .into(),
         ),
         game: Some(if endfield { "endfield" } else { "arknights" }.into()),
-        region: Some("cn".into()),
-        channel: Some(griffr_core::ChannelId::BILIBILI.to_string()),
-        sub_channel: Some(griffr_core::ChannelId::BILIBILI.to_string()),
+        region: Some(region.into()),
+        channel: channel.clone(),
+        sub_channel: channel,
     };
     let update = if p.ends_with("offline") {
         Err("Synthetic network outage".into())
@@ -669,6 +687,18 @@ fn fixture(path: &Path, completed: bool) -> Result<Snapshot, String> {
         preflight,
         launch_state,
     })
+}
+
+pub fn fixture_local(path: &Path) -> Option<Local> {
+    #[cfg(any(test, feature = "fixture"))]
+    {
+        fixture(path, false).ok().map(|snapshot| snapshot.local)
+    }
+    #[cfg(not(any(test, feature = "fixture")))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 pub fn fixture_paths() -> &'static [&'static str] {
