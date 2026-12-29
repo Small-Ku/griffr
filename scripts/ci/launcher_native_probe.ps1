@@ -197,6 +197,26 @@ try {
         $centerDelta = [Math]::Abs(($sb.Top+$sb.Height/2)-($pb.Top+$pb.Height/2))
         Assert-True ($gap -ge 0 -and $gap -le 24*$dpiScale -and $centerDelta -le 6*$dpiScale) $Description
     }
+    function Assert-ChromeGeometry([string]$Description) {
+        Wait-For {
+            $wr = New-Object LauncherProbe+Rect
+            [LauncherProbe]::GetWindowRect($h,[ref]$wr) | Out-Null
+            $scale = [LauncherProbe]::GetDpiForWindow($h) / 96.0
+            $names = @('關閉','最大化','最小化','啟動器設定')
+            for ($i = 0; $i -lt $names.Count; ++$i) {
+                $el = Find-Name $names[$i] $false $true
+                if (!$el -or $el.Current.IsOffscreen) { return $false }
+                $rect = $el.Current.BoundingRectangle
+                # The native chrome metrics place 40px buttons 12px apart,
+                # with a 28px inset from the right and top edges.
+                $expectedRight = $wr.Right - (28 + 52*$i)*$scale
+                if ([Math]::Abs($rect.Right-$expectedRight) -gt 3*$scale -or
+                    [Math]::Abs($rect.Top-$wr.Top-28*$scale) -gt 3*$scale) { return $false }
+            }
+            return $true
+        } $Description
+        Write-Host "PASS: $Description"
+    }
     function Open-UpdateInfo([string]$Status, [string]$Description) {
         $trigger = Wait-Name '更新與下載資訊'
         $triggerRect = (Button-Owner $trigger).Current.BoundingRectangle
@@ -358,6 +378,7 @@ try {
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,10,10,820,620,4) | Out-Null
     Start-Sleep -Milliseconds 350
     Assert-ActionCluster (Wait-Name '開始遊戲') (Wait-Name '遊戲設定') 'narrow action cluster stays coherent'
+    Assert-ChromeGeometry 'accessible chrome follows narrow window bounds'
     Capture 'ready-narrow'
     # A secondary click shows each exact installation's information without
     # switching the one being inspected, even for the lowermost rail tile.
@@ -371,7 +392,8 @@ try {
     $null = Wait-Name '開始遊戲'
     $null = Wait-Name 'CN · Bilibili · 80.0.0'
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Assert-ChromeGeometry 'accessible chrome follows restored window bounds'
+    Capture-Accessibility 'ready-restored'
     Select-Channel '明日方舟：終末地' 'Gryphline'
     # Slow read-only inspection must not lock the shell; deliberate native
     # navigation supersedes the old request while the action is still disabled.

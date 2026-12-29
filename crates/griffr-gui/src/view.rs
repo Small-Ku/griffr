@@ -402,6 +402,7 @@ pub(super) fn app() -> impl IntoElement {
                 .window_drag(),
         )
         .child(window_controls(
+            size.width,
             *maximized.read(),
             !m.busy,
             !modal_open && !popover_open,
@@ -1322,6 +1323,7 @@ fn chrome_button(
         )
 }
 fn window_controls(
+    window_width: f32,
     maximized: bool,
     close_enabled: bool,
     caption_enabled: bool,
@@ -1329,7 +1331,10 @@ fn window_controls(
     overlay: State<Overlay>,
 ) -> impl IntoElement {
     rect()
-        .key("launcher-window-controls")
+        // Freya 0.5.4 does not refresh accessibility bounds for layout-only
+        // changes. Recreate only this right-anchored subtree when its
+        // logical x position changes, keeping the semantic nodes otherwise.
+        .key(("launcher-window-controls", window_width.to_bits()))
         .position(Position::new_global().top(INSET).right(INSET))
         .layer(30)
         .horizontal()
