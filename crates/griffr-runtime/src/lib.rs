@@ -77,8 +77,9 @@ pub use local_report::{
     LaunchPlan, LocalInstallInfo, RemoteReleaseInfo,
 };
 pub use media_cache::{
-    fetch_background_cache, fetch_game_icon, fetch_news, safe_external_url, strip_html_tags,
-    NewsItem, NewsSection,
+    catalog_artwork_from_batch_bytes, fetch_catalog_artwork, fetch_game_icon, fetch_launcher_media,
+    launcher_media_from_batch_bytes, launcher_media_from_yostar_bytes, safe_external_url,
+    strip_html_tags, CatalogArtwork, LauncherMedia, MediaLocale, NewsBanner, NewsItem, NewsSection,
 };
 pub use patch_apply::{
     available_space, check_patch_archives, discard_incomplete_patch_apply,

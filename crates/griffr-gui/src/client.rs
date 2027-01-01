@@ -1,6 +1,7 @@
 //! In-process launcher client backed directly by `griffr-runtime` and provider APIs.
-use griffr_core::{LaunchRecovery, LaunchState, LauncherEvent};
+use griffr_core::{GameTarget, LaunchRecovery, LaunchState, LauncherEvent};
 pub use griffr_runtime::LocalInstallInfo as Local;
+use griffr_runtime::{CatalogArtwork, LauncherMedia, MediaLocale};
 #[cfg(feature = "fixture")]
 use std::time::Instant;
 use std::{
@@ -8,6 +9,63 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+
+pub fn format_channel_label(
+    backend: &str,
+    region: Option<&str>,
+    channel: Option<&str>,
+    sub_channel: Option<&str>,
+) -> String {
+    use griffr_core::ChannelId;
+    if backend == "yostar" {
+        return match region.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(region) => format!("Yostar · {}", region.to_ascii_uppercase()),
+            None => "Yostar".into(),
+        };
+    }
+    if channel == Some(ChannelId::SG_OFFICIAL.as_str()) {
+        if sub_channel == Some(ChannelId::EPIC.as_str()) {
+            return "Gryphline · Epic Games".into();
+        }
+        if sub_channel == Some(ChannelId::GOOGLE_PLAY.as_str()) {
+            return "Gryphline · Google Play".into();
+        }
+        if sub_channel.is_none() || sub_channel == channel {
+            return "Gryphline".into();
+        }
+    }
+    if channel == Some(ChannelId::BILIBILI.as_str())
+        && (sub_channel.is_none() || sub_channel == channel)
+    {
+        return "Bilibili".into();
+    }
+    if channel == Some(ChannelId::CN_OFFICIAL.as_str())
+        && (sub_channel.is_none() || sub_channel == channel)
+    {
+        return "Hypergryph".into();
+    }
+    format!(
+        "{}/{}",
+        channel.unwrap_or("?"),
+        sub_channel.unwrap_or("?")
+    )
+}
+
+pub fn target_channel_label(target: &GameTarget) -> String {
+    match target {
+        GameTarget::Yostar { region, .. } => {
+            format_channel_label("yostar", Some(&region.to_string()), None, None)
+        }
+        GameTarget::Hypergryph {
+            region, channels, ..
+        } => format_channel_label(
+            "hypergryph",
+            Some(&region.to_string()),
+            Some(channels.channel().as_str()),
+            Some(channels.sub_channel().as_str()),
+        ),
+    }
+}
 
 pub trait LocalDisplay {
     fn title(&self) -> String;
@@ -23,67 +81,23 @@ impl LocalDisplay for Local {
             None => "Unknown game".into(),
         }
     }
-    /// Compact, truthful region/provider label for the launcher chrome.
+    /// Official publisher/channel label for launcher chrome without CLI region aliases.
     fn display_channel(&self) -> String {
-        use griffr_core::ChannelId;
-        let region = match self.region.as_deref() {
-            Some("cn") => "CN",
-            Some("sg") => "Global",
-            Some("en") => "EN",
-            Some("jp") => "JP",
-            Some("kr") => "KR",
-            Some(x) => x,
-            None => "?",
-        };
-        let channel = self.channel.as_deref();
-        let sub = self.sub_channel.as_deref();
-        let provider = if self.backend == "yostar" {
-            "YoStar"
-        } else if sub == Some(ChannelId::EPIC.as_str()) {
-            "Epic"
-        } else if sub == Some(ChannelId::GOOGLE_PLAY.as_str()) {
-            "Google Play"
-        } else if channel == Some(ChannelId::BILIBILI.as_str()) {
-            "Bilibili"
-        } else if (channel == Some(ChannelId::CN_OFFICIAL.as_str())
-            || channel == Some(ChannelId::SG_OFFICIAL.as_str()))
-            && (sub.is_none() || sub == channel)
-        {
-            "Official"
-        } else {
-            return format!(
-                "{region} · {}/{}",
-                channel.unwrap_or("?"),
-                sub.unwrap_or("?")
-            );
-        };
-        format!("{region} · {provider}")
+        format_channel_label(
+            &self.backend,
+            self.region.as_deref(),
+            self.channel.as_deref(),
+            self.sub_channel.as_deref(),
+        )
     }
     fn identity(&self) -> String {
-        use griffr_core::ChannelId;
-        let region_id = self.region.as_deref().unwrap_or("unknown");
-        let region = match region_id {
-            "cn" => "China",
-            "sg" => "Global",
-            "jp" => "Japan",
-            "kr" => "Korea",
-            "en" => "Global (YoStar)",
-            other => other,
-        };
-        let channel = self.channel.as_deref();
-        let sub_channel = self.sub_channel.as_deref();
-        match channel {
-            Some(id) if id == ChannelId::BILIBILI.as_str() => {
-                format!("{region} / Bilibili ({id}/{})", sub_channel.unwrap_or("?"))
+        let label = self.display_channel();
+        match (self.channel.as_deref(), self.sub_channel.as_deref()) {
+            (Some(channel), sub) if label != format!("{channel}/{}", sub.unwrap_or("?")) => {
+                format!("{label} ({channel}/{})", sub.unwrap_or("?"))
             }
-            Some(id)
-                if id == ChannelId::CN_OFFICIAL.as_str()
-                    || id == ChannelId::SG_OFFICIAL.as_str() =>
-            {
-                format!("{region} / Official ({id}/{})", sub_channel.unwrap_or("?"))
-            }
-            Some(id) => format!("{region} / channel {id}/{}", sub_channel.unwrap_or("?")),
-            None => format!("{region} / {}", self.backend),
+            (Some(channel), sub) => format!("channel {channel}/{}", sub.unwrap_or("?")),
+            (None, _) => label,
         }
     }
 }
@@ -323,52 +337,217 @@ impl Client {
         if !matches!(game, "arknights" | "endfield") {
             return None;
         }
-        let cache = crate::library::cache_dir()?.join("launcher-icons");
         let game_id = griffr_core::GameId::new(game);
-        block_on(griffr_runtime::fetch_game_icon(&game_id, &cache, false)).ok()
+        let cached = crate::library::cache_dir()
+            .map(|dir| dir.join("launcher-icons"))
+            .and_then(|cache| {
+                block_on(griffr_runtime::fetch_game_icon(
+                    &game_id,
+                    &cache,
+                    self.is_fixture(),
+                ))
+                .ok()
+            });
+        #[cfg(any(test, feature = "fixture"))]
+        if self.is_fixture() {
+            return cached.or_else(|| Self::fixture_game_icon(&game_id));
+        }
+        cached
     }
 
-    pub fn background(&self, local: &Local) -> Option<PathBuf> {
-        if local.backend != "hypergryph" {
+    pub fn local(&self, path: &Path) -> Result<Local, String> {
+        if self.is_fixture() {
+            return fixture_local(path).ok_or_else(|| "Unknown fixture".into());
+        }
+        block_on(griffr_runtime::inspect_local(path)).map(|report| report.local)
+    }
+
+    pub fn media(&self, target: &GameTarget, locale: MediaLocale) -> LauncherMedia {
+        #[cfg(any(test, feature = "fixture"))]
+        if self.is_fixture() {
+            return Self::fixture_media(target, locale).unwrap_or_default();
+        }
+        let Some(cache) = crate::library::cache_dir() else {
+            return LauncherMedia::default();
+        };
+        block_on(griffr_runtime::fetch_launcher_media(
+            target,
+            locale,
+            &cache.join("launcher-media"),
+        ))
+        .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn read_verified_theme_image(
+        path: PathBuf,
+        max_bytes: u64,
+        check_header: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > max_bytes {
             return None;
         }
-        #[cfg(any(test, feature = "fixture"))]
-        if self.is_fixture() {
-            let dir = PathBuf::from(std::env::var_os("GRIFFR_FIXTURE_MEDIA_DIR")?);
-            let raw = std::fs::read(dir.join(format!("{}.json", local.game.as_deref()?))).ok()?;
-            let data: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-            let bg = data.get("background")?.get("main_bg_image")?;
-            let digest = bg.get("md5")?.as_str()?;
-            let name = if local.game.as_deref() == Some("endfield") {
-                "endfield.webp"
-            } else {
-                "arknights.png"
-            };
-            let path = dir.join(name);
-            let bytes = std::fs::read(&path).ok()?;
-            use md5::{Digest, Md5};
-            return (griffr_core::to_hex(&Md5::digest(&bytes)) == digest).then_some(path);
-        }
-        let cache = crate::library::cache_dir()?.join("launcher-media");
-        block_on(griffr_runtime::fetch_background_cache(local, &cache))
-            .ok()
-            .flatten()
+        let header = std::fs::read(&path).ok()?;
+        check_header(&header).then_some(path)
     }
 
-    pub fn news(&self, local: &Local) -> Result<Vec<griffr_runtime::NewsSection>, String> {
+    #[cfg(any(test, feature = "fixture"))]
+    fn read_verified_theme_webp(path: PathBuf) -> Option<PathBuf> {
+        Self::read_verified_theme_image(path, 16 * 1024 * 1024, |header| {
+            header.len() >= 12 && header.starts_with(b"RIFF") && &header[8..12] == b"WEBP"
+        })
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn read_verified_theme_png(path: PathBuf) -> Option<PathBuf> {
+        Self::read_verified_theme_image(path, 256 * 1024, |header| {
+            header.starts_with(b"\x89PNG\r\n\x1a\n")
+        })
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn fixture_game_icon(game: &griffr_core::GameId) -> Option<PathBuf> {
+        let theme_dir = Self::fixture_theme_dir(game)?;
+        // Use the clean official icon so the rail's channel_badge never double-badges.
+        Self::read_verified_theme_png(theme_dir.join("channel").join("official").join("game_icon.png"))
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn fixture_theme_dir(game: &griffr_core::GameId) -> Option<PathBuf> {
+        let theme = match game.as_str() {
+            "arknights" | "endfield" => game.as_str(),
+            _ => return None,
+        };
+        let root = PathBuf::from(std::env::var_os("GRIFFR_FIXTURE_ORIGINAL_THEME_DIR")?);
+        Some(root.join("web").join("theme").join(theme))
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn fixture_media(target: &GameTarget, locale: MediaLocale) -> Option<LauncherMedia> {
+        let dir = std::env::var_os("GRIFFR_FIXTURE_MEDIA_DIR").map(PathBuf::from);
+        match target {
+            GameTarget::Hypergryph {
+                game,
+                region,
+                channels,
+            } => {
+                let mut media = dir
+                    .as_deref()
+                    .and_then(|dir| {
+                        let language = locale.media_request_language(*region)?;
+                        let file = format!(
+                            "{game}-{region}-{}-{}-{language}.json",
+                            channels.channel(),
+                            channels.sub_channel(),
+                        );
+                        let bytes = std::fs::read(dir.join(file)).ok()?;
+                        griffr_runtime::launcher_media_from_batch_bytes(
+                            target, locale, &bytes, dir,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                if media.background.is_none() {
+                    if let Some(theme_dir) = Self::fixture_theme_dir(game) {
+                        media.background =
+                            Self::read_verified_theme_webp(theme_dir.join("default_background.webp"));
+                    }
+                }
+                (media.background.is_some()
+                    || !media.banners.is_empty()
+                    || !media.news.is_empty())
+                .then_some(media)
+            }
+            GameTarget::Yostar { game, region } if game.as_str() == "arknights" => {
+                let yostar_dir = dir?.join("yostar");
+                let bytes = std::fs::read(yostar_dir.join(format!("arknights-{region}.json"))).ok()?;
+                griffr_runtime::launcher_media_from_yostar_bytes(&bytes, &yostar_dir).ok()
+            }
+            GameTarget::Yostar { .. } => None,
+        }
+    }
+
+    pub fn catalog_artwork(&self, target: &GameTarget, locale: MediaLocale) -> CatalogArtwork {
         #[cfg(any(test, feature = "fixture"))]
         if self.is_fixture() {
-            return Ok(vec![griffr_runtime::NewsSection {
-                tab_name: "公告".into(),
-                items: vec![griffr_runtime::NewsItem {
-                    id: "fixture".into(),
-                    text: "FIXTURE ONLY: 官方公告測試項目".into(),
-                    date_label: Some("2026-12-26".into()),
-                    url: Some("https://www.gryphline.com/".into()),
-                }],
-            }]);
+            return Self::fixture_catalog_artwork(target, locale).unwrap_or_default();
         }
-        block_on(griffr_runtime::fetch_news(local))
+        let Some(cache) = crate::library::cache_dir() else {
+            return CatalogArtwork::default();
+        };
+        block_on(griffr_runtime::fetch_catalog_artwork(
+            target,
+            locale,
+            &cache.join("launcher-catalog-media"),
+        ))
+        .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn fixture_catalog_artwork(target: &GameTarget, locale: MediaLocale) -> Option<CatalogArtwork> {
+        let mut artwork = match (
+            std::env::var_os("GRIFFR_FIXTURE_MEDIA_DIR").map(PathBuf::from),
+            target,
+        ) {
+            (
+                Some(dir),
+                GameTarget::Hypergryph {
+                    game,
+                    region,
+                    channels,
+                },
+            ) => locale
+                .media_request_language(*region)
+                .and_then(|language| {
+                    let file = format!(
+                        "{game}-{region}-{}-{}-{language}-game-image.json",
+                        channels.channel(),
+                        channels.sub_channel(),
+                    );
+                    std::fs::read(dir.join(file)).ok()
+                })
+                .and_then(|bytes| {
+                    griffr_runtime::catalog_artwork_from_batch_bytes(target, &bytes, &dir).ok()
+                })
+                .unwrap_or_default(),
+            _ => CatalogArtwork::default(),
+        };
+        if let Some(theme_dir) = Self::fixture_theme_dir(target.game()) {
+            if artwork.background.is_none() {
+                artwork.background =
+                    Self::read_verified_theme_webp(theme_dir.join("background.webp"));
+            }
+            if artwork.cover.is_none() {
+                let candidates: &[&str] = match locale {
+                    MediaLocale::TraditionalChinese => &["zh-tw", "zh-cn", "en-us"],
+                    MediaLocale::SimplifiedChinese => &["zh-cn", "en-us"],
+                    MediaLocale::English => &["en-us", "zh-cn"],
+                };
+                artwork.cover = candidates.iter().find_map(|lang| {
+                    Self::read_verified_theme_webp(theme_dir.join("lang").join(lang).join("cover.webp"))
+                });
+            }
+        }
+        (artwork.background.is_some() || artwork.cover.is_some()).then_some(artwork)
+    }
+
+    pub fn install_job(
+        &self,
+        target: GameTarget,
+        path: PathBuf,
+        observe: impl FnMut(LauncherEvent),
+    ) -> Result<String, String> {
+        if self.is_fixture() {
+            return Err("Installation is disabled in fixture mode".into());
+        }
+        run_operation(observe, move |ctx| {
+            block_on(async move {
+                griffr_runtime::commands::install_game(target, path, Default::default(), ctx)
+                    .await?;
+                Ok("Install finished".into())
+            })
+        })
     }
 
     pub fn execute(&self, action: Action, path: &Path) -> Result<String, String> {
@@ -380,11 +559,12 @@ impl Client {
         &self,
         action: Action,
         snapshot: &Snapshot,
-        mut observe: impl FnMut(LauncherEvent),
+        observe: impl FnMut(LauncherEvent),
     ) -> Result<String, String> {
         let path = &snapshot.local.path;
         #[cfg(any(test, feature = "fixture"))]
         if let Self::Fixture(done) = self {
+            let mut observe = observe;
             use griffr_core::{
                 DeliveryKind, ProgressLane, ProgressUnit, ProgressUpdate, UpdatePreview,
             };
@@ -508,92 +688,84 @@ impl Client {
             return Ok(format!("Game process started (PID {}).", child.id()));
         }
 
-        use griffr_runtime::commands::{BatchOptions, EventSender};
-        use griffr_runtime::ProgressSender;
-        let (progress_tx, progress_rx) = ProgressSender::channel();
-        let (event_tx, event_rx) = EventSender::channel();
-        let mut ctx = griffr_runtime::commands::OperationContext {
-            dry_run: false,
-            progress: progress_tx,
-            events: event_tx,
-            ..Default::default()
-        };
+        use griffr_runtime::commands::BatchOptions;
         let overrides = griffr_runtime::commands::InstallTargetOverrideArgs::default();
         let batch = BatchOptions::default();
         let path_buf = path.clone();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let result: Result<String, String> = block_on(async move {
-                    match action {
-                        Action::UpdatePreview | Action::Update => {
-                            ctx.dry_run = action == Action::UpdatePreview;
-                            griffr_runtime::commands::update_installations(
-                                vec![path_buf],
-                                overrides,
-                                Vec::new(),
-                                false,
-                                None,
-                                false,
-                                batch,
-                                griffr_runtime::PatchApplyOptions::default(),
-                                ctx,
-                            )
-                            .await?;
-                            Ok(if action == Action::UpdatePreview {
-                                "Read-only update preview finished".into()
-                            } else {
-                                "Update finished".into()
-                            })
-                        }
-                        Action::Recover => {
-                            griffr_runtime::commands::predownload_resume(path_buf, ctx).await?;
-                            Ok("Patch resume finished; verifying files is recommended".into())
-                        }
-                        Action::Verify | Action::VerifyPreview | Action::Repair => {
-                            ctx.dry_run = action == Action::VerifyPreview;
-                            griffr_runtime::commands::verify_installations(
-                                vec![path_buf],
-                                None,
-                                overrides,
-                                false,
-                                matches!(action, Action::Repair),
-                                Vec::new(),
-                                false,
-                                false,
-                                None,
-                                batch,
-                                ctx,
-                            )
-                            .await?;
-                            Ok(format!("{} finished", action.name()))
-                        }
-                        Action::Launch | Action::LaunchPreflight => unreachable!(),
+        run_operation(observe, move |mut ctx| {
+            block_on(async move {
+                match action {
+                    Action::UpdatePreview | Action::Update => {
+                        ctx.dry_run = action == Action::UpdatePreview;
+                        griffr_runtime::commands::update_installations(
+                            vec![path_buf],
+                            overrides,
+                            Vec::new(),
+                            false,
+                            None,
+                            false,
+                            batch,
+                            griffr_runtime::PatchApplyOptions::default(),
+                            ctx,
+                        )
+                        .await?;
+                        Ok(if action == Action::UpdatePreview {
+                            "Read-only update preview finished".into()
+                        } else {
+                            "Update finished".into()
+                        })
                     }
-                });
-                let _ = done_tx.send(result);
-            });
-            let result;
-            loop {
-                while let Some(update) = progress_rx.try_recv() {
-                    observe(LauncherEvent::Progress { update });
+                    Action::Recover => {
+                        griffr_runtime::commands::predownload_resume(path_buf, ctx).await?;
+                        Ok("Patch resume finished; verifying files is recommended".into())
+                    }
+                    Action::Verify | Action::VerifyPreview | Action::Repair => {
+                        ctx.dry_run = action == Action::VerifyPreview;
+                        griffr_runtime::commands::verify_installations(
+                            vec![path_buf],
+                            None,
+                            overrides,
+                            false,
+                            matches!(action, Action::Repair),
+                            Vec::new(),
+                            false,
+                            false,
+                            None,
+                            batch,
+                            ctx,
+                        )
+                        .await?;
+                        Ok(format!("{} finished", action.name()))
+                    }
+                    Action::Launch | Action::LaunchPreflight => unreachable!(),
                 }
-                while let Some(event) = event_rx.try_recv() {
-                    if let griffr_runtime::commands::CommandEvent::Launcher(event) = event {
-                        observe(event);
-                    }
-                }
-                match done_rx.recv_timeout(Duration::from_millis(40)) {
-                    Ok(r) => {
-                        result = r;
-                        break;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err("Operation worker stopped".into())
-                    }
-                }
-            }
+            })
+        })
+    }
+}
+
+fn run_operation(
+    mut observe: impl FnMut(LauncherEvent),
+    operation: impl FnOnce(griffr_runtime::commands::OperationContext) -> Result<String, String> + Send,
+) -> Result<String, String> {
+    use griffr_runtime::{commands::EventSender, ProgressSender};
+
+    let (progress_tx, progress_rx) = ProgressSender::channel();
+    let (event_tx, event_rx) = EventSender::channel();
+    let ctx = griffr_runtime::commands::OperationContext {
+        dry_run: false,
+        progress: progress_tx,
+        events: event_tx,
+        ..Default::default()
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let result = operation(ctx);
+            let _ = done_tx.send(result);
+        });
+        let result;
+        loop {
             while let Some(update) = progress_rx.try_recv() {
                 observe(LauncherEvent::Progress { update });
             }
@@ -602,10 +774,29 @@ impl Client {
                     observe(event);
                 }
             }
-            result
-        })
-    }
+            match done_rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(r) => {
+                    result = r;
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Operation worker stopped".into());
+                }
+            }
+        }
+        while let Some(update) = progress_rx.try_recv() {
+            observe(LauncherEvent::Progress { update });
+        }
+        while let Some(event) = event_rx.try_recv() {
+            if let griffr_runtime::commands::CommandEvent::Launcher(event) = event {
+                observe(event);
+            }
+        }
+        result
+    })
 }
+
 #[cfg(any(test, feature = "fixture"))]
 pub const FIXTURES: [&str; 4] = [
     "/fixture/arknights-ready",
@@ -731,18 +922,148 @@ mod tests {
     }
 
     #[test]
-    fn local_identity_display_is_preserved() {
-        let local = Local {
-            path: PathBuf::from("D:/Games/Arknights"),
-            backend: "hypergryph".into(),
-            region: Some("cn".into()),
-            channel: Some("2".into()),
-            sub_channel: Some("2".into()),
-            version: Some("80.0.0".into()),
+    fn local_identity_display_uses_publisher_and_channel_identity() {
+        use griffr_core::{ChannelId, ChannelPair, GameId, RegionId};
+
+        let local = |backend: &str, region: &str, channel: Option<&str>, sub: Option<&str>| Local {
+            path: PathBuf::from("D:/Games/Test"),
+            backend: backend.into(),
+            region: Some(region.into()),
+            channel: channel.map(str::to_owned),
+            sub_channel: sub.map(str::to_owned),
+            version: Some("1.0.0".into()),
             game: Some("arknights".into()),
         };
-        assert_eq!(local.identity(), "China / Bilibili (2/2)");
-        assert_eq!(local.display_channel(), "CN · Bilibili");
+
+        let bilibili = local("hypergryph", "cn", Some("2"), Some("2"));
+        assert_eq!(bilibili.identity(), "Bilibili (2/2)");
+        assert_eq!(bilibili.display_channel(), "Bilibili");
+
+        let hypergryph = local("hypergryph", "cn", Some("1"), Some("1"));
+        assert_eq!(hypergryph.identity(), "Hypergryph (1/1)");
+        assert_eq!(hypergryph.display_channel(), "Hypergryph");
+
+        let gryphline = local("hypergryph", "sg", Some("6"), Some("6"));
+        assert_eq!(gryphline.identity(), "Gryphline (6/6)");
+        assert_eq!(gryphline.display_channel(), "Gryphline");
+
+        let epic = local("hypergryph", "sg", Some("6"), Some("801"));
+        assert_eq!(epic.identity(), "Gryphline · Epic Games (6/801)");
+        assert_eq!(epic.display_channel(), "Gryphline · Epic Games");
+
+        let gplay = local("hypergryph", "sg", Some("6"), Some("802"));
+        assert_eq!(gplay.identity(), "Gryphline · Google Play (6/802)");
+        assert_eq!(gplay.display_channel(), "Gryphline · Google Play");
+
+        let yostar_en = local("yostar", "en", None, None);
+        assert_eq!(yostar_en.identity(), "Yostar · EN");
+        assert_eq!(yostar_en.display_channel(), "Yostar · EN");
+        assert_eq!(local("yostar", "jp", None, None).display_channel(), "Yostar · JP");
+        assert_eq!(local("yostar", "kr", None, None).display_channel(), "Yostar · KR");
+
+        let unknown = local("hypergryph", "cn", Some("99"), Some("99"));
+        assert_eq!(unknown.identity(), "channel 99/99");
+        assert_eq!(unknown.display_channel(), "99/99");
+
+        let unknown_sub = local("hypergryph", "cn", Some("2"), Some("99"));
+        assert_eq!(unknown_sub.display_channel(), "2/99");
+
+        let targets = [
+            (
+                GameTarget::hypergryph(
+                    GameId::ARKNIGHTS,
+                    RegionId::Cn,
+                    ChannelPair::new(ChannelId::CN_OFFICIAL, None),
+                )
+                .unwrap(),
+                "Hypergryph",
+            ),
+            (
+                GameTarget::hypergryph(
+                    GameId::ARKNIGHTS,
+                    RegionId::Cn,
+                    ChannelPair::new(ChannelId::BILIBILI, None),
+                )
+                .unwrap(),
+                "Bilibili",
+            ),
+            (
+                GameTarget::yostar(GameId::ARKNIGHTS, RegionId::En).unwrap(),
+                "Yostar · EN",
+            ),
+            (
+                GameTarget::yostar(GameId::ARKNIGHTS, RegionId::Jp).unwrap(),
+                "Yostar · JP",
+            ),
+            (
+                GameTarget::yostar(GameId::ARKNIGHTS, RegionId::Kr).unwrap(),
+                "Yostar · KR",
+            ),
+            (
+                GameTarget::hypergryph(
+                    GameId::ENDFIELD,
+                    RegionId::Sg,
+                    ChannelPair::new(ChannelId::SG_OFFICIAL, Some(ChannelId::SG_OFFICIAL)),
+                )
+                .unwrap(),
+                "Gryphline",
+            ),
+            (
+                GameTarget::hypergryph(
+                    GameId::ENDFIELD,
+                    RegionId::Sg,
+                    ChannelPair::new(ChannelId::SG_OFFICIAL, Some(ChannelId::EPIC)),
+                )
+                .unwrap(),
+                "Gryphline · Epic Games",
+            ),
+            (
+                GameTarget::hypergryph(
+                    GameId::ENDFIELD,
+                    RegionId::Sg,
+                    ChannelPair::new(ChannelId::SG_OFFICIAL, Some(ChannelId::GOOGLE_PLAY)),
+                )
+                .unwrap(),
+                "Gryphline · Google Play",
+            ),
+        ];
+        for (target, expected) in targets {
+            let label = target_channel_label(&target);
+            assert_eq!(label, expected);
+            for forbidden in ["CN", "Global", "China", "中國", "中国", "全球"] {
+                assert!(
+                    !label.contains(forbidden),
+                    "target label {label:?} leaked forbidden alias {forbidden:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_theme_icon_reads_verified_official_png_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let icon_dir = dir
+            .path()
+            .join("web")
+            .join("theme")
+            .join("arknights")
+            .join("channel")
+            .join("official");
+        std::fs::create_dir_all(&icon_dir).unwrap();
+        let icon_path = icon_dir.join("game_icon.png");
+
+        std::fs::write(&icon_path, b"not-a-png").unwrap();
+        assert!(Client::read_verified_theme_png(icon_path.clone()).is_none());
+
+        std::fs::write(&icon_path, b"\x89PNG\r\n\x1a\nvalid").unwrap();
+        assert_eq!(
+            Client::read_verified_theme_png(icon_path.clone()).as_deref(),
+            Some(icon_path.as_path())
+        );
+
+        let oversized = [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![0u8; 256 * 1024]].concat();
+        std::fs::write(&icon_path, oversized).unwrap();
+        assert!(Client::read_verified_theme_png(icon_path).is_none());
     }
 
     #[test]

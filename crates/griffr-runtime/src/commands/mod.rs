@@ -6,7 +6,10 @@
 
 pub mod archive_graph;
 pub(crate) mod batch;
+mod install;
 pub mod predownload;
+
+pub use install::{install_game, InstallOptions};
 
 pub(crate) mod update;
 pub(crate) mod verify;

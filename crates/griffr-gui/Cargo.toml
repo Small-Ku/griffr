@@ -9,7 +9,7 @@ repository.workspace = true
 [features]
 default = ["gui"]
 fixture = []
-gui = ["dep:freya", "dep:async-channel", "dep:windows-sys"]
+gui = ["dep:freya", "dep:async-channel", "dep:rfd", "dep:windows-sys"]
 
 [[bin]]
 name = "griffr-gui"
@@ -20,7 +20,6 @@ required-features = ["gui"]
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
-md5.workspace = true
 griffr-core.workspace = true
 griffr-runtime.workspace = true
 anyhow.workspace = true
@@ -28,6 +27,7 @@ futures-util.workspace = true
 compio.workspace = true
 freya = { version = "=0.5.4", optional = true, default-features = false, features = ["winit", "accessibility", "platform-text-gamma"] }
 async-channel = { version = "2", optional = true }
+rfd = { version = "=0.17.2", optional = true }
 
 [dev-dependencies]
 griffr-hypergryph-api.workspace = true

@@ -36,3 +36,21 @@ fn native_preflight_uses_runtime_identity_and_rejects_stale_version() {
         .unwrap_err()
         .contains("identity or version changed"));
 }
+
+#[test]
+fn native_install_worker_protects_a_populated_destination() {
+    use griffr_core::{GameId, GameTarget, RegionId};
+
+    let temp = tempfile::tempdir().unwrap();
+    let existing = temp.path().join("existing.txt");
+    std::fs::write(&existing, b"keep").unwrap();
+    let target = GameTarget::yostar(GameId::ARKNIGHTS, RegionId::En).unwrap();
+    let error = Client::Native
+        .install_job(target, temp.path().into(), |_| {
+            panic!("unexpected progress")
+        })
+        .unwrap_err();
+    assert!(error.contains("not empty"));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}

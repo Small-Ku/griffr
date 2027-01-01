@@ -408,107 +408,6 @@ impl CountAndByteProgress {
     }
 }
 
-/// Keeps archive verification, network transfer, extraction, and follow-up work on stable rows.
-pub struct ArchiveProgress {
-    part_count: StepProgress,
-    download: StepProgress,
-    extract: StepProgress,
-    commit: StepProgress,
-    patch: StepProgress,
-    delete: StepProgress,
-}
-
-impl ArchiveProgress {
-    pub fn new(label: &str, verbose: bool) -> Self {
-        let multi = grouped_progress();
-        Self {
-            part_count: StepProgress::new_in(
-                multi.clone(),
-                0,
-                format!("{label}.archive-verify"),
-                verbose,
-            ),
-            download: StepProgress::new_in(
-                multi.clone(),
-                1,
-                format!("{label}.archive-download"),
-                verbose,
-            ),
-            extract: StepProgress::new_in(
-                multi.clone(),
-                2,
-                format!("{label}.archive-extract"),
-                verbose,
-            ),
-            commit: StepProgress::new_in(
-                multi.clone(),
-                3,
-                format!("{label}.archive-commit"),
-                verbose,
-            ),
-            patch: StepProgress::new_in(
-                multi.clone(),
-                4,
-                format!("{label}.archive-patch"),
-                verbose,
-            ),
-            delete: StepProgress::new_in(multi, 5, format!("{label}.archive-delete"), verbose),
-        }
-    }
-
-    pub fn start(
-        &self,
-        verify_lane: ProgressLane,
-        download_lane: ProgressLane,
-        extract_lane: ProgressLane,
-        commit_lane: ProgressLane,
-        patch_lane: ProgressLane,
-        delete_lane: ProgressLane,
-    ) -> ProgressSession {
-        ProgressSession::spawn(vec![
-            ProgressRoute {
-                lane: verify_lane,
-                unit: ProgressUnit::Items,
-                bar: self.part_count.clone(),
-            },
-            ProgressRoute {
-                lane: download_lane,
-                unit: ProgressUnit::Bytes,
-                bar: self.download.clone(),
-            },
-            ProgressRoute {
-                lane: extract_lane,
-                unit: ProgressUnit::Bytes,
-                bar: self.extract.clone(),
-            },
-            ProgressRoute {
-                lane: commit_lane,
-                unit: ProgressUnit::Items,
-                bar: self.commit.clone(),
-            },
-            ProgressRoute {
-                lane: patch_lane,
-                unit: ProgressUnit::Items,
-                bar: self.patch.clone(),
-            },
-            ProgressRoute {
-                lane: delete_lane,
-                unit: ProgressUnit::Items,
-                bar: self.delete.clone(),
-            },
-        ])
-    }
-
-    pub fn finish(&self) {
-        self.part_count.finish();
-        self.download.finish();
-        self.extract.finish();
-        self.commit.finish();
-        self.patch.finish();
-        self.delete.finish();
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -520,7 +419,11 @@ pub struct LaneProgress {
 
 impl LaneProgress {
     pub fn count_and_byte(count_label: &str, byte_label: &str, verbose: bool) -> Self {
-        Self::spawn(vec![
+        Self::spawn(Self::routes(count_label, byte_label, verbose))
+    }
+
+    fn routes(count_label: &str, byte_label: &str, verbose: bool) -> Vec<ProgressRoute> {
+        vec![
             ProgressRoute {
                 lane: ProgressLane::INTEGRITY_VERIFY,
                 unit: ProgressUnit::Items,
@@ -571,7 +474,7 @@ impl LaneProgress {
                 unit: ProgressUnit::Bytes,
                 bar: StepProgress::new(format!("{byte_label}.ensure"), verbose),
             },
-        ])
+        ]
     }
 
     fn spawn(routes: Vec<ProgressRoute>) -> Self {

@@ -1,22 +1,21 @@
-//! Verified public launcher media cache and authenticated-source news API.
+//! Verified public launcher artwork and localized announcements.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use futures_util::StreamExt;
-use griffr_core::{ChannelPair, GameId, RegionId};
+use griffr_core::{GameId, GameTarget, RegionId};
 use griffr_hypergryph_api::client::ApiClient;
 use md5::{Digest, Md5};
 use sha2::Sha256;
 
-use crate::local_report::LocalInstallInfo;
-
 const MEDIA_LIMIT: usize = 16 * 1024 * 1024;
 const ICON_LIMIT: usize = 256 * 1024;
-const PUBLIC_MEDIA_ORIGINS: [&str; 2] = [
+const PUBLIC_MEDIA_ORIGINS: [&str; 3] = [
     "https://hg-utils-public.hycdn.cn/",
     "https://gl-utils-public.hg-cdn.com/",
+    griffr_yostar_api::YOSTAR_PUBLIC_MEDIA_ORIGIN,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +90,16 @@ pub fn strip_html_tags(input: &str) -> String {
 
 fn format_unix_ms(ts_ms: &str) -> Option<String> {
     let millis = ts_ms.parse::<i64>().ok()?;
+    format_unix_ms_i64(millis)
+}
+
+fn format_unix_ms_i64(millis: i64) -> Option<String> {
     let dt = DateTime::<Utc>::from_timestamp_millis(millis)?;
-    Some(dt.format("%Y-%m-%d").to_string())
+    if dt.year() == Utc::now().year() {
+        Some(dt.format("%m/%d").to_string())
+    } else {
+        Some(dt.format("%Y/%m/%d").to_string())
+    }
 }
 
 pub fn safe_external_url(raw: &str) -> Option<String> {
@@ -104,29 +111,402 @@ pub fn safe_external_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
-async fn local_media(
-    local: &LocalInstallInfo,
-) -> Result<griffr_hypergryph_api::client::MediaResponse> {
-    if local.backend != "hypergryph" {
-        bail!("Official news API is only available for Hypergryph/Gryphline installs");
-    }
-    let game: GameId = local.game.as_deref().context("Unknown game")?.parse()?;
-    let region: RegionId = local.region.as_deref().context("Missing region")?.parse()?;
-    let channels = ChannelPair::parse(region, local.channel.clone(), local.sub_channel.clone())?;
-    let target =
-        griffr_hypergryph_api::resolve_api_target(&game, region, &channels, &Default::default())?;
-    let language = if region == RegionId::Cn {
-        "zh-cn"
-    } else {
-        "en-us"
-    };
-    Ok(ApiClient::new()?.get_media(&target, language).await?)
+/// UI locales with verified launcher-media coverage. Provider support is
+/// resolved independently of the language used for launcher chrome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MediaLocale {
+    English,
+    SimplifiedChinese,
+    #[default]
+    TraditionalChinese,
 }
 
-pub async fn fetch_news(local: &LocalInstallInfo) -> Result<Vec<NewsSection>> {
-    let media = local_media(local).await?;
+impl MediaLocale {
+    pub const ALL: [Self; 3] = [
+        Self::English,
+        Self::SimplifiedChinese,
+        Self::TraditionalChinese,
+    ];
+
+    fn for_region(self, region: RegionId) -> Option<&'static str> {
+        match (region, self) {
+            (RegionId::Sg, Self::English) => Some("en-us"),
+            (RegionId::Cn | RegionId::Sg, Self::SimplifiedChinese) => Some("zh-cn"),
+            (RegionId::Sg, Self::TraditionalChinese) => Some("zh-tw"),
+            _ => None,
+        }
+    }
+    // China still provides channel artwork when the UI language has no feed.
+    pub fn media_request_language(self, region: RegionId) -> Option<&'static str> {
+        self.for_region(region)
+            .or_else(|| (region == RegionId::Cn).then_some("zh-cn"))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LauncherMedia {
+    pub background: Option<PathBuf>,
+    pub banners: Vec<NewsBanner>,
+    pub news: Vec<NewsSection>,
+}
+
+/// Separate catalog artwork returned by `get_game_image` for All Games.
+/// Kept distinct from [`LauncherMedia::background`] (`get_main_bg_image`).
+#[derive(Debug, Clone, Default)]
+pub struct CatalogArtwork {
+    pub background: Option<PathBuf>,
+    pub cover: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewsBanner {
+    pub image: PathBuf,
+    pub url: Option<String>,
+}
+
+pub async fn fetch_catalog_artwork(
+    target: &GameTarget,
+    locale: MediaLocale,
+    cache: &Path,
+) -> Result<CatalogArtwork> {
+    let GameTarget::Hypergryph {
+        game,
+        region,
+        channels,
+    } = target
+    else {
+        return Ok(CatalogArtwork::default());
+    };
+    let Some(request_language) = locale.media_request_language(*region) else {
+        return Ok(CatalogArtwork::default());
+    };
+    let target =
+        griffr_hypergryph_api::resolve_api_target(game, *region, channels, &Default::default())?;
+    let Some(image) = ApiClient::new()?
+        .get_game_image(&target, request_language)
+        .await?
+    else {
+        return Ok(CatalogArtwork::default());
+    };
+    let (background, cover) = futures_util::join!(
+        async {
+            if image.bg.trim().is_empty() {
+                None
+            } else {
+                cache_catalog_image(&image.bg, cache, false).await.ok()
+            }
+        },
+        async {
+            if image.cover.trim().is_empty() {
+                None
+            } else {
+                cache_catalog_image(&image.cover, cache, false).await.ok()
+            }
+        },
+    );
+    Ok(CatalogArtwork { background, cover })
+}
+
+/// Replay `get_game_image` catalog artwork strictly from `asset_dir` without
+/// falling back to home `get_main_bg_image` or news banner images.
+pub fn catalog_artwork_from_batch_bytes(
+    target: &GameTarget,
+    batch_bytes: &[u8],
+    asset_dir: &Path,
+) -> Result<CatalogArtwork> {
+    let GameTarget::Hypergryph { .. } = target else {
+        return Ok(CatalogArtwork::default());
+    };
+    let response: griffr_hypergryph_api::BatchResponse = serde_json::from_slice(batch_bytes)?;
+    let image = response.responses.into_iter().find_map(|proxy_response| {
+        match proxy_response {
+            griffr_hypergryph_api::ProxyResponse::GetGameImage { rsp } => rsp,
+            _ => None,
+        }
+    });
+    let Some(image) = image else {
+        return Ok(CatalogArtwork::default());
+    };
+    Ok(CatalogArtwork {
+        background: read_catalog_image(asset_dir, &image.bg),
+        cover: read_catalog_image(asset_dir, &image.cover),
+    })
+}
+
+pub async fn fetch_launcher_media(
+    target: &GameTarget,
+    locale: MediaLocale,
+    cache: &Path,
+) -> Result<LauncherMedia> {
+    match target {
+        GameTarget::Hypergryph {
+            game,
+            region,
+            channels,
+        } => {
+            let Some(request_language) = locale.media_request_language(*region) else {
+                return Ok(LauncherMedia::default());
+            };
+            let target = griffr_hypergryph_api::resolve_api_target(
+                game,
+                *region,
+                channels,
+                &Default::default(),
+            )?;
+            let media = ApiClient::new()?
+                .get_media(&target, request_language)
+                .await?;
+            let news = if locale.for_region(*region).is_some() {
+                news_sections(media.announcements)
+            } else {
+                Vec::new()
+            };
+            let (background, banners) = futures_util::join!(
+                async {
+                    let bg = media.background?.main_bg_image;
+                    cache_media_image(&bg.url, &bg.md5, cache).await.ok()
+                },
+                async {
+                    if news.is_empty() {
+                        return Vec::new();
+                    }
+                    let Some(response) = media.banners else {
+                        return Vec::new();
+                    };
+                    let results = futures_util::future::join_all(response.banners.into_iter().map(
+                        |banner| async move {
+                            let image = cache_media_image(&banner.url, &banner.md5, cache)
+                                .await
+                                .ok()?;
+                            Some(NewsBanner {
+                                image,
+                                url: (!banner.need_token)
+                                    .then(|| safe_external_url(&banner.jump_url))
+                                    .flatten(),
+                            })
+                        },
+                    ))
+                    .await;
+                    results.into_iter().flatten().collect()
+                },
+            );
+            Ok(LauncherMedia {
+                background,
+                banners,
+                news,
+            })
+        }
+        GameTarget::Yostar { game, region } if game.as_str() == "arknights" => {
+            let media = griffr_yostar_api::fetch_yostar_public_media(*region).await?;
+            Ok(launcher_media_from_yostar_public_media(media, cache).await)
+        }
+        GameTarget::Yostar { .. } => Ok(LauncherMedia::default()),
+    }
+}
+
+fn yostar_banner_candidates(
+    tabs: &[griffr_yostar_api::YostarPublicNewsTab],
+) -> Vec<(String, Option<String>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tab in tabs {
+        for row in &tab.rows {
+            let img = row.big_image.trim();
+            if img.is_empty() || !seen.insert(img.to_owned()) {
+                continue;
+            }
+            out.push((img.to_owned(), safe_external_url(&row.link)));
+        }
+    }
+    out
+}
+
+async fn launcher_media_from_yostar_public_media(
+    media: griffr_yostar_api::YostarPublicMedia,
+    cache: &Path,
+) -> LauncherMedia {
+    let candidates = yostar_banner_candidates(&media.tabs);
+    let news = yostar_news_sections(media.tabs);
+    let (background, banners) = futures_util::join!(
+        async {
+            let url = media.background_url?;
+            cache_catalog_image(&url, cache, false).await.ok()
+        },
+        async {
+            if news.is_empty() {
+                return Vec::new();
+            }
+            let results = futures_util::future::join_all(candidates.into_iter().map(
+                |(img_url, link_url)| async move {
+                    let image = cache_catalog_image(&img_url, cache, false).await.ok()?;
+                    Some(NewsBanner {
+                        image,
+                        url: link_url,
+                    })
+                },
+            ))
+            .await;
+            results.into_iter().flatten().collect()
+        },
+    );
+    LauncherMedia {
+        background,
+        banners,
+        news,
+    }
+}
+
+/// Replay official YoStar public website media captured in the canonical
+/// [`griffr_yostar_api::YostarPublicMedia`] schema strictly from `asset_dir`.
+/// Empty regions (such as KR) return empty media without cross-region fallback.
+pub fn launcher_media_from_yostar_bytes(bytes: &[u8], asset_dir: &Path) -> Result<LauncherMedia> {
+    let media: griffr_yostar_api::YostarPublicMedia = serde_json::from_slice(bytes)?;
+    let candidates = yostar_banner_candidates(&media.tabs);
+    let background = media
+        .background_url
+        .as_deref()
+        .and_then(|url| read_catalog_image(asset_dir, url));
+    let news = yostar_news_sections(media.tabs);
+    let banners = if news.is_empty() {
+        Vec::new()
+    } else {
+        candidates
+            .into_iter()
+            .filter_map(|(img_url, link_url)| {
+                Some(NewsBanner {
+                    image: read_catalog_image(asset_dir, &img_url)?,
+                    url: link_url,
+                })
+            })
+            .collect()
+    };
+    Ok(LauncherMedia {
+        background,
+        banners,
+        news,
+    })
+}
+
+fn normalize_yostar_tab_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.is_ascii() {
+        trimmed.to_ascii_uppercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn yostar_news_sections(tabs: Vec<griffr_yostar_api::YostarPublicNewsTab>) -> Vec<NewsSection> {
     let mut sections = Vec::new();
-    if let Some(announcements) = media.announcements {
+    for tab in tabs {
+        let items = tab
+            .rows
+            .into_iter()
+            .map(|row| NewsItem {
+                id: row.id.to_string(),
+                text: strip_html_tags(&row.title),
+                date_label: row.publish_time.and_then(format_unix_ms_i64),
+                url: safe_external_url(&row.link),
+            })
+            .filter(|item| !item.text.is_empty())
+            .collect::<Vec<_>>();
+        let tab_name = normalize_yostar_tab_label(&tab.tab.label);
+        if !items.is_empty() && !tab_name.is_empty() {
+            sections.push(NewsSection { tab_name, items });
+        }
+    }
+    sections
+}
+
+/// Replay public media for the given target and request language from a
+/// captured batch. Images are verified locally using the live media rules.
+pub fn launcher_media_from_batch_bytes(
+    target: &GameTarget,
+    locale: MediaLocale,
+    batch_bytes: &[u8],
+    asset_dir: &Path,
+) -> Result<LauncherMedia> {
+    let GameTarget::Hypergryph { region, .. } = target else {
+        return Ok(LauncherMedia::default());
+    };
+    let response: griffr_hypergryph_api::BatchResponse = serde_json::from_slice(batch_bytes)?;
+    let mut banners = None;
+    let mut announcements = None;
+    let mut background = None;
+    for proxy_response in response.responses {
+        match proxy_response {
+            griffr_hypergryph_api::ProxyResponse::GetBanner { rsp } => banners = rsp,
+            griffr_hypergryph_api::ProxyResponse::GetAnnouncement { rsp } => announcements = rsp,
+            griffr_hypergryph_api::ProxyResponse::GetMainBgImage { rsp } => background = rsp,
+            _ => {}
+        }
+    }
+    let background = background.and_then(|rsp| {
+        let art = rsp.main_bg_image;
+        read_media_image(asset_dir, &art.url, &art.md5)
+    });
+    let news = if locale.for_region(*region).is_some() {
+        news_sections(announcements)
+    } else {
+        Vec::new()
+    };
+    let banners = if news.is_empty() {
+        Vec::new()
+    } else {
+        banners
+            .map(|rsp| {
+                rsp.banners
+                    .into_iter()
+                    .filter_map(|banner| {
+                        Some(NewsBanner {
+                            image: read_media_image(asset_dir, &banner.url, &banner.md5)?,
+                            url: (!banner.need_token)
+                                .then(|| safe_external_url(&banner.jump_url))
+                                .flatten(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(LauncherMedia {
+        background,
+        banners,
+        news,
+    })
+}
+
+fn read_media_image(asset_dir: &Path, url: &str, md5: &str) -> Option<PathBuf> {
+    let ty = image_type(url, md5).ok()?;
+    let digest = md5.to_ascii_lowercase();
+    let path = asset_dir.join(format!("{digest}.{ty}"));
+    let data = std::fs::read(&path).ok()?;
+    verified_image(&data, &digest, ty).then_some(path)
+}
+
+fn read_catalog_image(asset_dir: &Path, url: &str) -> Option<PathBuf> {
+    let ty = public_image_type(url).ok()?;
+    let key = griffr_core::to_hex(&Sha256::digest(url.as_bytes()));
+    let path = asset_dir.join(format!("{key}.{ty}"));
+    let data = std::fs::read(&path).ok()?;
+    (data.len() <= MEDIA_LIMIT && verified_image_signature(&data, ty)).then_some(path)
+}
+
+async fn cache_catalog_image(url: &str, cache: &Path, offline: bool) -> Result<PathBuf> {
+    let ty = public_image_type(url)?;
+    let key = griffr_core::to_hex(&Sha256::digest(url.as_bytes()));
+    let name = format!("{key}.{ty}");
+    cache_verified_image(url, cache, &name, MEDIA_LIMIT, offline, move |data| {
+        data.len() <= MEDIA_LIMIT && verified_image_signature(data, ty)
+    })
+    .await
+}
+
+fn news_sections(
+    announcements: Option<griffr_hypergryph_api::AnnouncementResponse>,
+) -> Vec<NewsSection> {
+    let mut sections = Vec::new();
+    if let Some(announcements) = announcements {
         for tab in announcements.tabs {
             let items = tab
                 .announcements
@@ -147,39 +527,25 @@ pub async fn fetch_news(local: &LocalInstallInfo) -> Result<Vec<NewsSection>> {
                 })
                 .filter(|item| !item.text.is_empty())
                 .collect::<Vec<_>>();
-            sections.push(NewsSection {
-                tab_name: tab.tab_name,
-                items,
-            });
+            if !items.is_empty() && !tab.tab_name.trim().is_empty() {
+                sections.push(NewsSection {
+                    tab_name: tab.tab_name,
+                    items,
+                });
+            }
         }
     }
-    Ok(sections)
+    sections
 }
 
-pub async fn fetch_background_cache(
-    local: &LocalInstallInfo,
-    cache_dir: &Path,
-) -> Result<Option<PathBuf>> {
-    if local.backend != "hypergryph" {
-        return Ok(None);
-    }
-    let media = local_media(local).await?;
-    let Some(bg) = media.background else {
-        return Ok(None);
-    };
-    let ty = image_type(&bg.main_bg_image.url, &bg.main_bg_image.md5)?;
-    let name = format!("{}.{}", bg.main_bg_image.md5.to_ascii_lowercase(), ty);
-    let expected = bg.main_bg_image.md5.clone();
-    cache_verified_image(
-        &bg.main_bg_image.url,
-        cache_dir,
-        &name,
-        MEDIA_LIMIT,
-        false,
-        move |data| verified_image(data, &expected, ty),
-    )
+async fn cache_media_image(url: &str, digest: &str, cache: &Path) -> Result<PathBuf> {
+    let ty = image_type(url, digest)?;
+    let digest = digest.to_ascii_lowercase();
+    let name = format!("{digest}.{ty}");
+    cache_verified_image(url, cache, &name, MEDIA_LIMIT, false, move |data| {
+        verified_image(data, &digest, ty)
+    })
     .await
-    .map(Some)
 }
 
 struct IconSource {
@@ -190,8 +556,8 @@ struct IconSource {
 fn game_icon_source(game: &GameId) -> Option<IconSource> {
     match game.as_str() {
         "arknights" => Some(IconSource {
-            url: "https://webusstatic.yo-star.com/arknights-us/arknights-us-website/main/h5/favicon.ico",
-            sha256: "7244bfe2a7f62a47f8a74392a9146f23ebdc2d51c0c910f720f28c23579b5d9e",
+            url: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/25/e0/a8/25e0a896-fda6-db47-ae50-db5f7207c030/AppIcon-1x_U007emarketing-0-8-0-85-220-0.png/128x128bb.png",
+            sha256: "c607da1799a8a7c02a36ed7203fa3c7105a810cfa05039f1527318c0632cc796",
         }),
         "endfield" => Some(IconSource {
             url: "https://web-static.hg-cdn.com/gryphline/v2/_next/static/assets/avatar-endfield-de187094..png",
@@ -216,14 +582,12 @@ pub async fn fetch_game_icon(game: &GameId, cache_dir: &Path, offline: bool) -> 
     .await
 }
 
-fn image_type(url: &str, digest: &str) -> Result<&'static str> {
+fn public_image_type(url: &str) -> Result<&'static str> {
     if !PUBLIC_MEDIA_ORIGINS
         .iter()
         .any(|origin| url.starts_with(origin))
-        || digest.len() != 32
-        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        bail!("Unrecognized public launcher media URL or digest");
+        bail!("Unrecognized public launcher media URL");
     }
     let path = url.split(['?', '#']).next().unwrap_or_default();
     if path.ends_with(".png") {
@@ -237,14 +601,24 @@ fn image_type(url: &str, digest: &str) -> Result<&'static str> {
     }
 }
 
-fn verified_image(data: &[u8], digest: &str, ty: &str) -> bool {
-    let signature = match ty {
+fn image_type(url: &str, digest: &str) -> Result<&'static str> {
+    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Unrecognized public launcher media URL or digest");
+    }
+    public_image_type(url)
+}
+
+fn verified_image_signature(data: &[u8], ty: &str) -> bool {
+    match ty {
         "png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
         "webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
         "jpg" => data.starts_with(b"\xff\xd8\xff"),
         _ => false,
-    };
-    signature
+    }
+}
+
+fn verified_image(data: &[u8], digest: &str, ty: &str) -> bool {
+    verified_image_signature(data, ty)
         && data.len() <= MEDIA_LIMIT
         && griffr_core::to_hex(&Md5::digest(data)).eq_ignore_ascii_case(digest)
 }
@@ -334,19 +708,153 @@ mod tests {
     }
 
     #[test]
+    fn news_omits_empty_tabs_and_token_bound_links() {
+        let response = serde_json::from_value(serde_json::json!({
+            "data_version": "",
+            "tabs": [
+                { "tabName": "News", "announcements": [] },
+                { "tabName": "Events", "announcements": [
+                    { "id": "1", "content": "<p>Event</p>", "start_ts": "0",
+                      "jump_url": "https://example.com/event", "need_token": true },
+                    { "id": "2", "content": "<p> </p>", "start_ts": "",
+                      "jump_url": "", "need_token": false }
+                ] }
+            ]
+        }))
+        .unwrap();
+        let sections = news_sections(Some(response));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].tab_name, "Events");
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].text, "Event");
+        assert_eq!(sections[0].items[0].url, None);
+        assert_eq!(
+            MediaLocale::TraditionalChinese.for_region(RegionId::Sg),
+            Some("zh-tw")
+        );
+        assert_eq!(
+            MediaLocale::TraditionalChinese.for_region(RegionId::Cn),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_replay_retains_all_verified_banners_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_a = b"\x89PNG\r\n\x1a\nfirst-banner";
+        let png_c = b"\x89PNG\r\n\x1a\nthird-banner";
+        let md5_a = griffr_core::to_hex(&Md5::digest(png_a));
+        let md5_b = "00000000000000000000000000000000";
+        let md5_c = griffr_core::to_hex(&Md5::digest(png_c));
+        std::fs::write(dir.path().join(format!("{md5_a}.png")), png_a).unwrap();
+        std::fs::write(dir.path().join(format!("{md5_c}.png")), png_c).unwrap();
+        let target = GameTarget::hypergryph(
+            GameId::ENDFIELD,
+            RegionId::Sg,
+            griffr_core::ChannelPair::new(griffr_core::ChannelId::SG_OFFICIAL, None),
+        )
+        .unwrap();
+        let batch = serde_json::json!({
+            "proxy_rsps": [
+                {
+                    "kind": "get_banner",
+                    "get_banner_rsp": {
+                        "data_version": "1",
+                        "banners": [
+                            {
+                                "id": "1",
+                                "url": "https://gl-utils-public.hg-cdn.com/a.png",
+                                "md5": md5_a,
+                                "jump_url": "https://endfield.gryphline.com/news/1",
+                                "need_token": false
+                            },
+                            {
+                                "id": "2",
+                                "url": "https://gl-utils-public.hg-cdn.com/missing.png",
+                                "md5": md5_b,
+                                "jump_url": "https://endfield.gryphline.com/news/2",
+                                "need_token": false
+                            },
+                            {
+                                "id": "3",
+                                "url": "https://gl-utils-public.hg-cdn.com/c.png",
+                                "md5": md5_c,
+                                "jump_url": "https://endfield.gryphline.com/news/3",
+                                "need_token": true
+                            }
+                        ]
+                    }
+                },
+                {
+                    "kind": "get_announcement",
+                    "get_announcement_rsp": {
+                        "data_version": "1",
+                        "tabs": [
+                            {
+                                "tabName": "Notices",
+                                "announcements": [
+                                    {
+                                        "id": "10",
+                                        "content": "Notice",
+                                        "start_ts": "0",
+                                        "jump_url": "https://endfield.gryphline.com/news/10",
+                                        "need_token": false
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let media = launcher_media_from_batch_bytes(
+            &target,
+            MediaLocale::English,
+            &serde_json::to_vec(&batch).unwrap(),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(media.banners.len(), 2);
+        assert!(media.banners[0].image.ends_with(format!("{md5_a}.png")));
+        assert_eq!(
+            media.banners[0].url.as_deref(),
+            Some("https://endfield.gryphline.com/news/1")
+        );
+        assert!(media.banners[1].image.ends_with(format!("{md5_c}.png")));
+        assert_eq!(media.banners[1].url, None);
+
+        let no_news = serde_json::json!({
+            "proxy_rsps": [batch["proxy_rsps"][0].clone()]
+        });
+        let empty = launcher_media_from_batch_bytes(
+            &target,
+            MediaLocale::English,
+            &serde_json::to_vec(&no_news).unwrap(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(empty.banners.is_empty());
+    }
+
+    #[test]
     #[ignore = "live public media API check"]
     fn live_fetch_news_endfield_sg_returns_real_items() {
-        let local = LocalInstallInfo {
-            path: PathBuf::from("unused"),
-            backend: "hypergryph".into(),
-            version: Some("1.7.2".into()),
-            region: Some("sg".into()),
-            channel: Some("6".into()),
-            sub_channel: Some("6".into()),
-            game: Some("endfield".into()),
-        };
+        let target = GameTarget::hypergryph(
+            GameId::ENDFIELD,
+            RegionId::Sg,
+            griffr_core::ChannelPair::new(griffr_core::ChannelId::SG_OFFICIAL, None),
+        )
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
         let rt = compio::runtime::Runtime::new().unwrap();
-        let sections = rt.block_on(fetch_news(&local)).unwrap();
+        let sections = rt
+            .block_on(fetch_launcher_media(
+                &target,
+                MediaLocale::English,
+                cache.path(),
+            ))
+            .unwrap()
+            .news;
         assert!(!sections.is_empty(), "expected non-empty announcement tabs");
         let total: usize = sections.iter().map(|s| s.items.len()).sum();
         assert!(total > 0, "expected real news items");

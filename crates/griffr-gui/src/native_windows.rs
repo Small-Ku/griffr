@@ -159,6 +159,7 @@ fn maximize_at_client(hwnd: HWND, point: POINT) -> bool {
         (rect.right - rect.left) as f32 / scale,
         point.x as f32 / scale,
         point.y as f32 / scale,
+        unsafe { IsZoomed(hwnd) != 0 },
     )
 }
 

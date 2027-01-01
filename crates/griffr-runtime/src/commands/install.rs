@@ -1,35 +1,117 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use griffr_core::{ChannelPair, GameId, RegionId};
-use griffr_hypergryph_api::client::ApiClient;
-use griffr_runtime::task_pool::{
+use crate::task_pool::{
     archive_expected_files, plan_archive_groups, ArchiveRetention, ArchiveSource,
     InstallPayloadWriteMode, Task, TaskGraphBuilder, TaskOutcome, TaskPoolRunner, TaskProgress,
 };
-use griffr_runtime::{
+use crate::{
     ensure_game_files_from_manifest_with_pool, finish_install_change, finish_vfs_plan,
     griffr_archives_path, plan_vfs_tasks, resolve_file_reuse_roots, run_integrity_pool,
     start_install_change, streaming_assets_path, sync_launcher_metadata, ContentPlan,
     FileMaterializationConfig, GameManifestSnapshot, InstallChangeKind, InstallChangeSource,
-    InstallChangeStart, InstallChangeState, ProgressLane, VfsFilePlanOptions, VfsTaskPlan,
+    InstallChangeStart, InstallChangeState, InstallWriteLock, ProgressLane, VfsFilePlanOptions,
+    VfsTaskPlan,
 };
+use anyhow::{Context, Result};
+use griffr_core::{ChannelPair, GameId, GameTarget, RegionId};
+use griffr_hypergryph_api::client::ApiClient;
 
-use crate::progress::{ArchiveProgress, CountAndByteProgress};
-use crate::ui;
-use crate::GlobalOptions;
-use griffr_runtime::commands::archive_graph::{add_file_tasks, full_archive_excluded_paths};
+use super::{format_bytes, InstallTargetOverrideArgs, OperationContext};
+use crate::commands::archive_graph::{add_file_tasks, full_archive_excluded_paths};
 
-pub(super) async fn install_hypergryph(
+/// Inputs shared by fresh install and re-entry into a matching pending install.
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions {
+    pub overrides: InstallTargetOverrideArgs,
+    pub force: bool,
+    pub reuse_paths: Vec<PathBuf>,
+    pub force_copy: bool,
+}
+
+pub async fn install_game(
+    target: GameTarget,
+    install_path: PathBuf,
+    options: InstallOptions,
+    ctx: OperationContext,
+) -> Result<()> {
+    target.validate()?;
+    let InstallOptions {
+        overrides,
+        force,
+        reuse_paths,
+        force_copy,
+    } = options;
+    // Reject a populated foreign root before creating any private metadata.
+    let has_entries = check_destination(&target, &install_path, force).await?;
+    let (_write_lock, has_entries) = if ctx.is_dry_run() {
+        (None, has_entries)
+    } else {
+        let lock = InstallWriteLock::acquire(&install_path).await?;
+        let has_entries = check_destination(&target, &install_path, force).await?;
+        (Some(lock), has_entries)
+    };
+    match target {
+        GameTarget::Hypergryph {
+            game,
+            region,
+            channels,
+        } => {
+            install_hypergryph(
+                game,
+                region,
+                channels,
+                overrides,
+                install_path,
+                has_entries,
+                reuse_paths,
+                force_copy,
+                ctx,
+            )
+            .await
+        }
+        GameTarget::Yostar { game, region } => {
+            super::yostar::install(
+                game,
+                region,
+                install_path,
+                has_entries,
+                reuse_paths,
+                force_copy,
+                overrides,
+                ctx,
+            )
+            .await
+        }
+    }
+}
+
+async fn check_destination(target: &GameTarget, path: &Path, force: bool) -> Result<bool> {
+    let root = path.to_owned();
+    let pending = crate::compat_fs::run_blocking("read install marker", move || {
+        crate::read_install_change(&root)
+    })
+    .await?;
+    let can_resume = pending.as_ref().is_some_and(|state| {
+        state.kind == InstallChangeKind::Install && state.matches_install(target)
+    });
+    let has_entries = crate::install_has_entries(path).await?;
+    if has_entries && !force && !can_resume {
+        anyhow::bail!("Install path is not empty: {}", path.display());
+    }
+    Ok(has_entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_hypergryph(
     game_id: GameId,
     region_id: RegionId,
     channel_id: ChannelPair,
-    overrides: crate::InstallTargetOverrideArgs,
+    overrides: InstallTargetOverrideArgs,
     install_path: PathBuf,
     install_path_had_entries: bool,
     reuse_paths: Vec<PathBuf>,
     force_copy: bool,
-    opts: GlobalOptions,
+    opts: OperationContext,
 ) -> Result<()> {
     if opts.is_dry_run() {
         opts.dry_run(format!(
@@ -86,8 +168,9 @@ pub(super) async fn install_hypergryph(
     };
     let vfs_future = async {
         if opts.resource_policy.uses_resource_index() {
-            ui::print_phase("Planning VFS resources for the install DAG");
-            ui::print_info(
+            opts.events
+                .phase("Planning VFS resources for the install DAG");
+            opts.events.info(
                 "VFS scope: StreamingAssets index-full (Persistent VFS setup is a separate command).",
             );
             let streaming_assets =
@@ -116,7 +199,7 @@ pub(super) async fn install_hypergryph(
             {
                 Some(plan) => Ok(plan),
                 None => {
-                    ui::print_info("The selected target does not provide the launcher resource-index API. Skip VFS sync.");
+                    opts.events.info("The selected target does not provide the launcher resource-index API. Skip VFS sync.");
                     Ok(VfsTaskPlan::default())
                 }
             }
@@ -128,7 +211,7 @@ pub(super) async fn install_hypergryph(
         .context("Failed to plan install target metadata")?;
     let total_size: u64 = pkg.packs.iter().map(|p| p.size()).sum();
 
-    ui::print_phase(format!(
+    opts.events.phase(format!(
         "Installing {} (region={}, channel={}, sub-channel={}) into {}",
         game_id,
         region_id,
@@ -136,14 +219,15 @@ pub(super) async fn install_hypergryph(
         channel_id.sub_channel(),
         install_path.display()
     ));
-    ui::print_info(format!(
+    opts.events.info(format!(
         "Target version: {} | Archives: {} | Size: {}",
         version_info.version,
         pkg.packs.len(),
-        ui::format_bytes(total_size)
+        format_bytes(total_size)
     ));
     if !reuse_paths.is_empty() {
-        ui::print_info(format!("Reuse sources: {}", reuse_paths.len()));
+        opts.events
+            .info(format!("Reuse sources: {}", reuse_paths.len()));
     }
 
     let mut change_state = InstallChangeState::new(
@@ -182,13 +266,13 @@ pub(super) async fn install_hypergryph(
     match change_start {
         InstallChangeStart::New => {}
         InstallChangeStart::Resume => {
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Resuming unfinished install for target {}",
                 change_state.target_version
             ));
         }
         InstallChangeStart::Advance => {
-            ui::print_info(format!(
+            opts.events.info(format!(
                 "Advancing unfinished install to target {}",
                 change_state.target_version
             ));
@@ -201,38 +285,28 @@ pub(super) async fn install_hypergryph(
     // missing files use reuse/archive/CDN fallbacks, and the marker remains if
     // any final path still cannot be repaired.
     if change_start == InstallChangeStart::Resume {
-        ui::print_phase("Resuming install from the target manifest");
+        opts.events
+            .phase("Resuming install from the target manifest");
         let source_roots = resolve_file_reuse_roots(&game_id, &install_path, &reuse_paths).await?;
-        let progress = CountAndByteProgress::new(
-            "install.resume.verify",
-            "install.resume.download",
-            opts.verbose,
-        );
-        let session = progress.start(
-            ProgressLane::INTEGRITY_VERIFY,
-            ProgressLane::INTEGRITY_DOWNLOAD,
-        );
         content_plan
             .refresh_delivery(&api_client, &install_target.api)
             .await
             .context("Failed to refresh install delivery URLs")?;
         let summary = run_integrity_pool(
             &content_plan,
-            griffr_runtime::IntegritySelection::GameFiles,
+            crate::IntegritySelection::GameFiles,
             &[],
             true,
             InstallPayloadWriteMode::Direct,
             &source_roots,
             force_copy,
-            !source_roots.is_empty(),
+            false,
             std::mem::take(&mut vfs_plan.tasks),
             Some(&mut task_pool),
-            session.sender(),
+            opts.progress.clone(),
         )
         .await
         .context("Failed to resume install from the target manifest")?;
-        session.finish();
-        progress.finish();
         if !summary.issues.is_empty() {
             anyhow::bail!(
                 "Install resume kept the change marker because {} target file issue(s) remain",
@@ -247,13 +321,14 @@ pub(super) async fn install_hypergryph(
             &change_state,
         )
         .await?;
-        ui::print_success("Install resume finished");
+        opts.events.success("Install resume finished");
         return Ok(());
     }
 
     let mut already_verified_paths = Vec::new();
     if opts.keep_pack_archives {
-        ui::print_phase("Downloading, extracting, and retaining full archives");
+        opts.events
+            .phase("Downloading, extracting, and retaining full archives");
         let download_dir = griffr_archives_path(&install_path);
         compio::fs::create_dir_all(&download_dir)
             .await
@@ -261,29 +336,24 @@ pub(super) async fn install_hypergryph(
 
         let archive_groups = plan_archive_groups(&pkg.packs, &download_dir)?;
         let expected_archive_files = archive_expected_files(manifest_snapshot.entries.clone());
-        let archive_group_count = archive_groups.len();
         let excluded_commit_paths = full_archive_excluded_paths(
             &vfs_plan.tasks,
             &vfs_plan.claims,
             &install_path,
             expected_archive_files.as_ref(),
         );
-        let archive_verify_count = if opts.keep_pack_archives {
-            pkg.packs.len()
-        } else {
-            archive_group_count
-        };
+        let archive_verify_count = pkg.packs.len();
         let mut graph = TaskGraphBuilder::new();
         let mut archive_nodes = Vec::with_capacity(archive_groups.len());
         for group in archive_groups {
             archive_nodes.push(graph.add_root(Task::OpenArchive {
-                action: griffr_runtime::task_pool::ArchiveAction::Extract,
+                action: crate::task_pool::ArchiveAction::Extract,
                 base_name: group.base_name,
                 source: ArchiveSource::Remote(group.parts),
                 dest: install_path.clone(),
                 retention: ArchiveRetention::from_keep_full_volumes(opts.keep_pack_archives),
                 password: None,
-                patch_options: griffr_runtime::PatchApplyOptions::default(),
+                patch_options: crate::PatchApplyOptions::default(),
                 expected_files: expected_archive_files.clone(),
                 excluded_commit_paths: excluded_commit_paths.clone(),
             }));
@@ -301,22 +371,13 @@ pub(super) async fn install_hypergryph(
             "VFS/archive ownership: {parallel_vfs} independent task(s), {dependent_vfs} archive-dependent task(s)"
         ));
 
-        let progress = ArchiveProgress::new("install", opts.verbose);
         let verify_lane = ProgressLane::ARCHIVE_VERIFY;
         let download_lane = ProgressLane::ARCHIVE_DOWNLOAD;
         let extract_lane = ProgressLane::ARCHIVE_EXTRACT;
         let commit_lane = ProgressLane::ARCHIVE_COMMIT;
         let patch_lane = ProgressLane::ARCHIVE_PATCH;
         let delete_lane = ProgressLane::ARCHIVE_DELETE;
-        let progress_session = progress.start(
-            verify_lane,
-            download_lane,
-            extract_lane,
-            commit_lane,
-            patch_lane,
-            delete_lane,
-        );
-        let task_progress = TaskProgress::new(progress_session.sender())
+        let task_progress = TaskProgress::new(opts.progress.clone())
             .with_verify(
                 verify_lane,
                 archive_verify_count
@@ -335,12 +396,10 @@ pub(super) async fn install_hypergryph(
             .with_delete(delete_lane);
         let result =
             task_pool.run_install_graph(graph.build_checked()?, task_progress, &install_path)?;
-        progress_session.finish();
-        progress.finish();
 
         for outcome in &result.outcomes {
             if let TaskOutcome::ArchiveCheck { report, .. } = outcome {
-                ui::print_patch_check(report);
+                opts.events.patch_check(report);
             }
         }
 
@@ -374,17 +433,8 @@ pub(super) async fn install_hypergryph(
             );
         }
     } else {
-        ui::print_phase("Materializing target files");
+        opts.events.phase("Materializing target files");
         let source_roots = resolve_file_reuse_roots(&game_id, &install_path, &reuse_paths).await?;
-        let ensure_progress = CountAndByteProgress::new(
-            "install.ensure_files",
-            "install.ensure_files.download",
-            opts.verbose,
-        );
-        let ensure_session = ensure_progress.start(
-            ProgressLane::FILE_ENSURE_VERIFY,
-            ProgressLane::FILE_ENSURE_DOWNLOAD,
-        );
         content_plan
             .refresh_delivery(&api_client, &install_target.api)
             .await
@@ -404,13 +454,11 @@ pub(super) async fn install_hypergryph(
                 write_mode: InstallPayloadWriteMode::Direct,
             },
             Some(&mut task_pool),
-            ensure_session.sender(),
+            opts.progress.clone(),
         )
         .await
         .context("Failed to ensure files during install")?;
-        ensure_session.finish();
-        ensure_progress.finish();
-        ui::print_info(format!(
+        opts.events.info(format!(
             "Ensured files: reused={} downloaded={}",
             ensured.reused_files, ensured.downloaded_files
         ));
@@ -423,19 +471,13 @@ pub(super) async fn install_hypergryph(
         already_verified_paths.extend(ensured.verified_artifacts);
     }
 
-    let verify_progress =
-        CountAndByteProgress::new("install.verify", "install.repair.download", opts.verbose);
-    let verify_session = verify_progress.start(
-        ProgressLane::INTEGRITY_VERIFY,
-        ProgressLane::INTEGRITY_DOWNLOAD,
-    );
     content_plan
         .refresh_delivery(&api_client, &install_target.api)
         .await
         .context("Failed to refresh final install delivery URLs")?;
     let summary = run_integrity_pool(
         &content_plan,
-        griffr_runtime::IntegritySelection::GameFiles,
+        crate::IntegritySelection::GameFiles,
         &already_verified_paths,
         true,
         InstallPayloadWriteMode::Direct,
@@ -444,14 +486,12 @@ pub(super) async fn install_hypergryph(
         false,
         std::mem::take(&mut vfs_plan.tasks),
         Some(&mut task_pool),
-        verify_session.sender(),
+        opts.progress.clone(),
     )
     .await?;
-    verify_session.finish();
-    verify_progress.finish();
     if !summary.issues.is_empty() {
         for issue in summary.issues.iter().take(20) {
-            ui::print_warning(format!(
+            opts.events.warning(format!(
                 "integrity issue path={} kind={:?} expected_size={} actual_size={:?} expected_md5={} actual_md5={:?}",
                 issue.path,
                 issue.kind,
@@ -476,7 +516,7 @@ pub(super) async fn install_hypergryph(
     )
     .await?;
 
-    ui::print_success("Install finished");
+    opts.events.success("Install finished");
     Ok(())
 }
 
@@ -504,4 +544,66 @@ async fn finish_install_change_and_metadata(
     finish_install_change(&install_path, change_state)
         .context("Failed to remove the install change marker")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_entrypoint_rejects_foreign_destinations_without_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("keep"), b"existing folder").unwrap();
+        let target = GameTarget::yostar(GameId::ARKNIGHTS, RegionId::En).unwrap();
+        let result = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(install_game(
+                target,
+                temp.path().to_owned(),
+                InstallOptions::default(),
+                OperationContext::default(),
+            ));
+        assert!(result.unwrap_err().to_string().contains("not empty"));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(temp.path().join("keep")).unwrap(),
+            b"existing folder"
+        );
+    }
+
+    #[test]
+    fn shared_install_entrypoint_plans_both_providers_without_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let targets = [
+            GameTarget::hypergryph(
+                GameId::ENDFIELD,
+                RegionId::Sg,
+                ChannelPair::parse(RegionId::Sg, None, None).unwrap(),
+            )
+            .unwrap(),
+            GameTarget::yostar(GameId::ARKNIGHTS, RegionId::En).unwrap(),
+        ];
+        for target in targets {
+            let path = temp.path().join(target.game().as_str());
+            let (events, receiver) = super::super::EventSender::channel();
+            runtime
+                .block_on(install_game(
+                    target,
+                    path.clone(),
+                    InstallOptions::default(),
+                    OperationContext {
+                        dry_run: true,
+                        events,
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            assert!(!path.exists());
+            assert!(matches!(
+                receiver.try_recv(),
+                Some(super::super::CommandEvent::DryRun(_))
+            ));
+        }
+    }
 }

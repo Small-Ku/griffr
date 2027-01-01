@@ -8,17 +8,20 @@ mod chrome;
 #[cfg(target_os = "windows")]
 mod native_windows;
 mod view;
-use griffr_core::{LauncherEvent, UpdatePreview};
+use griffr_core::{GameTarget, LauncherEvent, UpdatePreview};
 use griffr_gui::{
+    catalog::DestinationError,
     client::{
         fixture_paths, Action, Client, InspectProgress, InspectionReporter, Local, LocalDisplay,
         Primary, Snapshot,
     },
+    i18n::Text,
     library,
     presentation::{apply_progress, LaneView},
 };
+use griffr_runtime::{CatalogArtwork, LauncherMedia, MediaLocale};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -48,11 +51,17 @@ fn main() {
     CLIENT.set(Client::from_args()).unwrap();
     let window = WindowConfig::new(app)
         .with_title("Griffr")
-        .with_size(1164., 648.)
+        .with_size(
+            (1164. + chrome::SHADOW_LEFT + chrome::SHADOW_RIGHT).into(),
+            (648. + chrome::SHADOW_TOP + chrome::SHADOW_BOTTOM).into(),
+        )
         .with_decorations(false)
         .with_transparency(true)
         .with_background(Color::TRANSPARENT)
-        .with_min_size(820., 620.)
+        .with_min_size(
+            (820. + chrome::SHADOW_LEFT + chrome::SHADOW_RIGHT).into(),
+            (620. + chrome::SHADOW_TOP + chrome::SHADOW_BOTTOM).into(),
+        )
         .with_on_close(|_, _| {
             if ACTIVE_JOB.load(Ordering::Acquire) {
                 CloseDecision::KeepOpen
@@ -83,26 +92,38 @@ struct RemovedEntry {
     index: usize,
     was_selected: bool,
     was_last_game: bool,
-    last_group: Option<String>,
 }
-#[derive(Clone, Default)]
-enum NewsState {
-    #[default]
-    Idle,
-    Loading,
-    Ready(Vec<griffr_runtime::NewsSection>),
-    Unavailable(String),
+#[derive(Clone)]
+enum InstallFailure {
+    Destination(Text, Option<String>),
+    Operation(String),
+    Registration { path: PathBuf, detail: String },
+    WorkerStopped,
+}
+
+impl From<DestinationError> for InstallFailure {
+    fn from(error: DestinationError) -> Self {
+        let (summary, detail) = match error {
+            DestinationError::AbsolutePathRequired => (Text::AbsoluteFolderRequired, None),
+            DestinationError::DedicatedFolderRequired => (Text::DedicatedFolderRequired, None),
+            DestinationError::NotDirectory => (Text::InvalidGameFolder, None),
+            DestinationError::RegisteredOverlap => (Text::RegisteredFolderOverlap, None),
+            DestinationError::Io(error) => (Text::CannotReadGameFolder, Some(error.to_string())),
+        };
+        Self::Destination(summary, detail)
+    }
 }
 
 #[derive(Clone, Default)]
 struct Model {
     paths: Vec<PathBuf>,
-    media: HashMap<PathBuf, PathBuf>,
-    previous_media: Option<PathBuf>,
     icons: HashMap<String, PathBuf>,
-    media_checked: HashSet<PathBuf>,
+    /// Separate per-game catalog artwork (`get_game_image`), never populated from home `get_main_bg_image`.
+    catalog_artwork: HashMap<String, CatalogArtwork>,
+    /// Retained per-install home media (`get_main_bg_image`) to prevent flashing during inspection.
+    home_media: HashMap<PathBuf, PathBuf>,
+    previous_home_media: Option<PathBuf>,
     labels: HashMap<PathBuf, String>,
-    last_by_game: HashMap<String, PathBuf>,
     selected: Option<PathBuf>,
     snapshot: Option<Snapshot>,
     snapshot_verified: bool,
@@ -118,8 +139,15 @@ struct Model {
     latest_plan: Option<UpdatePreview>,
     integrity: Option<(usize, bool)>,
     error: Option<String>,
-    news: NewsState,
+    feed: LauncherMedia,
+    feed_key: Option<(PathBuf, GameTarget, MediaLocale)>,
+    // An absent entry is awaiting inspection. None records an unreadable path.
+    locals: HashMap<PathBuf, Option<Local>>,
+    install_error: Option<InstallFailure>,
+    registration_error: Option<String>,
     news_tab: usize,
+    banner_index: usize,
+    banner_revision: u64,
     log: Option<String>,
     preferences: library::Preferences,
     removed_entries: Vec<RemovedEntry>,
@@ -171,11 +199,6 @@ impl Model {
                 .unwrap_or(self.paths.len()),
             was_selected: self.selected.as_deref() == Some(path),
             was_last_game: self.preferences.last_game.as_deref() == Some(path),
-            last_group: self
-                .last_by_game
-                .iter()
-                .find(|(_, p)| p.as_path() == path)
-                .map(|(g, _)| g.clone()),
         };
         if !fixture() {
             if let Some(file) = library::location() {
@@ -188,15 +211,19 @@ impl Model {
         self.preference_error = None;
         self.paths.retain(|p| p != path);
         self.labels.remove(path);
-        self.last_by_game.retain(|_, p| p != path);
+        self.locals.remove(path);
         if self.selected.as_deref() == Some(path) {
             cancel_inspection();
             self.inspection_generation = self.inspection_generation.wrapping_add(1);
             self.checking = false;
             self.checking_local = None;
-            self.previous_media = self.media.get(path).cloned();
             self.selected = None;
             self.snapshot = None;
+            self.feed = LauncherMedia::default();
+            self.feed_key = None;
+            self.news_tab = 0;
+            self.banner_index = 0;
+            self.banner_revision = self.banner_revision.wrapping_add(1);
             self.snapshot_verified = false;
             self.confirmation = None;
             self.error = None;
@@ -231,11 +258,6 @@ impl Model {
         }
         if let Some(label) = &entry.label {
             self.labels.insert(entry.path.clone(), label.clone());
-        }
-        if let Some(group) = removed.last_group {
-            self.last_by_game
-                .entry(group)
-                .or_insert_with(|| entry.path.clone());
         }
         self.preference_error = None;
         if removed.was_last_game && self.preferences.last_game.is_none() {
@@ -289,28 +311,34 @@ impl Model {
             },
         }
     }
-    fn install_snapshot(&mut self, s: Snapshot) {
-        let path = s.local.path.clone();
-        let title = install_title(&s.local);
-        let label = install_label(&s.local);
-        self.labels.insert(path.clone(), label.clone());
-        self.last_by_game.insert(title.clone(), path.clone());
-        if !fixture() {
-            if let Some(p) = library::location() {
-                if let Err(e) = library::remember(
-                    &p,
-                    &library::Entry {
-                        path: path.clone(),
-                        label: Some(label),
-                    },
-                ) {
-                    self.error = Some(format!("Could not save game library: {e}"));
-                }
-            }
+    fn remember_install(local: &Local) -> Result<(), String> {
+        if fixture() {
+            return Ok(());
         }
+        let file = library::location().ok_or("No config directory")?;
+        library::remember(
+            &file,
+            &library::Entry {
+                path: local.path.clone(),
+                label: Some(install_label(local)),
+            },
+        )
+    }
+    fn install_snapshot(&mut self, snapshot: Snapshot) {
+        if let Err(error) = Self::remember_install(&snapshot.local) {
+            self.error = Some(format!("Could not save game library: {error}"));
+        }
+        self.apply_snapshot(snapshot);
+    }
+    fn apply_snapshot(&mut self, s: Snapshot) {
+        let path = s.local.path.clone();
+        self.labels.insert(path.clone(), install_label(&s.local));
+        self.locals.insert(path.clone(), Some(s.local.clone()));
         if !self.paths.contains(&path) {
             self.paths.push(path.clone());
         }
+        self.removed_entries
+            .retain(|removed| removed.entry.path != path);
         self.selected = Some(path);
         self.snapshot = Some(s);
         self.snapshot_verified = true;
@@ -320,7 +348,23 @@ impl Model {
         }
     }
 }
-fn inspect(mut model: State<Model>, path: PathBuf) {
+fn inspect(model: State<Model>, path: PathBuf) {
+    inspect_installation(model, path, None);
+}
+
+fn register_installation(
+    model: State<Model>,
+    path: PathBuf,
+    on_registered: impl FnOnce() + 'static,
+) {
+    inspect_installation(model, path, Some(Box::new(on_registered)));
+}
+
+fn inspect_installation(
+    mut model: State<Model>,
+    path: PathBuf,
+    on_registered: Option<Box<dyn FnOnce()>>,
+) {
     // `inspect` is called from side-effect callbacks; subscribing to `model`
     // here would make its own `model.write()` retrigger the effect in a loop.
     if model.peek().busy {
@@ -329,69 +373,49 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
     cancel_inspection();
     let token = Arc::new(AtomicBool::new(false));
     *ACTIVE_INSPECT.lock().unwrap() = Some(token.clone());
+    let registering = on_registered.is_some();
     let generation = {
         let mut m = model.write();
         m.inspection_generation = m.inspection_generation.wrapping_add(1);
         m.checking = true;
-        m.news = NewsState::Loading;
-        m.news_tab = 0;
         m.checking_local = None;
         m.launch_checked = false;
         m.update_checked = false;
-        if let Some(image) = m
-            .snapshot
-            .as_ref()
-            .and_then(|s| m.media.get(&s.local.path))
-            .cloned()
-        {
-            m.previous_media = Some(image);
+        if registering {
+            m.registration_error = None;
+        } else {
+            if m.selected.as_ref() != Some(&path) {
+                if let Some(prev) = m
+                    .selected
+                    .as_ref()
+                    .and_then(|old| m.home_media.get(old))
+                    .cloned()
+                {
+                    m.previous_home_media = Some(prev);
+                }
+                m.feed = LauncherMedia::default();
+                m.feed_key = None;
+                m.news_tab = 0;
+                m.banner_index = 0;
+                m.banner_revision = m.banner_revision.wrapping_add(1);
+            }
+            m.snapshot_verified = false;
+            m.error = None;
+            m.log = None;
+            m.selected = Some(path.clone());
+            m.confirmation = None;
+            m.latest_plan = None;
+            m.lanes.clear();
+            m.integrity = None;
         }
-        m.snapshot_verified = false;
-        m.error = None;
-        m.log = None;
-        m.selected = Some(path.clone());
-        m.confirmation = None;
-        m.latest_plan = None;
-        m.lanes.clear();
-        m.integrity = None;
         m.inspection_generation
     };
     let (reporter, receiver) = InspectionReporter::channel();
-    let (media_sender, media_receiver) = async_channel::bounded(1);
-    let (news_sender, news_receiver) = async_channel::bounded(1);
     let source = client().clone();
+    let inspection_path = path.clone();
     std::thread::spawn(move || {
-        let result = source.inspect_progress(&path, &token, &reporter);
-        let local = result.as_ref().ok().map(|s| s.local.clone());
+        let result = source.inspect_progress(&inspection_path, &token, &reporter);
         reporter.complete(result);
-        if !token.load(Ordering::Acquire) {
-            if let Some(local) = local {
-                {
-                    let news_source = source.clone();
-                    let news_local = local.clone();
-                    let news_token = token.clone();
-                    std::thread::spawn(move || {
-                        let sections = news_source.news(&news_local);
-                        if !news_token.load(Ordering::Acquire) {
-                            let _ = news_sender.send_blocking((news_local.path, sections));
-                        }
-                    });
-                }
-                let image = source.background(&local);
-                let _ = media_sender.send_blocking((local.path, image));
-            }
-        }
-    });
-    spawn_in_window(async move {
-        if let Ok((path, sections)) = news_receiver.recv().await {
-            let mut m = model.write();
-            if m.accepts_inspection(generation) && m.selected.as_ref() == Some(&path) {
-                m.news = match sections {
-                    Ok(sections) => NewsState::Ready(sections),
-                    Err(err) => NewsState::Unavailable(err),
-                };
-            }
-        }
     });
     spawn_in_window(async move {
         while let Ok(message) = receiver.recv().await {
@@ -407,10 +431,28 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
                     m.checking = false;
                     m.checking_local = None;
                     match result {
-                        Ok(s) => m.install_snapshot(*s),
-                        Err(e) => {
-                            m.news = NewsState::Idle;
-                            m.error = Some(e);
+                        Ok(s) => {
+                            if registering {
+                                m.error = None;
+                                m.log = None;
+                                m.latest_plan = None;
+                                m.lanes.clear();
+                                m.integrity = None;
+                            }
+                            m.install_snapshot(*s);
+                            drop(m);
+                            if let Some(on_registered) = on_registered {
+                                on_registered();
+                            }
+                        }
+                        Err(error) if registering => m.registration_error = Some(error),
+                        Err(error) => {
+                            if m.paths.contains(&path) {
+                                m.locals.insert(path.clone(), None);
+                            }
+                            m.feed = LauncherMedia::default();
+                            m.feed_key = None;
+                            m.error = Some(error);
                         }
                     }
                     return;
@@ -421,19 +463,97 @@ fn inspect(mut model: State<Model>, path: PathBuf) {
         if m.accepts_inspection(generation) {
             m.checking = false;
             m.checking_local = None;
-            m.error = Some("Inspection ended unexpectedly. Retry the selected game.".into());
+            let error = "Inspection ended unexpectedly. Try again.".into();
+            if registering {
+                m.registration_error = Some(error);
+            } else {
+                m.error = Some(error);
+            }
         }
     });
+}
+
+fn install_new(
+    mut model: State<Model>,
+    target: GameTarget,
+    path: PathBuf,
+    on_success: impl FnOnce() + 'static,
+) {
+    if model.peek().busy || fixture() {
+        return;
+    }
+    let registered = model.peek().paths.clone();
+    cancel_inspection();
+    {
+        let mut m = model.write();
+        m.inspection_generation = m.inspection_generation.wrapping_add(1);
+        m.checking = false;
+        m.checking_local = None;
+        m.busy = true;
+        m.lanes.clear();
+        m.install_error = None;
+    }
+    ACTIVE_JOB.store(true, Ordering::Release);
+    let (sender, receiver) = async_channel::bounded(64);
+    std::thread::spawn(move || {
+        let _active = ActiveJobGuard;
+        let result = (|| {
+            let path = griffr_gui::catalog::destination(&path, &registered)?;
+            client()
+                .install_job(target.clone(), path.clone(), |event| {
+                    let _ = sender.send_blocking(Ok(event));
+                })
+                .map_err(InstallFailure::Operation)?;
+            let snapshot =
+                client()
+                    .inspect(&path)
+                    .map_err(|detail| InstallFailure::Registration {
+                        path: path.clone(),
+                        detail,
+                    })?;
+            if snapshot.local.target().ok().as_ref() != Some(&target) {
+                return Err(InstallFailure::Registration {
+                    path,
+                    detail: "Installed game or channel differs from the selected deployment."
+                        .into(),
+                });
+            }
+            Ok(snapshot)
+        })();
+        let _ = sender.send_blocking(Err(Box::new(result)));
+    });
     spawn_in_window(async move {
-        if let Ok((path, image)) = media_receiver.recv().await {
+        while let Ok(message) = receiver.recv().await {
             let mut m = model.write();
-            if m.accepts_inspection(generation) && m.selected.as_ref() == Some(&path) {
-                m.media_checked.insert(path.clone());
-                if let Some(image) = image {
-                    m.media.insert(path, image);
+            match message {
+                Ok(LauncherEvent::Progress { update }) => apply_progress(&mut m.lanes, update),
+                Ok(_) => {}
+                Err(result) => {
+                    m.busy = false;
+                    match *result {
+                        Ok(snapshot) => match Model::remember_install(&snapshot.local) {
+                            Ok(()) => {
+                                m.error = None;
+                                m.apply_snapshot(snapshot);
+                                drop(m);
+                                on_success();
+                            }
+                            Err(detail) => {
+                                m.install_error = Some(InstallFailure::Registration {
+                                    path: snapshot.local.path,
+                                    detail,
+                                });
+                            }
+                        },
+                        Err(error) => m.install_error = Some(error),
+                    }
+                    return;
                 }
             }
         }
+        let mut m = model.write();
+        m.busy = false;
+        m.install_error = Some(InstallFailure::WorkerStopped);
     });
 }
 fn ask_operation(mut model: State<Model>, action: Action) {

@@ -81,9 +81,10 @@ function Assert-True([bool]$Value, [string]$Description) {
     Write-Host "PASS: $Description"
 }
 # Ignore inherited fixture media/icon settings: no CLI or game file access.
-foreach ($name in 'GRIFFR_FIXTURE_MEDIA_DIR','GRIFFR_FIXTURE_ICON_CLI','GRIFFR_FIXTURE_ICON_CACHE') {
+foreach ($name in 'GRIFFR_FIXTURE_MEDIA_DIR','GRIFFR_FIXTURE_ORIGINAL_THEME_DIR','GRIFFR_FIXTURE_ICON_CLI','GRIFFR_FIXTURE_ICON_CACHE') {
     Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
+$env:GRIFFR_LAUNCHER_HOME = Join-Path $Output 'launcher-home'
 $env:GRIFFR_FIXTURE_INSPECT_DELAY_MS = '5000'
 $started = Get-Date
 $p = Start-Process -FilePath $Binary -ArgumentList '--fixture' -PassThru -RedirectStandardError (Join-Path $Output 'fixture-stderr.txt') -RedirectStandardOutput (Join-Path $Output 'fixture-stdout.txt')
@@ -155,18 +156,18 @@ try {
     function Select-Channel([string]$Game, [string]$Publisher) {
         Activate-Element (Wait-Channel $Game $Publisher)
     }
-    function Open-ChannelDetails([string]$Game, [string]$Publisher, [string]$Channel, [bool]$Secondary = $false) {
-        $rail = Wait-Channel $Game $Publisher
-        $railRect = $rail.Current.BoundingRectangle
-        Activate-Element $rail $Secondary
-        $header = Wait-Name "$Game · 渠道資訊"
-        $detail = Wait-Name $Channel
-        $headerRect = $header.Current.BoundingRectangle
-        $detailRect = $detail.Current.BoundingRectangle
-        $dpiScale = [LauncherProbe]::GetDpiForWindow($h) / 96.0
-        Assert-True ($headerRect.Left -gt $railRect.Right -and $detailRect.Left -gt $railRect.Right -and
-            [Math]::Abs($headerRect.Top-$railRect.Top) -lt 96*$dpiScale) 'channel details anchors beside the exact channel button'
-        Assert-True (!$header.Current.IsOffscreen -and !$detail.Current.IsOffscreen) 'channel details are not clipped by the rail'
+    function Open-Management([string]$Channel, [string]$Path) {
+        Activate-Element (Wait-Name '管理遊戲' $false $true)
+        $location = Wait-Name '安裝位置'
+        $folder = Wait-Name $Path
+        Assert-True (!$location.Current.IsOffscreen -and !$folder.Current.IsOffscreen) 'selected installation path is visible in management'
+        $null = Wait-Name $Channel
+        $null = Wait-Name '目前版本'
+        $null = Wait-Button '驗證檔案'
+    }
+    function Send-Escape {
+        [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
+        [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
     }
     function Capture-Accessibility([string]$Name) {
         $elements = Get-Elements
@@ -217,17 +218,7 @@ try {
         } $Description
         Write-Host "PASS: $Description"
     }
-    function Open-UpdateInfo([string]$Status, [string]$Description) {
-        $trigger = Wait-Name '更新與下載資訊'
-        $triggerRect = (Button-Owner $trigger).Current.BoundingRectangle
-        Activate-Element $trigger
-        $statusElement = Wait-Name $Status
-        $details = Wait-Name $Description
-        $statusRect = $statusElement.Current.BoundingRectangle
-        $detailsRect = $details.Current.BoundingRectangle
-        Assert-True ($statusRect.Bottom -lt $triggerRect.Top -and $detailsRect.Bottom -lt $triggerRect.Top) 'update information opens above its footer trigger'
-    }
-    function Activate-Element($el, [bool]$Secondary = $false) {
+    function Activate-Element($el) {
         # Click the semantic Button owner, rather than an individual text or
         # image child inside its changing layout.
         $target = Button-Owner $el
@@ -241,11 +232,9 @@ try {
         Assert-True ([LauncherProbe]::GetForegroundWindow() -eq $h) 'fixture still owns foreground before click'
         [LauncherProbe]::SetCursorPos($x, $y) | Out-Null
         Start-Sleep -Milliseconds 100
-        $down = if ($Secondary) { 8 } else { 2 }
-        $up = if ($Secondary) { 16 } else { 4 }
-        [LauncherProbe]::mouse_event($down,0,0,0,[UIntPtr]::Zero)
+        [LauncherProbe]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
         Start-Sleep -Milliseconds 80
-        [LauncherProbe]::mouse_event($up,0,0,0,[UIntPtr]::Zero)
+        [LauncherProbe]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     }
     function Capture([string]$Name) {
         Start-Sleep -Milliseconds 250
@@ -332,65 +321,57 @@ try {
     Capture 'publisher-rail'
     Capture-Accessibility 'publisher-rail'
     Select-Channel '明日方舟' 'Bilibili'
-    Assert-True (!(Find-Name '明日方舟 · 渠道資訊')) 'first channel click selects directly'
-    $primary = Wait-Name '開始遊戲'
-    Open-ChannelDetails '明日方舟' 'Bilibili' 'CN · Bilibili'
-    Capture 'arknights-bilibili-details'
-    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    Wait-For { !(Find-Name '明日方舟 · 渠道資訊') } 'Escape dismisses channel details'
-    $primary = Wait-Name '開始遊戲'
-    $settings = Wait-Name '遊戲設定'
-    Assert-ActionCluster $primary $settings 'game settings sits left of the bottom primary action'
-    Activate-Element $settings
-    $null = Wait-Name '管理遊戲'
-    Capture 'game-settings'
+    $primary = Wait-Button '開始遊戲'
+    $settings = Wait-Name '管理遊戲' $false $true
+    Assert-ActionCluster $primary $settings 'management sits next to the primary action'
+    Select-Channel '明日方舟' 'Bilibili'
+    Assert-True (!(Find-Name '安裝位置')) 'selecting the active rail tile leaves management closed'
+    Open-Management '中國 · Bilibili' '/fixture/arknights-ready'
+    $null = Wait-Name '已就緒'
+    $null = Wait-Name '已核對發行渠道版本'
+    Capture 'selected-game-management'
+    Capture-Accessibility 'selected-game-management'
     $popupHit=[IntPtr]::Zero
-    if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$lp,2,2000,[ref]$popupHit) -eq 0) { throw 'popover WM_NCHITTEST timed out' }
-    Assert-True ($popupHit.ToInt64() -ne 9) 'popover disables native caption target behind dismiss layer'
-    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    Wait-For { !(Find-Name '管理遊戲') } 'Escape dismisses settings'
-    Open-UpdateInfo '已就緒' '已核對發行渠道版本'
-    Capture 'ready-update-info'
-    Capture-Accessibility 'ready-update-info'
-    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    Wait-For { !(Find-Name '已核對發行渠道版本') } 'Escape dismisses update information'
-    $null = Wait-Button '開始遊戲'
-    Capture 'ready'
+    if ([LauncherProbe]::SendMessageTimeout($h,0x84,[IntPtr]::Zero,$lp,2,2000,[ref]$popupHit) -eq 0) { throw 'modal WM_NCHITTEST timed out' }
+    Assert-True ($popupHit.ToInt64() -ne 9) 'management disables native maximize hit target behind modal'
+    Send-Escape
+    Wait-For { !(Find-Name '安裝位置') } 'Escape dismisses management'
+
     [LauncherProbe]::keybd_event(113,0,0,[UIntPtr]::Zero)
     [LauncherProbe]::keybd_event(113,0,2,[UIntPtr]::Zero)
     $null = Wait-Name '開啟時回到上次遊戲'
+    Assert-True (!(Find-Name '遊戲庫')) 'launcher settings has no duplicate library page'
     Capture 'launcher-settings'
-    Capture-Accessibility 'launcher-settings'
-    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    $null = Wait-Name '開始遊戲'
-    Activate-Element (Wait-Name '所有遊戲')
-    $null = Wait-Name '管理遊戲庫／加入安裝'
-    Capture 'library-overlay'
-    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    $null = Wait-Name '開始遊戲'
+    Send-Escape
+    $null = Wait-Button '開始遊戲'
+    Activate-Element (Wait-Name '所有遊戲' $false $true)
+    $null = Wait-Button '加入已安裝的遊戲'
+    Assert-True (!(Find-Name '開始遊戲')) 'catalog has independent actions'
+    Capture 'all-games'
+    Capture-Accessibility 'all-games'
+    Activate-Element (Wait-Button '加入已安裝的遊戲')
+    $null = Wait-Name '遊戲安裝資料夾'
+    Capture 'add-existing'
+    Send-Escape
+    $null = Wait-Button '加入已安裝的遊戲'
+    Send-Escape
+    $null = Wait-Button '開始遊戲'
     $saved = New-Object LauncherProbe+Rect
     [LauncherProbe]::GetWindowRect($h,[ref]$saved) | Out-Null
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,10,10,820,620,4) | Out-Null
     Start-Sleep -Milliseconds 350
-    Assert-ActionCluster (Wait-Name '開始遊戲') (Wait-Name '遊戲設定') 'narrow action cluster stays coherent'
+    Assert-ActionCluster (Wait-Button '開始遊戲') (Wait-Name '管理遊戲' $false $true) 'narrow action cluster stays coherent'
     Assert-ChromeGeometry 'accessible chrome follows narrow window bounds'
     Capture 'ready-narrow'
-    # A secondary click shows each exact installation's information without
-    # switching the one being inspected, even for the lowermost rail tile.
-    Open-ChannelDetails '明日方舟' 'Yostar' 'EN · Yostar' $true
-    Activate-Element (Wait-Name '關閉渠道資訊')
-    Open-ChannelDetails '明日方舟：終末地' 'Gryphline' 'Global · Gryphline' $true
-    Activate-Element (Wait-Name '關閉渠道資訊')
-    Open-ChannelDetails '明日方舟：終末地' 'Hypergryph' 'CN · Hypergryph' $true
-    Capture 'endfield-hypergryph-details-narrow'
-    Activate-Element (Wait-Name '關閉渠道資訊')
-    $null = Wait-Name '開始遊戲'
-    $null = Wait-Name 'CN · Bilibili · 80.0.0'
+    Select-Channel '明日方舟：終末地' 'Hypergryph'
+    $null = Wait-Button '開始遊戲'
+    Open-Management '中國 · Hypergryph' '/fixture/endfield-offline'
+    $null = Wait-Name '無法查詢線上版本，仍可啟動本機遊戲'
+    Capture 'offline-management-narrow'
+    Activate-Element (Wait-Button '從遊戲庫移除')
+    $null = Wait-Button '撤銷'
+    Activate-Element (Wait-Button '撤銷')
+    $null = Wait-Button '開始遊戲'
     [LauncherProbe]::SetWindowPos($h,[IntPtr]::Zero,$saved.Left,$saved.Top,($saved.Right-$saved.Left),($saved.Bottom-$saved.Top),4) | Out-Null
     Assert-ChromeGeometry 'accessible chrome follows restored window bounds'
     Capture-Accessibility 'ready-restored'
@@ -400,7 +381,7 @@ try {
     Wait-For { @(Get-Elements | Where-Object { $_.Current.Name -eq '正在檢查安裝' }).Count -gt 0 } 'checking state visible'
     Capture 'checking'
     # Verify the persistent semantic chrome Button after resize/restore and
-    # repeated channel popovers, then exercise it while inspection is active.
+    # management, then exercise it while inspection is active.
     Activate-Element (Wait-Name '啟動器設定' $true $true)
     $null = Wait-Name '開啟時回到上次遊戲'
     Capture 'checking-settings'
@@ -415,12 +396,12 @@ try {
 
     $null = Wait-Name '更新遊戲'
     Capture 'update'
-    Open-UpdateInfo '有新版本' '可更新至 1.7.2'
-    Capture 'update-info'
-    Capture-Accessibility 'update-info'
-    [LauncherProbe]::keybd_event(27,0,0,[UIntPtr]::Zero)
-    [LauncherProbe]::keybd_event(27,0,2,[UIntPtr]::Zero)
-    Wait-For { !(Find-Name '可更新至 1.7.2') } 'Escape dismisses update information for pending update'
+    Open-Management '全球 · Gryphline' '/fixture/endfield-update'
+    $null = Wait-Name '可更新至 1.7.2'
+    Capture 'update-management'
+    Capture-Accessibility 'update-management'
+    Send-Escape
+    Wait-For { !(Find-Name '安裝位置') } 'Escape dismisses management for pending update'
     $null = Wait-Button '更新遊戲'
     # Preview is entirely synthetic and never commits any file changes.
     Activate-Element (Wait-Name '更新遊戲')

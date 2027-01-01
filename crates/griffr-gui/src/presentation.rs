@@ -76,7 +76,7 @@ pub fn byte_label(value: u64) -> String {
     }
 }
 impl LaneView {
-    pub fn label(&self) -> String {
+    pub fn label(&self, locale: griffr_runtime::MediaLocale) -> String {
         let format = |value| {
             if self.unit == Some(ProgressUnit::Bytes) {
                 byte_label(value)
@@ -86,7 +86,11 @@ impl LaneView {
         };
         match self.total {
             Some(total) => format!("{} / {}", format(self.finished), format(total)),
-            None => format!("{} · 總量未確定", format(self.finished)),
+            None => format!(
+                "{} · {}",
+                format(self.finished),
+                crate::i18n::Text::UnknownTotal.get(locale)
+            ),
         }
     }
     pub fn percent(&self) -> Option<f32> {

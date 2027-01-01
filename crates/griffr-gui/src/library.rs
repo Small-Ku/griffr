@@ -92,14 +92,14 @@ fn write(path: &Path, entries: &[Entry]) -> Result<(), String> {
 #[serde(default)]
 pub struct Preferences {
     pub resume_last_game: bool,
-    pub show_version: bool,
+    pub locale: griffr_runtime::MediaLocale,
     pub last_game: Option<PathBuf>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             resume_last_game: true,
-            show_version: true,
+            locale: Default::default(),
             last_game: None,
         }
     }
@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(Preferences::load(&file).unwrap(), Preferences::default());
         let prefs = Preferences {
             resume_last_game: false,
-            show_version: false,
+            locale: griffr_runtime::MediaLocale::English,
             last_game: Some("example".into()),
         };
         prefs.save(&file).unwrap();
