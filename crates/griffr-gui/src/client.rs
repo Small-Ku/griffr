@@ -44,11 +44,7 @@ pub fn format_channel_label(
     {
         return "Hypergryph".into();
     }
-    format!(
-        "{}/{}",
-        channel.unwrap_or("?"),
-        sub_channel.unwrap_or("?")
-    )
+    format!("{}/{}", channel.unwrap_or("?"), sub_channel.unwrap_or("?"))
 }
 
 pub fn target_channel_label(target: &GameTarget) -> String {
@@ -411,7 +407,12 @@ impl Client {
     fn fixture_game_icon(game: &griffr_core::GameId) -> Option<PathBuf> {
         let theme_dir = Self::fixture_theme_dir(game)?;
         // Use the clean official icon so the rail's channel_badge never double-badges.
-        Self::read_verified_theme_png(theme_dir.join("channel").join("official").join("game_icon.png"))
+        Self::read_verified_theme_png(
+            theme_dir
+                .join("channel")
+                .join("official")
+                .join("game_icon.png"),
+        )
     }
 
     #[cfg(any(test, feature = "fixture"))]
@@ -443,26 +444,24 @@ impl Client {
                             channels.sub_channel(),
                         );
                         let bytes = std::fs::read(dir.join(file)).ok()?;
-                        griffr_runtime::launcher_media_from_batch_bytes(
-                            target, locale, &bytes, dir,
-                        )
-                        .ok()
+                        griffr_runtime::launcher_media_from_batch_bytes(target, locale, &bytes, dir)
+                            .ok()
                     })
                     .unwrap_or_default();
                 if media.background.is_none() {
                     if let Some(theme_dir) = Self::fixture_theme_dir(game) {
-                        media.background =
-                            Self::read_verified_theme_webp(theme_dir.join("default_background.webp"));
+                        media.background = Self::read_verified_theme_webp(
+                            theme_dir.join("default_background.webp"),
+                        );
                     }
                 }
-                (media.background.is_some()
-                    || !media.banners.is_empty()
-                    || !media.news.is_empty())
-                .then_some(media)
+                (media.background.is_some() || !media.banners.is_empty() || !media.news.is_empty())
+                    .then_some(media)
             }
             GameTarget::Yostar { game, region } if game.as_str() == "arknights" => {
                 let yostar_dir = dir?.join("yostar");
-                let bytes = std::fs::read(yostar_dir.join(format!("arknights-{region}.json"))).ok()?;
+                let bytes =
+                    std::fs::read(yostar_dir.join(format!("arknights-{region}.json"))).ok()?;
                 griffr_runtime::launcher_media_from_yostar_bytes(&bytes, &yostar_dir).ok()
             }
             GameTarget::Yostar { .. } => None,
@@ -526,7 +525,9 @@ impl Client {
                     MediaLocale::English => &["en-us", "zh-cn"],
                 };
                 artwork.cover = candidates.iter().find_map(|lang| {
-                    Self::read_verified_theme_webp(theme_dir.join("lang").join(lang).join("cover.webp"))
+                    Self::read_verified_theme_webp(
+                        theme_dir.join("lang").join(lang).join("cover.webp"),
+                    )
                 });
             }
         }
@@ -959,8 +960,14 @@ mod tests {
         let yostar_en = local("yostar", "en", None, None);
         assert_eq!(yostar_en.identity(), "Yostar · EN");
         assert_eq!(yostar_en.display_channel(), "Yostar · EN");
-        assert_eq!(local("yostar", "jp", None, None).display_channel(), "Yostar · JP");
-        assert_eq!(local("yostar", "kr", None, None).display_channel(), "Yostar · KR");
+        assert_eq!(
+            local("yostar", "jp", None, None).display_channel(),
+            "Yostar · JP"
+        );
+        assert_eq!(
+            local("yostar", "kr", None, None).display_channel(),
+            "Yostar · KR"
+        );
 
         let unknown = local("hypergryph", "cn", Some("99"), Some("99"));
         assert_eq!(unknown.identity(), "channel 99/99");

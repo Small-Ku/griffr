@@ -184,12 +184,13 @@ impl ApiClient {
                     detail: format!("Game image API request failed: {e}"),
                 })?;
 
-        Ok(response.responses.into_iter().find_map(|proxy_response| {
-            match proxy_response {
+        Ok(response
+            .responses
+            .into_iter()
+            .find_map(|proxy_response| match proxy_response {
                 ProxyResponse::GetGameImage { rsp } => rsp,
                 _ => None,
-            }
-        }))
+            }))
     }
 
     /// Get latest game resources (VFS files) via the direct API endpoint

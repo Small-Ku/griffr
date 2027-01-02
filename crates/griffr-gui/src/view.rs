@@ -142,7 +142,16 @@ fn pill_inner(
             .width(Size::Inner)
             .min_width(Size::px(label_min))
             .height(Size::px(CTA_HEIGHT))
-            .padding((0., CTA_TEXT_PAD_RIGHT, 0., if glyph.is_some() { 0. } else { CTA_TEXT_PAD_RIGHT }))
+            .padding((
+                0.,
+                CTA_TEXT_PAD_RIGHT,
+                0.,
+                if glyph.is_some() {
+                    0.
+                } else {
+                    CTA_TEXT_PAD_RIGHT
+                },
+            ))
             .center()
             .child(
                 label()
@@ -613,23 +622,24 @@ pub(super) fn app() -> impl IntoElement {
             shell_height - if square { 0. } else { 2. * ROOT_PAD },
             square,
         ))
-        .child(stage.child(match &visible_overlay {
-            Overlay::Catalog
-            | Overlay::AddExisting
-            | Overlay::Settings(_, SettingsBack::Catalog) => catalog_page(
-                &m,
-                model,
-                overlay,
-                catalog_game,
-                catalog_expanded,
-                install_draft,
-                draft,
-                shell_height - if square { 0. } else { 2. * ROOT_PAD },
-                !modal_open,
-            )
-            .into_element(),
-            Overlay::NewInstall(target) | Overlay::Settings(_, SettingsBack::Install(target)) => {
-                new_install_page(
+        .child(
+            stage.child(match &visible_overlay {
+                Overlay::Catalog
+                | Overlay::AddExisting
+                | Overlay::Settings(_, SettingsBack::Catalog) => catalog_page(
+                    &m,
+                    model,
+                    overlay,
+                    catalog_game,
+                    catalog_expanded,
+                    install_draft,
+                    draft,
+                    shell_height - if square { 0. } else { 2. * ROOT_PAD },
+                    !modal_open,
+                )
+                .into_element(),
+                Overlay::NewInstall(target)
+                | Overlay::Settings(_, SettingsBack::Install(target)) => new_install_page(
                     &m,
                     model,
                     overlay,
@@ -638,20 +648,20 @@ pub(super) fn app() -> impl IntoElement {
                     draft,
                     !modal_open,
                 )
-                .into_element()
-            }
-            _ => home(
-                &m,
-                model,
-                overlay,
-                catalog_game,
-                catalog_expanded,
-                &visible_overlay,
-                shell_width,
-                &banner_ui,
-            )
-            .into_element(),
-        }));
+                .into_element(),
+                _ => home(
+                    &m,
+                    model,
+                    overlay,
+                    catalog_game,
+                    catalog_expanded,
+                    &visible_overlay,
+                    shell_width,
+                    &banner_ui,
+                )
+                .into_element(),
+            }),
+        );
 
     let mut root = rect()
         .width(Size::fill())
@@ -1637,25 +1647,23 @@ fn home(
                             .color(WHITE)
                             .max_lines(1),
                     )
-                    .maybe_child(
-                        (m.busy && !m.lanes.is_empty()).then(|| {
-                            let readout = m
-                                .lanes
-                                .iter()
-                                .find(|lane| matches!(lane.status, LaneStatus::Active))
-                                .or_else(|| m.lanes.last())
-                                .map(|lane| lane.label(locale))
-                                .unwrap_or_default();
-                            rect().width(Size::flex(1.)).child(
-                                label()
-                                    .text(readout)
-                                    .font_size(11.)
-                                    .color(MUTED)
-                                    .max_lines(1)
-                                    .text_align(TextAlign::End),
-                            )
-                        }),
-                    ),
+                    .maybe_child((m.busy && !m.lanes.is_empty()).then(|| {
+                        let readout = m
+                            .lanes
+                            .iter()
+                            .find(|lane| matches!(lane.status, LaneStatus::Active))
+                            .or_else(|| m.lanes.last())
+                            .map(|lane| lane.label(locale))
+                            .unwrap_or_default();
+                        rect().width(Size::flex(1.)).child(
+                            label()
+                                .text(readout)
+                                .font_size(11.)
+                                .color(MUTED)
+                                .max_lines(1)
+                                .text_align(TextAlign::End),
+                        )
+                    })),
             );
         if m.busy && !m.lanes.is_empty() {
             let mut bars = rect().width(Size::fill()).spacing(2.);
@@ -1730,140 +1738,102 @@ fn home(
                 .into_element(),
         }
     };
-        if actions_open && !m.busy && !confirming {
-            let refresh_path = m.selected.clone();
-            let snapshot = m.snapshot.as_ref().filter(|_| current);
-            let actions_enabled = current && !m.checking;
-            let repair_enabled = actions_enabled
-                && matches!(
-                    primary,
-                    Some(Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair)
-                );
-            let group_id = GameId::new(&group.to_ascii_lowercase());
-            let mut menu = glass()
-                .width(Size::px(220.))
-                .padding(8.)
-                .spacing(2.)
-                .corner_radius(14.)
-                .background((24, 23, 26, 245))
-                .backdrop_blur(6.)
-                .child(
-                    menu_item(
-                        Text::RefreshShortcut.get(locale),
-                        refresh_path.is_some() && !m.checking,
-                    )
-                    .on_press(move |_| {
-                        if let Some(path) = refresh_path.clone() {
-                            choose_install(overlay, model, path);
-                        }
-                    }),
+    if actions_open && !m.busy && !confirming {
+        let refresh_path = m.selected.clone();
+        let snapshot = m.snapshot.as_ref().filter(|_| current);
+        let actions_enabled = current && !m.checking;
+        let repair_enabled = actions_enabled
+            && matches!(
+                primary,
+                Some(Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair)
+            );
+        let group_id = GameId::new(&group.to_ascii_lowercase());
+        let mut menu = glass()
+            .width(Size::px(220.))
+            .padding(8.)
+            .spacing(2.)
+            .corner_radius(14.)
+            .background((24, 23, 26, 245))
+            .backdrop_blur(6.)
+            .child(
+                menu_item(
+                    Text::RefreshShortcut.get(locale),
+                    refresh_path.is_some() && !m.checking,
                 )
-                .child(
-                    menu_item(Text::VerifyFiles.get(locale), actions_enabled).on_press(move |_| {
-                        *overlay.write() = Overlay::None;
-                        perform(model, Action::Verify);
-                    }),
-                )
-                .child(
-                    menu_item(Text::RepairFiles.get(locale), repair_enabled).on_press(move |_| {
-                        *overlay.write() = Overlay::None;
-                        ask_operation(model, Action::Repair);
-                    }),
-                )
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .height(Size::px(1.))
-                        .background((255, 255, 255, 22)),
-                )
-                .child(
-                    menu_item(Text::ManageInCatalog.get(locale), true).on_press(move |_| {
-                        if !catalog::targets(&group_id).is_empty() {
-                            catalog_game.set(group_id.clone());
-                        }
-                        catalog_expanded.set(true);
-                        *overlay.write() = Overlay::Catalog;
-                    }),
-                );
-            if let Some(s) = snapshot {
-                let installed = s.local.version.as_deref();
-                let release = s.update.as_ref().ok().map(|r| r.version.as_str());
-                let target = release.filter(|v| Some(*v) != installed);
-                let offline_release = s.update.is_err();
-                if installed.is_some() || target.is_some() || offline_release {
-                    let mut version_info =
-                        rect().width(Size::fill()).padding((6., 10.)).spacing(2.);
-                    if let Some(target) = target {
-                        let is_update = primary == Some(Primary::PreviewUpdate);
-                        version_info = version_info.child(
-                            label()
-                                .text(if is_update {
-                                    Text::UpdateTarget.with(locale, target)
-                                } else {
-                                    format!("{}: {target}", Text::ReleaseVersion.get(locale))
-                                })
-                                .font_size(12.5)
-                                .font_weight(FontWeight::BOLD)
-                                .color(if is_update { accent } else { WHITE }),
-                        );
+                .on_press(move |_| {
+                    if let Some(path) = refresh_path.clone() {
+                        choose_install(overlay, model, path);
                     }
-                    if let Some(installed) = installed {
-                        version_info = version_info.child(
-                            label()
-                                .text(format!(
-                                    "{}: {installed}",
-                                    Text::InstalledVersion.get(locale)
-                                ))
-                                .font_size(11.5)
-                                .color(MUTED),
-                        );
+                }),
+            )
+            .child(
+                menu_item(Text::VerifyFiles.get(locale), actions_enabled).on_press(move |_| {
+                    *overlay.write() = Overlay::None;
+                    perform(model, Action::Verify);
+                }),
+            )
+            .child(
+                menu_item(Text::RepairFiles.get(locale), repair_enabled).on_press(move |_| {
+                    *overlay.write() = Overlay::None;
+                    ask_operation(model, Action::Repair);
+                }),
+            )
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::px(1.))
+                    .background((255, 255, 255, 22)),
+            )
+            .child(
+                menu_item(Text::ManageInCatalog.get(locale), true).on_press(move |_| {
+                    if !catalog::targets(&group_id).is_empty() {
+                        catalog_game.set(group_id.clone());
                     }
-                    if offline_release {
-                        version_info = version_info.child(
-                            label()
-                                .text(Text::UpdateOffline.get(locale))
-                                .font_size(11.)
-                                .color(MUTED)
-                                .max_lines(2),
-                        );
-                    }
-                    menu = menu
-                        .child(
-                            rect()
-                                .width(Size::fill())
-                                .height(Size::px(1.))
-                                .background((255, 255, 255, 22)),
-                        )
-                        .child(version_info);
-                }
-                if let Err(error) = &s.preflight {
-                    menu = menu.child(diagnostic(locale, Text::PreflightFailed, error));
-                }
-                if let Some(state) = s
-                    .launch_state
-                    .as_ref()
-                    .filter(|state| state.recovery == griffr_core::LaunchRecovery::NeedsAttention)
-                {
-                    menu = menu.child(
-                        rect().padding((4., 8.)).child(
-                            label()
-                                .text(
-                                    Text::InstallPending.with(
-                                        locale,
-                                        state
-                                            .pending_target
-                                            .as_ref()
-                                            .map(|v| Text::TargetVersionSuffix.with(locale, v))
-                                            .unwrap_or_default(),
-                                    ),
-                                )
-                                .font_size(12.)
-                                .color(MUTED),
-                        ),
+                    catalog_expanded.set(true);
+                    *overlay.write() = Overlay::Catalog;
+                }),
+            );
+        if let Some(s) = snapshot {
+            let installed = s.local.version.as_deref();
+            let release = s.update.as_ref().ok().map(|r| r.version.as_str());
+            let target = release.filter(|v| Some(*v) != installed);
+            let offline_release = s.update.is_err();
+            if installed.is_some() || target.is_some() || offline_release {
+                let mut version_info = rect().width(Size::fill()).padding((6., 10.)).spacing(2.);
+                if let Some(target) = target {
+                    let is_update = primary == Some(Primary::PreviewUpdate);
+                    version_info = version_info.child(
+                        label()
+                            .text(if is_update {
+                                Text::UpdateTarget.with(locale, target)
+                            } else {
+                                format!("{}: {target}", Text::ReleaseVersion.get(locale))
+                            })
+                            .font_size(12.5)
+                            .font_weight(FontWeight::BOLD)
+                            .color(if is_update { accent } else { WHITE }),
                     );
                 }
-            }
-            if let Some(remove_path) = m.selected.clone() {
+                if let Some(installed) = installed {
+                    version_info = version_info.child(
+                        label()
+                            .text(format!(
+                                "{}: {installed}",
+                                Text::InstalledVersion.get(locale)
+                            ))
+                            .font_size(11.5)
+                            .color(MUTED),
+                    );
+                }
+                if offline_release {
+                    version_info = version_info.child(
+                        label()
+                            .text(Text::UpdateOffline.get(locale))
+                            .font_size(11.)
+                            .color(MUTED)
+                            .max_lines(2),
+                    );
+                }
                 menu = menu
                     .child(
                         rect()
@@ -1871,152 +1841,193 @@ fn home(
                             .height(Size::px(1.))
                             .background((255, 255, 255, 22)),
                     )
-                    .child(
-                        menu_item(
-                            Text::RemoveInstall.get(locale),
-                            !m.checking && m.paths.iter().any(|path| path == &remove_path),
-                        )
-                        .on_press(move |_| {
-                            model.write().forget_entry(&remove_path);
-                            if !model.peek().paths.iter().any(|path| path == &remove_path) {
-                                *overlay.write() = Overlay::None;
-                            }
-                        }),
-                    );
+                    .child(version_info);
             }
-            if let Some(error) = &m.error {
-                menu = menu.child(diagnostic(locale, Text::OperationFailed, error));
+            if let Err(error) = &s.preflight {
+                menu = menu.child(diagnostic(locale, Text::PreflightFailed, error));
             }
-            if let Some((issues, repaired)) = m.integrity {
+            if let Some(state) = s
+                .launch_state
+                .as_ref()
+                .filter(|state| state.recovery == griffr_core::LaunchRecovery::NeedsAttention)
+            {
                 menu = menu.child(
                     rect().padding((4., 8.)).child(
                         label()
-                            .text(if repaired {
-                                Text::RepairResult.with(locale, issues)
-                            } else {
-                                Text::VerifyResult.with(locale, issues)
-                            })
+                            .text(
+                                Text::InstallPending.with(
+                                    locale,
+                                    state
+                                        .pending_target
+                                        .as_ref()
+                                        .map(|v| Text::TargetVersionSuffix.with(locale, v))
+                                        .unwrap_or_default(),
+                                ),
+                            )
                             .font_size(12.)
-                            .color(WHITE),
+                            .color(MUTED),
                     ),
                 );
             }
-            if failed_lane {
-                let mut lanes = rect().width(Size::fill()).padding((4., 8.)).spacing(6.);
-                for lane in &m.lanes {
-                    lanes = lanes.child(progress(locale, lane, accent));
-                }
-                menu = menu.child(lanes);
-            }
-            // Anchor compactly above the right-embedded menu trigger (never a full-screen modal).
-            screen = screen.child(
-                rect()
-                    .position(
-                        Position::new_absolute()
-                            .bottom(FOOTER_BOTTOM + CTA_HEIGHT + 8.)
-                            .right(FOOTER_RIGHT),
+        }
+        if let Some(remove_path) = m.selected.clone() {
+            menu = menu
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::px(1.))
+                        .background((255, 255, 255, 22)),
+                )
+                .child(
+                    menu_item(
+                        Text::RemoveInstall.get(locale),
+                        !m.checking && m.paths.iter().any(|path| path == &remove_path),
                     )
-                    .layer(Layer::OverlayLevel(2))
-                    .child(menu),
-            );
+                    .on_press(move |_| {
+                        model.write().forget_entry(&remove_path);
+                        if !model.peek().paths.iter().any(|path| path == &remove_path) {
+                            *overlay.write() = Overlay::None;
+                        }
+                    }),
+                );
         }
-        let menu_label = if confirming {
-            Text::Cancel.get(locale)
-        } else if actions_open {
-            Text::CloseGameSettings.get(locale)
-        } else {
-            Text::GameSettings.get(locale)
-        };
-        let menu_enabled = if confirming {
-            !m.busy && !modal_open
-        } else {
-            m.selected.is_some() && !m.busy && !m.checking && !modal_open
-        };
-        let outer_bg = if in_progress {
-            (24, 23, 26, 224)
-        } else if modal_open || (confirming && m.busy) {
-            (160, 160, 160, 255)
-        } else {
-            (accent.0, accent.1, accent.2, 255)
-        };
-        let menu_bg = if in_progress {
-            (255, 255, 255, 18)
-        } else {
-            (24, 23, 26, 199) // #18171ac7 (bg-[rgb(24,23,26)]/[0.78])
-        };
-        let menu_hover = if in_progress {
-            (255, 255, 255, 30)
-        } else {
-            (24, 23, 26, 224)
-        };
-        let mut merged_pill = rect()
-            .horizontal()
-            .content(if in_progress { Content::Flex } else { Content::Normal })
-            .width(if in_progress {
-                Size::px(276.)
-            } else {
-                Size::Inner
-            })
-            .height(Size::px(CTA_HEIGHT))
-            .corner_radius(CTA_HEIGHT / 2.)
-            .background(outer_bg)
-            .shadow((0., 3., 10., 0., (0, 0, 0, 140)))
-            .overflow(Overflow::Clip)
-            .cross_align(Alignment::Center);
-        if in_progress {
-            merged_pill = merged_pill.border(hairline(0.5));
+        if let Some(error) = &m.error {
+            menu = menu.child(diagnostic(locale, Text::OperationFailed, error));
         }
-        let menu_trigger = rect()
-            .width(Size::px(CTA_HEIGHT))
-            .height(Size::px(CTA_HEIGHT))
-            .padding(MENU_INSET)
-            .center()
-            .child(
-                TooltipContainer::new(Tooltip::new_text(menu_label)).child(
-                    Button::new()
-                        .flat()
-                        .width(Size::px(MENU_EMBEDDED_DIAMETER))
-                        .height(Size::px(MENU_EMBEDDED_DIAMETER))
-                        .padding(0.)
-                        .corner_radius(MENU_EMBEDDED_DIAMETER / 2.)
-                        .background(menu_bg)
-                        .hover_background(menu_hover)
-                        .enabled(menu_enabled)
-                        .child(
-                            centered_glyph(if confirming {
-                                icon_sized(CLOSE_ICON, menu_label, 22.)
-                            } else if actions_open {
-                                icon_sized(CLOSE_ICON, menu_label, 22.)
-                            } else {
-                                icon_sized(MENU_ICON, menu_label, MENU_GLYPH_BOX)
-                            })
-                            .a11y_role(AccessibilityRole::Image)
-                            .a11y_alt(menu_label),
-                        )
-                        .on_press(move |e: Event<PressEventData>| {
-                            e.stop_propagation();
-                            if model.peek().confirmation.is_some() {
-                                model.write().confirmation = None;
-                            } else {
-                                let was = matches!(*overlay.peek(), Overlay::GameActions);
-                                *overlay.write() = if was {
-                                    Overlay::None
-                                } else {
-                                    Overlay::GameActions
-                                };
-                            }
-                        }),
+        if let Some((issues, repaired)) = m.integrity {
+            menu = menu.child(
+                rect().padding((4., 8.)).child(
+                    label()
+                        .text(if repaired {
+                            Text::RepairResult.with(locale, issues)
+                        } else {
+                            Text::VerifyResult.with(locale, issues)
+                        })
+                        .font_size(12.)
+                        .color(WHITE),
                 ),
             );
-        let primary_slot = rect()
-            .width(if in_progress {
-                Size::flex(1.)
-            } else {
-                Size::Inner
-            })
-            .height(Size::px(CTA_HEIGHT))
-            .child(pill_element);
-        area = area.child(merged_pill.child(primary_slot).child(menu_trigger));
+        }
+        if failed_lane {
+            let mut lanes = rect().width(Size::fill()).padding((4., 8.)).spacing(6.);
+            for lane in &m.lanes {
+                lanes = lanes.child(progress(locale, lane, accent));
+            }
+            menu = menu.child(lanes);
+        }
+        // Anchor compactly above the right-embedded menu trigger (never a full-screen modal).
+        screen = screen.child(
+            rect()
+                .position(
+                    Position::new_absolute()
+                        .bottom(FOOTER_BOTTOM + CTA_HEIGHT + 8.)
+                        .right(FOOTER_RIGHT),
+                )
+                .layer(Layer::OverlayLevel(2))
+                .child(menu),
+        );
+    }
+    let menu_label = if confirming {
+        Text::Cancel.get(locale)
+    } else if actions_open {
+        Text::CloseGameSettings.get(locale)
+    } else {
+        Text::GameSettings.get(locale)
+    };
+    let menu_enabled = if confirming {
+        !m.busy && !modal_open
+    } else {
+        m.selected.is_some() && !m.busy && !m.checking && !modal_open
+    };
+    let outer_bg = if in_progress {
+        (24, 23, 26, 224)
+    } else if modal_open || (confirming && m.busy) {
+        (160, 160, 160, 255)
+    } else {
+        (accent.0, accent.1, accent.2, 255)
+    };
+    let menu_bg = if in_progress {
+        (255, 255, 255, 18)
+    } else {
+        (24, 23, 26, 199) // #18171ac7 (bg-[rgb(24,23,26)]/[0.78])
+    };
+    let menu_hover = if in_progress {
+        (255, 255, 255, 30)
+    } else {
+        (24, 23, 26, 224)
+    };
+    let mut merged_pill = rect()
+        .horizontal()
+        .content(if in_progress {
+            Content::Flex
+        } else {
+            Content::Normal
+        })
+        .width(if in_progress {
+            Size::px(276.)
+        } else {
+            Size::Inner
+        })
+        .height(Size::px(CTA_HEIGHT))
+        .corner_radius(CTA_HEIGHT / 2.)
+        .background(outer_bg)
+        .shadow((0., 3., 10., 0., (0, 0, 0, 140)))
+        .overflow(Overflow::Clip)
+        .cross_align(Alignment::Center);
+    if in_progress {
+        merged_pill = merged_pill.border(hairline(0.5));
+    }
+    let menu_trigger = rect()
+        .width(Size::px(CTA_HEIGHT))
+        .height(Size::px(CTA_HEIGHT))
+        .padding(MENU_INSET)
+        .center()
+        .child(
+            TooltipContainer::new(Tooltip::new_text(menu_label)).child(
+                Button::new()
+                    .flat()
+                    .width(Size::px(MENU_EMBEDDED_DIAMETER))
+                    .height(Size::px(MENU_EMBEDDED_DIAMETER))
+                    .padding(0.)
+                    .corner_radius(MENU_EMBEDDED_DIAMETER / 2.)
+                    .background(menu_bg)
+                    .hover_background(menu_hover)
+                    .enabled(menu_enabled)
+                    .child(
+                        centered_glyph(if confirming {
+                            icon_sized(CLOSE_ICON, menu_label, 22.)
+                        } else if actions_open {
+                            icon_sized(CLOSE_ICON, menu_label, 22.)
+                        } else {
+                            icon_sized(MENU_ICON, menu_label, MENU_GLYPH_BOX)
+                        })
+                        .a11y_role(AccessibilityRole::Image)
+                        .a11y_alt(menu_label),
+                    )
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        if model.peek().confirmation.is_some() {
+                            model.write().confirmation = None;
+                        } else {
+                            let was = matches!(*overlay.peek(), Overlay::GameActions);
+                            *overlay.write() = if was {
+                                Overlay::None
+                            } else {
+                                Overlay::GameActions
+                            };
+                        }
+                    }),
+            ),
+        );
+    let primary_slot = rect()
+        .width(if in_progress {
+            Size::flex(1.)
+        } else {
+            Size::Inner
+        })
+        .height(Size::px(CTA_HEIGHT))
+        .child(pill_element);
+    area = area.child(merged_pill.child(primary_slot).child(menu_trigger));
     screen = screen.child(area);
 
     screen
@@ -2141,7 +2152,11 @@ fn window_controls(
         // Freya 0.5.4 does not refresh accessibility bounds for layout-only
         // changes. Recreate only this right-anchored subtree when its
         // logical x position or maximize margin changes, keeping semantic nodes otherwise.
-        .key(("launcher-window-controls", window_width.to_bits(), maximized))
+        .key((
+            "launcher-window-controls",
+            window_width.to_bits(),
+            maximized,
+        ))
         .position(Position::new_global().top(top).right(right))
         .layer(30)
         .horizontal()
@@ -2629,86 +2644,84 @@ fn game_rail(
         rail.border(hairline(1.))
             .shadow((0., 2., 8., 0., (0, 0, 0, 115)))
     };
-    rail
-        .child(
-            rect()
-                .width(Size::fill())
-                .height(Size::px(52.))
-                .window_drag()
-                .center()
-                .child(
-                    label()
-                        .text("GRIFFR")
-                        .font_size(12.)
-                        .font_weight(FontWeight::BOLD)
-                        .color(WHITE),
-                ),
-        )
-        .child(
-            rect()
-                .width(Size::fill())
-                .height(Size::flex(1.))
-                .center()
-                .child(
-                    ScrollView::new()
-                        .height(Size::px(viewport_height))
-                        .child(items),
-                ),
-        )
-        .child(rail_tooltip(
-            interactive,
-            Text::AllGames.get(locale),
-            AttachedPosition::Bottom,
-            rect()
-                .width(Size::px(52.))
-                .height(Size::px(52.))
-                .corner_radius(8.)
-                .border(
-                    Border::new()
-                        .width(2.)
-                        .fill(if matches!(
-                            visible,
-                            Overlay::Catalog | Overlay::AddExisting
-                        ) {
+    rail.child(
+        rect()
+            .width(Size::fill())
+            .height(Size::px(52.))
+            .window_drag()
+            .center()
+            .child(
+                label()
+                    .text("GRIFFR")
+                    .font_size(12.)
+                    .font_weight(FontWeight::BOLD)
+                    .color(WHITE),
+            ),
+    )
+    .child(
+        rect()
+            .width(Size::fill())
+            .height(Size::flex(1.))
+            .center()
+            .child(
+                ScrollView::new()
+                    .height(Size::px(viewport_height))
+                    .child(items),
+            ),
+    )
+    .child(rail_tooltip(
+        interactive,
+        Text::AllGames.get(locale),
+        AttachedPosition::Bottom,
+        rect()
+            .width(Size::px(52.))
+            .height(Size::px(52.))
+            .corner_radius(8.)
+            .border(
+                Border::new()
+                    .width(2.)
+                    .fill(
+                        if matches!(visible, Overlay::Catalog | Overlay::AddExisting) {
                             (255, 255, 255, 191)
                         } else {
                             (255, 255, 255, 0)
-                        })
-                        .alignment(BorderAlignment::Inner),
-                )
-                .center()
-                .child(
-                    Button::new()
-                        .flat()
-                        .width(Size::fill())
-                        .height(Size::fill())
-                        .corner_radius(6.)
-                        .padding(0.)
-                        .enabled(interactive)
-                        .background((255, 255, 255, 0))
-                        .hover_background((255, 255, 255, 36))
-                        .child(centered_glyph(icon_sized(
-                            LIBRARY_ICON,
-                            Text::AllGames.get(locale),
-                            24.,
-                        )))
-                        .on_press(move |_| {
-                            *overlay.write() = if matches!(*overlay.peek(), Overlay::Catalog)
-                                && model.peek().selected.is_some()
-                            {
-                                Overlay::None
-                            } else {
-                                if let Some(group) = group_for(&model.peek()) {
-                                    let game = GameId::new(&group.to_ascii_lowercase());
-                                    if !catalog::targets(&game).is_empty() {
-                                        catalog_game.set(game);
-                                    }
+                        },
+                    )
+                    .alignment(BorderAlignment::Inner),
+            )
+            .center()
+            .child(
+                Button::new()
+                    .flat()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .corner_radius(6.)
+                    .padding(0.)
+                    .enabled(interactive)
+                    .background((255, 255, 255, 0))
+                    .hover_background((255, 255, 255, 36))
+                    .child(centered_glyph(icon_sized(
+                        LIBRARY_ICON,
+                        Text::AllGames.get(locale),
+                        24.,
+                    )))
+                    .on_press(move |_| {
+                        *overlay.write() = if matches!(*overlay.peek(), Overlay::Catalog)
+                            && model.peek().selected.is_some()
+                        {
+                            Overlay::None
+                        } else {
+                            if let Some(group) = group_for(&model.peek()) {
+                                let game = GameId::new(&group.to_ascii_lowercase());
+                                if !catalog::targets(&game).is_empty() {
+                                    catalog_game.set(game);
                                 }
-                                Overlay::Catalog
-                            };
-                        }),
-                ),
-        ))
+                            }
+                            Overlay::Catalog
+                        };
+                    }),
+            ),
+    ))
 }
 fn add_existing(
     m: &Model,
@@ -2898,7 +2911,13 @@ fn catalog_stage_art(m: &Model, game: &GameId) -> Rect {
     stage
 }
 
-fn catalog_cover_art(m: &Model, id: &GameId, group: &str, selected: bool, locale: MediaLocale) -> Rect {
+fn catalog_cover_art(
+    m: &Model,
+    id: &GameId,
+    group: &str,
+    selected: bool,
+    locale: MediaLocale,
+) -> Rect {
     let side = if selected {
         CATALOG_CARD_SELECTED
     } else {
@@ -3107,15 +3126,15 @@ fn catalog_channels_panel(
     let identity_unknown = m
         .paths
         .iter()
-        .any(|path| {
-            !matches!(m.locals.get(path), Some(Some(local)) if local.target().is_ok())
-        });
+        .any(|path| !matches!(m.locals.get(path), Some(Some(local)) if local.target().is_ok()));
     let mut channels = rect().width(Size::fill()).spacing(2.);
     let mut available_targets = Vec::new();
     for target in catalog::targets(game) {
-        let installed = m.locals.values().flatten().any(|local| {
-            local.target().ok().as_ref() == Some(&target)
-        });
+        let installed = m
+            .locals
+            .values()
+            .flatten()
+            .any(|local| local.target().ok().as_ref() == Some(&target));
         if installed || identity_unknown {
             continue;
         }
@@ -3124,13 +3143,13 @@ fn catalog_channels_panel(
     let row_count = available_targets.len();
     for target in available_targets {
         let channel_label = target_channel_label(&target);
-        channels = channels.child(menu_item(channel_label, enabled && !checking_library).on_press(
-            move |_| {
+        channels = channels.child(
+            menu_item(channel_label, enabled && !checking_library).on_press(move |_| {
                 model.write().install_error = None;
                 install_draft.set(String::new());
                 overlay.set(Overlay::NewInstall(target.clone()));
-            },
-        ));
+            }),
+        );
     }
     let row_height = 38.;
     let rows_height = row_height * row_count as f32;
@@ -3348,10 +3367,7 @@ const SETTINGS_COMBO_HOVER_BG: Rgb = (50, 49, 51); // rgb(50,49,51)
 /// at rest (`background-color: transparent; border: none;`), `rgb(50,49,51)` on
 /// hover/open. The dropdown list is rendered separately as a floating overlay
 /// inside `right_panel` so opening it does not reflow neighboring cards.
-fn language_setting(
-    locale: MediaLocale,
-    mut lang_open: State<bool>,
-) -> Rect {
+fn language_setting(locale: MediaLocale, mut lang_open: State<bool>) -> Rect {
     let expanded = *lang_open.read();
     rect()
         .width(Size::fill())
@@ -3365,7 +3381,12 @@ fn language_setting(
                 .padding((0., 12., 0., 8.))
                 .corner_radius(SETTINGS_CARD_RADIUS)
                 .background(if expanded {
-                    (SETTINGS_COMBO_HOVER_BG.0, SETTINGS_COMBO_HOVER_BG.1, SETTINGS_COMBO_HOVER_BG.2, 255)
+                    (
+                        SETTINGS_COMBO_HOVER_BG.0,
+                        SETTINGS_COMBO_HOVER_BG.1,
+                        SETTINGS_COMBO_HOVER_BG.2,
+                        255,
+                    )
                 } else {
                     (255, 255, 255, 0)
                 })
@@ -3522,7 +3543,10 @@ impl Component for SettingsDialog {
 
         let w = self.window_size.width;
         let h = self.window_size.height;
-        let (ox, oy) = (f64::from(self.shell_origin.0), f64::from(self.shell_origin.1));
+        let (ox, oy) = (
+            f64::from(self.shell_origin.0),
+            f64::from(self.shell_origin.1),
+        );
         // CSettingDlg exact logical size: 769x432 (184 left + 585 right).
         // Clamped only if the viewport is smaller than the dialog plus margins.
         let width = SETTINGS_DLG_W.min((w - (MARGIN as f32) * 2.).max(640.));
@@ -3658,16 +3682,13 @@ impl Component for SettingsDialog {
                             .height(Size::fill())
                             .horizontal()
                             .cross_align(Alignment::Center)
-                            .child(
-                                label()
-                                    .text(name.get(locale))
-                                    .font_size(14.)
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    }),
-                            ),
+                            .child(label().text(name.get(locale)).font_size(14.).font_weight(
+                                if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                },
+                            )),
                     ),
             );
         }
@@ -3796,9 +3817,7 @@ impl Component for SettingsDialog {
                             .key(self.page)
                             .height(Size::fill())
                             .scrollbar(move |ctx| {
-                                ScrollBar::new(ctx)
-                                    .theme(scrollbar_theme.clone())
-                                    .into()
+                                ScrollBar::new(ctx).theme(scrollbar_theme.clone()).into()
                             })
                             .child(body),
                     ),
@@ -3906,12 +3925,12 @@ fn settings_group(
         .a11y_role(AccessibilityRole::Group)
         .a11y_alt(title)
         .child(header)
-        .child(
-            rect()
-                .width(Size::fill())
-                .height(Size::px(1.))
-                .background((255, 255, 255, SETTINGS_BORDER_A)),
-        )
+        .child(rect().width(Size::fill()).height(Size::px(1.)).background((
+            255,
+            255,
+            255,
+            SETTINGS_BORDER_A,
+        )))
         .child(rect().width(Size::fill()).child(rows))
 }
 

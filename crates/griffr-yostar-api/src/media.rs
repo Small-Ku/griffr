@@ -131,10 +131,11 @@ async fn get_public_json<T: for<'de> Deserialize<'de>>(
             detail: format!("{url} returned {status}"),
         });
     }
-    let envelope: YostarMediaEnvelope<T> = response.json().await.map_err(|error| Error::Message {
-        context: "YoStar public media error: ",
-        detail: format!("failed to decode response from {url}: {error}"),
-    })?;
+    let envelope: YostarMediaEnvelope<T> =
+        response.json().await.map_err(|error| Error::Message {
+            context: "YoStar public media error: ",
+            detail: format!("failed to decode response from {url}: {error}"),
+        })?;
     if envelope.code != 0 {
         let detail = envelope
             .message
@@ -171,12 +172,13 @@ pub async fn fetch_yostar_public_media(region: RegionId) -> Result<YostarPublicM
         if tab.value.trim().is_empty() || tab.label.trim().is_empty() {
             continue;
         }
-        let mut url = url::Url::parse(&format!("{origin}/api/resource/news/list")).map_err(
-            |error| Error::Message {
-                context: "YoStar public media error: ",
-                detail: format!("invalid news list URL: {error}"),
-            },
-        )?;
+        let mut url =
+            url::Url::parse(&format!("{origin}/api/resource/news/list")).map_err(|error| {
+                Error::Message {
+                    context: "YoStar public media error: ",
+                    detail: format!("invalid news list URL: {error}"),
+                }
+            })?;
         url.query_pairs_mut()
             .append_pair("index", "1")
             .append_pair("size", &NEWS_PAGE_SIZE.to_string())
@@ -190,7 +192,8 @@ pub async fn fetch_yostar_public_media(region: RegionId) -> Result<YostarPublicM
         }
     }
 
-    let gallery_url = format!("{origin}/api/resource/gallery/list?index=1&size={GALLERY_PAGE_SIZE}");
+    let gallery_url =
+        format!("{origin}/api/resource/gallery/list?index=1&size={GALLERY_PAGE_SIZE}");
     let background_url = get_public_json::<YostarGalleryPage>(&client, &gallery_url)
         .await
         .ok()

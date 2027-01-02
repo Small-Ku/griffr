@@ -19,9 +19,21 @@ pub struct YostarArknightsTarget {
 
 pub const fn yostar_arknights_target(region: RegionId) -> Option<YostarArknightsTarget> {
     let (gateway, website_origin, game_tag) = match region {
-        RegionId::Kr => (YOSTAR_KR_GATEWAY, YOSTAR_KR_WEBSITE, YOSTAR_ARKNIGHTS_KR_TAG),
-        RegionId::En => (YOSTAR_EN_GATEWAY, YOSTAR_EN_WEBSITE, YOSTAR_ARKNIGHTS_EN_TAG),
-        RegionId::Jp => (YOSTAR_JP_GATEWAY, YOSTAR_JP_WEBSITE, YOSTAR_ARKNIGHTS_JP_TAG),
+        RegionId::Kr => (
+            YOSTAR_KR_GATEWAY,
+            YOSTAR_KR_WEBSITE,
+            YOSTAR_ARKNIGHTS_KR_TAG,
+        ),
+        RegionId::En => (
+            YOSTAR_EN_GATEWAY,
+            YOSTAR_EN_WEBSITE,
+            YOSTAR_ARKNIGHTS_EN_TAG,
+        ),
+        RegionId::Jp => (
+            YOSTAR_JP_GATEWAY,
+            YOSTAR_JP_WEBSITE,
+            YOSTAR_ARKNIGHTS_JP_TAG,
+        ),
         RegionId::Cn | RegionId::Sg => return None,
     };
     Some(YostarArknightsTarget {
