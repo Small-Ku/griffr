@@ -194,7 +194,8 @@ try {
         $pb = (Button-Owner $primary).Current.BoundingRectangle
         $sb = (Button-Owner $settings).Current.BoundingRectangle
         $dpiScale = [LauncherProbe]::GetDpiForWindow($h) / 96.0
-        $gap = $pb.Left - $sb.Right
+        # The embedded menu belongs to the right of the primary action.
+        $gap = $sb.Left - $pb.Right
         $centerDelta = [Math]::Abs(($sb.Top+$sb.Height/2)-($pb.Top+$pb.Height/2))
         Assert-True ($gap -ge 0 -and $gap -le 24*$dpiScale -and $centerDelta -le 6*$dpiScale) $Description
     }
@@ -208,11 +209,13 @@ try {
                 $el = Find-Name $names[$i] $false $true
                 if (!$el -or $el.Current.IsOffscreen) { return $false }
                 $rect = $el.Current.BoundingRectangle
-                # The native chrome metrics place 40px buttons 12px apart,
-                # with a 28px inset from the right and top edges.
-                $expectedRight = $wr.Right - (28 + 52*$i)*$scale
+                # The native chrome metrics place 40px buttons 12px apart.
+                # A restored window includes the 16px transparent shadow
+                # margins, while maximized chrome uses the 28px stage inset.
+                $inset = if ([LauncherProbe]::IsZoomed($h)) { 28 } else { 44 }
+                $expectedRight = $wr.Right - ($inset + 52*$i)*$scale
                 if ([Math]::Abs($rect.Right-$expectedRight) -gt 3*$scale -or
-                    [Math]::Abs($rect.Top-$wr.Top-28*$scale) -gt 3*$scale) { return $false }
+                    [Math]::Abs($rect.Top-$wr.Top-$inset*$scale) -gt 3*$scale) { return $false }
             }
             return $true
         } $Description
@@ -326,7 +329,7 @@ try {
     Assert-ActionCluster $primary $settings 'management sits next to the primary action'
     Select-Channel '明日方舟' 'Bilibili'
     Assert-True (!(Find-Name '安裝位置')) 'selecting the active rail tile leaves management closed'
-    Open-Management '中國 · Bilibili' '/fixture/arknights-ready'
+    Open-Management 'Bilibili' '/fixture/arknights-ready'
     $null = Wait-Name '已就緒'
     $null = Wait-Name '已核對發行渠道版本'
     Capture 'selected-game-management'
@@ -345,8 +348,10 @@ try {
     Send-Escape
     $null = Wait-Button '開始遊戲'
     Activate-Element (Wait-Name '所有遊戲' $false $true)
-    $null = Wait-Button '加入已安裝的遊戲'
+    $null = Wait-Button '安裝遊戲'
     Assert-True (!(Find-Name '開始遊戲')) 'catalog has independent actions'
+    Activate-Element (Wait-Button '安裝遊戲')
+    $null = Wait-Button '加入已安裝的遊戲'
     Capture 'all-games'
     Capture-Accessibility 'all-games'
     Activate-Element (Wait-Button '加入已安裝的遊戲')
@@ -354,6 +359,7 @@ try {
     Capture 'add-existing'
     Send-Escape
     $null = Wait-Button '加入已安裝的遊戲'
+    Send-Escape
     Send-Escape
     $null = Wait-Button '開始遊戲'
     $saved = New-Object LauncherProbe+Rect
@@ -365,7 +371,7 @@ try {
     Capture 'ready-narrow'
     Select-Channel '明日方舟：終末地' 'Hypergryph'
     $null = Wait-Button '開始遊戲'
-    Open-Management '中國 · Hypergryph' '/fixture/endfield-offline'
+    Open-Management 'Hypergryph' '/fixture/endfield-offline'
     $null = Wait-Name '無法查詢線上版本，仍可啟動本機遊戲'
     Capture 'offline-management-narrow'
     Activate-Element (Wait-Button '從遊戲庫移除')
@@ -396,7 +402,7 @@ try {
 
     $null = Wait-Name '更新遊戲'
     Capture 'update'
-    Open-Management '全球 · Gryphline' '/fixture/endfield-update'
+    Open-Management 'Gryphline' '/fixture/endfield-update'
     $null = Wait-Name '可更新至 1.7.2'
     Capture 'update-management'
     Capture-Accessibility 'update-management'

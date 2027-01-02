@@ -225,6 +225,15 @@ fn action_text(locale: MediaLocale, p: Primary) -> &'static str {
         Primary::Retry => Text::Refresh.get(locale),
     }
 }
+#[derive(Clone, Copy)]
+struct CatalogView {
+    model: State<Model>,
+    overlay: State<Overlay>,
+    selection: State<GameId>,
+    expanded: State<bool>,
+    install_draft: State<String>,
+    library_draft: State<String>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Overlay {
     None,
@@ -358,6 +367,14 @@ pub(super) fn app() -> impl IntoElement {
             Overlay::Catalog
         }
     });
+    let catalog_view = CatalogView {
+        model,
+        overlay,
+        selection: catalog_game,
+        expanded: catalog_expanded,
+        install_draft,
+        library_draft: draft,
+    };
     let launch_target = startup.read().clone();
     use_side_effect_with_deps(&launch_target, move |target| {
         if let Some(path) = target.clone() {
@@ -628,12 +645,7 @@ pub(super) fn app() -> impl IntoElement {
                 | Overlay::AddExisting
                 | Overlay::Settings(_, SettingsBack::Catalog) => catalog_page(
                     &m,
-                    model,
-                    overlay,
-                    catalog_game,
-                    catalog_expanded,
-                    install_draft,
-                    draft,
+                    catalog_view,
                     shell_height - if square { 0. } else { 2. * ROOT_PAD },
                     !modal_open,
                 )
@@ -649,17 +661,9 @@ pub(super) fn app() -> impl IntoElement {
                     !modal_open,
                 )
                 .into_element(),
-                _ => home(
-                    &m,
-                    model,
-                    overlay,
-                    catalog_game,
-                    catalog_expanded,
-                    &visible_overlay,
-                    shell_width,
-                    &banner_ui,
-                )
-                .into_element(),
+                _ => {
+                    home(&m, catalog_view, &visible_overlay, shell_width, &banner_ui).into_element()
+                }
             }),
         );
 
@@ -1407,14 +1411,18 @@ fn news_width(width: f32) -> f32 {
 }
 fn home(
     m: &Model,
-    mut model: State<Model>,
-    mut overlay: State<Overlay>,
-    mut catalog_game: State<GameId>,
-    mut catalog_expanded: State<bool>,
+    view: CatalogView,
     visible: &Overlay,
     width: f32,
     banner_ui: &BannerUi,
 ) -> impl IntoElement {
+    let CatalogView {
+        mut model,
+        mut overlay,
+        selection: mut catalog_game,
+        expanded: mut catalog_expanded,
+        ..
+    } = view;
     let locale = m.preferences.locale;
     let modal_open = matches!(visible, Overlay::Settings(..) | Overlay::AddExisting);
     let actions_open = matches!(visible, Overlay::GameActions);
@@ -1492,7 +1500,9 @@ fn home(
                         .color(WHITE),
                 )
                 .maybe_child(
-                    channel.map(|channel| label().text(channel).font_size(14.).color(MUTED)),
+                    channel
+                        .as_ref()
+                        .map(|channel| label().text(channel.clone()).font_size(14.).color(MUTED)),
                 ),
         );
     }
@@ -1747,7 +1757,7 @@ fn home(
                 primary,
                 Some(Primary::Launch | Primary::PreviewUpdate | Primary::ResumeRepair)
             );
-        let group_id = GameId::new(&group.to_ascii_lowercase());
+        let group_id = GameId::new(group.to_ascii_lowercase());
         let mut menu = glass()
             .width(Size::px(220.))
             .padding(8.)
@@ -1785,6 +1795,45 @@ fn home(
                     .background((255, 255, 255, 22)),
             )
             .child(
+                rect()
+                    .width(Size::fill())
+                    .padding((6., 4.))
+                    .spacing(2.)
+                    .child(
+                        label()
+                            .text(Text::ManageGame.get(locale))
+                            .font_size(16.)
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(
+                        label()
+                            .text(Text::InstallLocation.get(locale))
+                            .font_size(11.5)
+                            .color(MUTED),
+                    )
+                    .child(
+                        label()
+                            .text(
+                                m.selected
+                                    .as_ref()
+                                    .map(|path| path.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            )
+                            .font_size(11.5)
+                            .color(WHITE),
+                    )
+                    .child(
+                        label()
+                            .text(
+                                channel
+                                    .clone()
+                                    .unwrap_or_else(|| Text::UnknownChannel.get(locale).into()),
+                            )
+                            .font_size(11.5)
+                            .color(MUTED),
+                    ),
+            )
+            .child(
                 menu_item(Text::ManageInCatalog.get(locale), true).on_press(move |_| {
                     if !catalog::targets(&group_id).is_empty() {
                         catalog_game.set(group_id.clone());
@@ -1794,11 +1843,37 @@ fn home(
                 }),
             );
         if let Some(s) = snapshot {
+            menu = menu.child(metric(Text::InstalledVersion.get(locale), {
+                s.local
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| Text::Unknown.get(locale).into())
+            }));
             let installed = s.local.version.as_deref();
             let release = s.update.as_ref().ok().map(|r| r.version.as_str());
             let target = release.filter(|v| Some(*v) != installed);
             let offline_release = s.update.is_err();
-            if installed.is_some() || target.is_some() || offline_release {
+            let release_checked =
+                !offline_release && release.is_some_and(|version| Some(version) == installed);
+            if matches!(primary, Some(Primary::Launch)) && release_checked {
+                menu = menu.child(
+                    rect().padding((4., 8.)).child(
+                        label()
+                            .text(Text::Ready.get(locale))
+                            .font_size(11.5)
+                            .color(MUTED),
+                    ),
+                );
+                menu = menu.child(
+                    rect().padding((4., 8.)).child(
+                        label()
+                            .text(Text::ReleaseChecked.get(locale))
+                            .font_size(11.5)
+                            .color(MUTED),
+                    ),
+                );
+            }
+            if target.is_some() || offline_release {
                 let mut version_info = rect().width(Size::fill()).padding((6., 10.)).spacing(2.);
                 if let Some(target) = target {
                     let is_update = primary == Some(Primary::PreviewUpdate);
@@ -1812,17 +1887,6 @@ fn home(
                             .font_size(12.5)
                             .font_weight(FontWeight::BOLD)
                             .color(if is_update { accent } else { WHITE }),
-                    );
-                }
-                if let Some(installed) = installed {
-                    version_info = version_info.child(
-                        label()
-                            .text(format!(
-                                "{}: {installed}",
-                                Text::InstalledVersion.get(locale)
-                            ))
-                            .font_size(11.5)
-                            .color(MUTED),
                     );
                 }
                 if offline_release {
@@ -1931,6 +1995,8 @@ fn home(
         Text::Cancel.get(locale)
     } else if actions_open {
         Text::CloseGameSettings.get(locale)
+    } else if m.selected.is_some() {
+        Text::ManageGame.get(locale)
     } else {
         Text::GameSettings.get(locale)
     };
@@ -1994,9 +2060,7 @@ fn home(
                     .hover_background(menu_hover)
                     .enabled(menu_enabled)
                     .child(
-                        centered_glyph(if confirming {
-                            icon_sized(CLOSE_ICON, menu_label, 22.)
-                        } else if actions_open {
+                        centered_glyph(if confirming || actions_open {
                             icon_sized(CLOSE_ICON, menu_label, 22.)
                         } else {
                             icon_sized(MENU_ICON, menu_label, MENU_GLYPH_BOX)
@@ -2712,7 +2776,7 @@ fn game_rail(
                             Overlay::None
                         } else {
                             if let Some(group) = group_for(&model.peek()) {
-                                let game = GameId::new(&group.to_ascii_lowercase());
+                                let game = GameId::new(group.to_ascii_lowercase());
                                 if !catalog::targets(&game).is_empty() {
                                     catalog_game.set(game);
                                 }
@@ -2983,17 +3047,21 @@ fn catalog_cover_art(
         .child(inner)
 }
 
-fn catalog_page(
-    m: &Model,
-    model: State<Model>,
-    overlay: State<Overlay>,
-    mut selection: State<GameId>,
-    mut expanded: State<bool>,
-    install_draft: State<String>,
-    library_draft: State<String>,
-    stage_height: f32,
-    interactive: bool,
-) -> Rect {
+fn catalog_page(m: &Model, mut view: CatalogView, stage_height: f32, interactive: bool) -> Rect {
+    let CatalogView {
+        model,
+        overlay,
+        selection,
+        expanded,
+        install_draft,
+        library_draft,
+    } = &mut view;
+    let mut selection = *selection;
+    let mut expanded = *expanded;
+    let install_draft = *install_draft;
+    let library_draft = *library_draft;
+    let overlay = *overlay;
+    let model = *model;
     let locale = m.preferences.locale;
     let game = selection.read().clone();
     let is_expanded = *expanded.read();
@@ -4208,7 +4276,7 @@ mod tests {
         let width = 820.;
         let stage = width - 2. * ROOT_PAD - ROOT_GAP - RAIL_WIDTH;
         assert!(FOOTER_LEFT + news_width(width) + 16. <= stage - FOOTER_RIGHT - CONFIRMATION_WIDTH);
-        assert!(ACTION_ROW_WIDTH <= CONFIRMATION_WIDTH);
+        const { assert!(ACTION_ROW_WIDTH <= CONFIRMATION_WIDTH) };
         // Primary action hitbox and embedded circular menu trigger stay disjoint inside the outer pill.
         let primary_right = ACTION_ROW_WIDTH - CTA_HEIGHT;
         let menu_left = primary_right + MENU_INSET;

@@ -54,6 +54,15 @@ mod tests {
             SHADOW_TOP + 48.,
             false
         ));
-        assert!(!maximize_contains(win_w, 1064., 48., false));
+        // The outer client includes the transparent shadow margins, so the
+        // non-maximized button is shifted by SHADOW_LEFT and SHADOW_TOP:
+        // Close [1112, 1152), Maximize [1060, 1100), Minimize [1008, 1048).
+        // The old shell-relative point (1064, 48) is inside the real button.
+        assert!(maximize_contains(win_w, 1064., 48., false));
+        assert!(!maximize_contains(win_w, 1059., 48., false)); // left edge/shell gap
+        assert!(!maximize_contains(win_w, 1100., 48., false)); // right edge
+        assert!(!maximize_contains(win_w, 1064., 43., false)); // above
+        assert!(!maximize_contains(win_w, 1028., 48., false)); // minimize
+        assert!(!maximize_contains(win_w, 1132., 48., false)); // close
     }
 }
