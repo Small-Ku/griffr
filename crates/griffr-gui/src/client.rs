@@ -347,6 +347,7 @@ impl Client {
                     self.is_fixture(),
                 ))
                 .ok()
+                .map(|icon| icon.path)
             });
         #[cfg(any(test, feature = "fixture"))]
         if self.is_fixture() {

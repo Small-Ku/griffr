@@ -100,7 +100,8 @@ paths both honor the active-job guard.
 
 - Rail and catalog use game identity thumbnails from the public publisher
   website or the official App Store listing. The exact URLs and SHA-256 pins
-  live in `griffr-runtime/src/media_cache.rs`. The other small rail marks identify
+  live in `griffr-runtime/src/media_cache.rs`. The CLI debug media commands use
+  the same runtime cache and provenance, not a separate downloader. The other small rail marks identify
   publishers. Their source URLs are recorded in the GUI's publisher assets
   directory.
 - The home image and optional news banner carousel use the selected target's

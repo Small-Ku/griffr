@@ -218,12 +218,13 @@ pub fn catalog_artwork_from_batch_bytes(
         return Ok(CatalogArtwork::default());
     };
     let response: griffr_hypergryph_api::BatchResponse = serde_json::from_slice(batch_bytes)?;
-    let image = response.responses.into_iter().find_map(|proxy_response| {
-        match proxy_response {
+    let image = response
+        .responses
+        .into_iter()
+        .find_map(|proxy_response| match proxy_response {
             griffr_hypergryph_api::ProxyResponse::GetGameImage { rsp } => rsp,
             _ => None,
-        }
-    });
+        });
     let Some(image) = image else {
         return Ok(CatalogArtwork::default());
     };
@@ -538,7 +539,8 @@ fn news_sections(
     sections
 }
 
-async fn cache_media_image(url: &str, digest: &str, cache: &Path) -> Result<PathBuf> {
+/// Cache a provider-issued static background or banner with its advertised digest.
+pub async fn cache_media_image(url: &str, digest: &str, cache: &Path) -> Result<PathBuf> {
     let ty = image_type(url, digest)?;
     let digest = digest.to_ascii_lowercase();
     let name = format!("{digest}.{ty}");
@@ -567,11 +569,23 @@ fn game_icon_source(game: &GameId) -> Option<IconSource> {
     }
 }
 
-pub async fn fetch_game_icon(game: &GameId, cache_dir: &Path, offline: bool) -> Result<PathBuf> {
+/// A verified, cached game identity image and its canonical provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedGameIcon {
+    pub path: PathBuf,
+    pub source_url: &'static str,
+    pub sha256: &'static str,
+}
+
+pub async fn fetch_game_icon(
+    game: &GameId,
+    cache_dir: &Path,
+    offline: bool,
+) -> Result<CachedGameIcon> {
     let source = game_icon_source(game).context("No official identity asset defined for game")?;
     let name = format!("{}.png", source.sha256);
     let expected = source.sha256;
-    cache_verified_image(
+    let path = cache_verified_image(
         source.url,
         cache_dir,
         &name,
@@ -579,7 +593,12 @@ pub async fn fetch_game_icon(game: &GameId, cache_dir: &Path, offline: bool) -> 
         offline,
         move |data| verified_icon(data, expected),
     )
-    .await
+    .await?;
+    Ok(CachedGameIcon {
+        path,
+        source_url: source.url,
+        sha256: source.sha256,
+    })
 }
 
 fn public_image_type(url: &str) -> Result<&'static str> {
