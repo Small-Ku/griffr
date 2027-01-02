@@ -20,6 +20,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_web_batch_keeps_the_available_media_parts() {
+        use crate::{BatchResponse, ProxyResponse};
+        let response: BatchResponse = serde_json::from_value(serde_json::json!({
+            "proxy_rsps": [
+                { "kind": "get_announcement" },
+                { "kind": "get_sidebar", "get_sidebar_rsp": null },
+                { "kind": "get_banner", "get_banner_rsp": { "data_version": "", "banners": [] } }
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            response.responses[0],
+            ProxyResponse::GetAnnouncement { rsp: None }
+        ));
+        assert!(matches!(
+            response.responses[1],
+            ProxyResponse::GetSidebar { rsp: None }
+        ));
+        assert!(matches!(
+            response.responses[2],
+            ProxyResponse::GetBanner { rsp: Some(_) }
+        ));
+    }
+
+    #[test]
     fn test_api_client_creation() {
         let client = ApiClient::new();
         assert!(client.is_ok());

@@ -243,6 +243,7 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ github.event.workflow_run.id }}
+      - uses: ./.github/actions/setup-gui-native
       - uses: ./.github/actions/setup-rust
         if: github.event_name != 'workflow_run' || steps.ci-archive.outcome != 'success'
       - uses: taiki-e/install-action@v2.85.13

@@ -119,6 +119,7 @@ pub async fn fetch_media(
     overrides: crate::ApiTargetOverrideArgs,
     language: String,
     output: Option<PathBuf>,
+    background_cache: Option<PathBuf>,
     _opts: GlobalOptions,
 ) -> Result<()> {
     let api_client = ApiClient::new()?;
@@ -129,6 +130,37 @@ pub async fn fetch_media(
         &overrides.into(),
     )?;
     let media = api_client.get_media(&target, &language).await?;
-    let payload = media_to_json(game_id, region_id, channel_id, &language, &media);
+    let mut payload = media_to_json(game_id, region_id, channel_id, &language, &media);
+    if let Some(dir) = background_cache {
+        match media.background.as_ref() {
+            Some(bg) => {
+                match griffr_runtime::cache_media_image(
+                    &bg.main_bg_image.url,
+                    &bg.main_bg_image.md5,
+                    &dir,
+                )
+                .await
+                {
+                    Ok(path) => payload["cached_background"] = json!(path),
+                    Err(error) => payload["background_error"] = json!(error.to_string()),
+                }
+            }
+            None => payload["background_error"] = json!("No static background offered"),
+        }
+    }
     emit_json(output, payload).await
+}
+
+pub async fn game_icon(game: GameId, dir: PathBuf, offline: bool) -> Result<()> {
+    let icon = griffr_runtime::fetch_game_icon(&game, &dir, offline).await?;
+    emit_json(
+        None,
+        json!({
+            "game": game,
+            "source_url": icon.source_url,
+            "sha256": icon.sha256,
+            "cached_icon": icon.path,
+        }),
+    )
+    .await
 }

@@ -8,7 +8,7 @@ mod vfs_snapshot_diff;
 mod vfs_support;
 mod yostar;
 
-pub use remote_media::{api_get_media, fetch_media};
+pub use remote_media::{api_get_media, fetch_media, game_icon};
 pub use remote_resources::{
     api_get_latest_game, api_get_latest_resources, fetch_file, fetch_game_files,
     list_resource_files,

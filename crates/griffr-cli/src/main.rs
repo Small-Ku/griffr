@@ -7,6 +7,7 @@ mod commands;
 mod debug_cli;
 #[path = "main/entrypoint/mod.rs"]
 mod entrypoint;
+mod launcher_events;
 mod progress;
 mod target;
 mod ui;

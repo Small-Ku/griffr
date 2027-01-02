@@ -132,6 +132,18 @@ pub(crate) async fn run() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("cli parser thread panicked"))?;
 
     validate_workload_capture_cli(&cli)?;
+    if let Some(path) = &cli.events_out {
+        // A sidecar describes exactly one operation; batch lanes intentionally have no target index.
+        match cli.command.as_ref() {
+            Commands::Update { batch, paths, .. } | Commands::Verify { batch, paths, .. }
+                if batch.jobs != 1 || paths.paths.len() != 1 =>
+            {
+                anyhow::bail!("--events-out requires exactly one --path and --jobs 1")
+            }
+            _ => {}
+        }
+        crate::launcher_events::init(path)?;
+    }
     crate::ui::set_quiet(cli.quiet);
     let default_level = if cli.verbose {
         "warn,griffr=debug,griffr_core=debug,griffr_hypergryph_api=debug,griffr_yostar_api=debug,griffr_runtime=debug"

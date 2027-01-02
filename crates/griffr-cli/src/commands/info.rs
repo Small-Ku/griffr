@@ -12,6 +12,7 @@ use griffr_runtime::{detect_local_install, LocalInstall};
 #[derive(Debug, Serialize)]
 struct InfoReport {
     local: Option<LocalReport>,
+    launch_state: Option<griffr_core::LaunchState>,
     remote: Option<RemoteReport>,
     media: Option<MediaReport>,
     remote_error: Option<String>,
@@ -37,43 +38,35 @@ struct LocalReport {
 
 impl LocalReport {
     fn from_install(local: &LocalInstall) -> Self {
-        let (backend, metadata, appcode, region, channel, sub_channel, basis) =
-            if let Some(config) = local.hypergryph_config() {
-                (
-                    "hypergryph",
-                    config.path.display().to_string(),
-                    config.appcode().map(str::to_owned),
-                    config.region().map(str::to_owned),
-                    config.channel().map(str::to_owned),
-                    config.sub_channel().map(str::to_owned),
-                    None,
-                )
-            } else {
-                let yostar = local
-                    .yostar_metadata()
-                    .expect("local metadata backend is known");
-                (
-                    "yostar",
-                    yostar.config_path.display().to_string(),
-                    None,
-                    Some(yostar.region().to_string()),
-                    None,
-                    None,
-                    Some(yostar.basis().to_string()),
-                )
-            };
+        let identity = griffr_runtime::LocalInstallInfo::from_install(local);
+        let (metadata, appcode, basis) = if let Some(config) = local.hypergryph_config() {
+            (
+                config.path.display().to_string(),
+                config.appcode().map(str::to_owned),
+                None,
+            )
+        } else {
+            let yostar = local
+                .yostar_metadata()
+                .expect("local metadata backend is known");
+            (
+                yostar.config_path.display().to_string(),
+                None,
+                Some(yostar.basis().to_string()),
+            )
+        };
         Self {
-            path: local.install_path.display().to_string(),
-            backend: backend.to_string(),
+            path: identity.path.display().to_string(),
+            backend: identity.backend,
             metadata,
             appcode,
-            region,
-            channel,
-            sub_channel,
-            version: local.version().map(str::to_owned),
+            region: identity.region,
+            channel: identity.channel,
+            sub_channel: identity.sub_channel,
+            version: identity.version,
             entry: local.entry().map(str::to_owned),
             basis,
-            known_game: local.game_id.as_ref().map(ToString::to_string),
+            known_game: identity.game,
             known_region: local.region_id.map(|region| region.to_string()),
             known_channel: local
                 .channel_id
@@ -228,6 +221,13 @@ pub async fn show(
 
     let local = local_install.as_ref().map(LocalReport::from_install);
     let should_fetch_remote = !local_only && (!requested_by_path || remote_state || include_media);
+    let launch_state = if opts.output == OutputFormat::Json && !should_fetch_remote {
+        local_install
+            .as_ref()
+            .map(griffr_runtime::compute_launch_state)
+    } else {
+        None
+    };
     let mut remote = None;
     let mut media = None;
     let mut remote_error = None;
@@ -362,6 +362,7 @@ pub async fn show(
 
     let report = InfoReport {
         local,
+        launch_state,
         remote,
         media,
         remote_error,

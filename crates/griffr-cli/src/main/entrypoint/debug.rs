@@ -129,13 +129,26 @@ pub(super) async fn dispatch_debug(command: DebugCommands, opts: GlobalOptions) 
             overrides,
             language,
             output,
+            background_cache,
         } => {
             let (game_id, region_id, channel_id) = parse_hypergryph_remote_args(remote)?;
             commands::debug_fetch_media(
-                game_id, region_id, channel_id, overrides, language, output, opts,
+                game_id,
+                region_id,
+                channel_id,
+                overrides,
+                language,
+                output,
+                background_cache,
+                opts,
             )
             .await?;
         }
+        DebugCommands::GetGameIcon {
+            game,
+            cache_dir,
+            offline,
+        } => commands::debug_game_icon(game, cache_dir, offline).await?,
         DebugCommands::Yostar { command } => match command {
             YostarDebugCommands::Config {
                 region,

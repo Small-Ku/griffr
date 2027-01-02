@@ -1,11 +1,12 @@
 use super::media::MediaResponse;
 use crate::{
     protocol::{
-        batch_proxy_url, latest_game_batch, latest_resources_url, media_batch, web_batch_proxy_url,
-        CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE, MIN_USER_AGENT as PROTOCOL_MIN_USER_AGENT,
+        batch_proxy_url, game_image_batch, latest_game_batch, latest_resources_url, media_batch,
+        web_batch_proxy_url, CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE,
+        MIN_USER_AGENT as PROTOCOL_MIN_USER_AGENT,
         OFFICIAL_USER_AGENT as PROTOCOL_OFFICIAL_USER_AGENT, USER_AGENT_HEADER,
     },
-    ApiTarget, BatchRequest, BatchResponse, Error, GetLatestGameResponse,
+    ApiTarget, BatchRequest, BatchResponse, Error, GameImageResponse, GetLatestGameResponse,
     GetLatestResourcesResponse, ProxyResponse, Result,
 };
 
@@ -139,10 +140,10 @@ impl ApiClient {
 
         for proxy_response in response.responses {
             match proxy_response {
-                ProxyResponse::GetBanner { rsp } => media.banners = Some(rsp),
-                ProxyResponse::GetAnnouncement { rsp } => media.announcements = Some(rsp),
-                ProxyResponse::GetMainBgImage { rsp } => media.background = Some(rsp),
-                ProxyResponse::GetSidebar { rsp } => media.sidebar = Some(rsp),
+                ProxyResponse::GetBanner { rsp } => media.banners = rsp,
+                ProxyResponse::GetAnnouncement { rsp } => media.announcements = rsp,
+                ProxyResponse::GetMainBgImage { rsp } => media.background = rsp,
+                ProxyResponse::GetSidebar { rsp } => media.sidebar = rsp,
                 _ => {}
             }
         }
@@ -165,6 +166,31 @@ impl ApiClient {
                 context: "API client wrapper error: ",
                 detail: format!("Media API request failed: {e}"),
             })
+    }
+
+    /// Get catalog artwork (`get_game_image`) for the All Games browsing view.
+    pub async fn get_game_image(
+        &self,
+        target: &ApiTarget,
+        language: &str,
+    ) -> Result<Option<GameImageResponse>> {
+        let request = game_image_batch(target, language);
+        let url = web_batch_proxy_url(&target.gateway);
+        let response: BatchResponse =
+            self.batch_request_with_url(&url, &request)
+                .await
+                .map_err(|e| Error::Message {
+                    context: "API client wrapper error: ",
+                    detail: format!("Game image API request failed: {e}"),
+                })?;
+
+        Ok(response
+            .responses
+            .into_iter()
+            .find_map(|proxy_response| match proxy_response {
+                ProxyResponse::GetGameImage { rsp } => rsp,
+                _ => None,
+            }))
     }
 
     /// Get latest game resources (VFS files) via the direct API endpoint

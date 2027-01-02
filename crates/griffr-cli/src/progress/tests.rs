@@ -48,23 +48,21 @@ fn count_and_byte_progress_keep_independent_units() {
 
 #[test]
 fn archive_progress_keeps_download_and_extract_separate() {
-    let progress = ArchiveProgress::new("install", false);
-    hide_group(&progress.part_count);
-    let verify_lane = ProgressLane::ARCHIVE_VERIFY;
+    let routes = LaneProgress::routes("install", "install.download", false);
     let download_lane = ProgressLane::ARCHIVE_DOWNLOAD;
     let extract_lane = ProgressLane::ARCHIVE_EXTRACT;
-    let commit_lane = ProgressLane::ARCHIVE_COMMIT;
-    let patch_lane = ProgressLane::ARCHIVE_PATCH;
-    let delete_lane = ProgressLane::ARCHIVE_DELETE;
-    let session = progress.start(
-        verify_lane,
-        download_lane,
-        extract_lane,
-        commit_lane,
-        patch_lane,
-        delete_lane,
-    );
-    let sender = session.sender();
+    let bar = |lane| {
+        routes
+            .iter()
+            .find(|route| route.lane == lane)
+            .unwrap()
+            .bar
+            .clone()
+    };
+    let download = bar(download_lane);
+    let extract = bar(extract_lane);
+    let progress = LaneProgress::spawn(routes);
+    let sender = progress.sender();
 
     sender.emit(ProgressUpdate::Advanced {
         lane: download_lane,
@@ -79,12 +77,12 @@ fn archive_progress_keeps_download_and_extract_separate() {
         item: Some("pack".to_string()),
     });
     drop(sender);
-    session.finish();
+    progress.finish();
 
-    assert_eq!(progress.download.bar.position(), 50);
-    assert_eq!(progress.download.bar.length(), Some(100));
-    assert_eq!(progress.extract.bar.position(), 20);
-    assert_eq!(progress.extract.bar.length(), Some(200));
+    assert_eq!(download.bar.position(), 50);
+    assert_eq!(download.bar.length(), Some(100));
+    assert_eq!(extract.bar.position(), 20);
+    assert_eq!(extract.bar.length(), Some(200));
 }
 
 #[test]

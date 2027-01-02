@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{DEFAULT_BATCH_SEQUENCE, DEFAULT_PLATFORM, LAUNCHER_SOURCE};
 
 use super::resources::{
-    AnnouncementResponse, BannerResponse, MainBgImageResponse, PatchInfo, PrePatchInfo,
-    SidebarResponse,
+    AnnouncementResponse, BannerResponse, GameImageResponse, MainBgImageResponse, PatchInfo,
+    PrePatchInfo, SidebarResponse,
 };
 
 pub(super) fn null_string_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -159,22 +159,27 @@ define_proxy_protocol! {
     GetBanner {
         kind: "get_banner",
         request: ("get_banner_req", CommonRequest),
-        response: ("get_banner_rsp", BannerResponse)
+        response: ("get_banner_rsp", Option<BannerResponse>)
     },
     GetAnnouncement {
         kind: "get_announcement",
         request: ("get_announcement_req", CommonRequest),
-        response: ("get_announcement_rsp", AnnouncementResponse)
+        response: ("get_announcement_rsp", Option<AnnouncementResponse>)
     },
     GetMainBgImage {
         kind: "get_main_bg_image",
         request: ("get_main_bg_image_req", CommonRequest),
-        response: ("get_main_bg_image_rsp", MainBgImageResponse)
+        response: ("get_main_bg_image_rsp", Option<MainBgImageResponse>)
     },
     GetSidebar {
         kind: "get_sidebar",
         request: ("get_sidebar_req", CommonRequest),
-        response: ("get_sidebar_rsp", SidebarResponse)
+        response: ("get_sidebar_rsp", Option<SidebarResponse>)
+    },
+    GetGameImage {
+        kind: "get_game_image",
+        request: ("get_game_image_req", CommonRequest),
+        response: ("get_game_image_rsp", Option<GameImageResponse>)
     }
 }
 

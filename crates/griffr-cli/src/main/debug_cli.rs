@@ -217,6 +217,20 @@ pub(crate) enum DebugCommands {
         /// Optional output file path for JSON payload
         #[arg(long = "output-file", id = "fetch_media_output")]
         output: Option<std::path::PathBuf>,
+
+        /// Cache the verified public static launcher background in this directory
+        #[arg(long)]
+        background_cache: Option<std::path::PathBuf>,
+    },
+    /// Cache a pinned, public official game identity image (not an installation asset)
+    GetGameIcon {
+        #[arg(long)]
+        game: GameId,
+        #[arg(long)]
+        cache_dir: std::path::PathBuf,
+        /// Only use a valid existing local cache; never perform a request
+        #[arg(long)]
+        offline: bool,
     },
     /// Inspect the YoStar Arknights launcher protocol directly
     Yostar {
@@ -604,5 +618,37 @@ fn env_positive_usize(name: &str, default: usize) -> usize {
         default
     } else {
         value
+    }
+}
+
+impl From<GlobalOptions> for griffr_runtime::commands::OperationContext {
+    fn from(opts: GlobalOptions) -> Self {
+        Self {
+            dry_run: opts.dry_run,
+            verbose: opts.verbose,
+            skip_verify: opts.skip_verify,
+            force_full_package: opts.force_full_package,
+            resource_policy: match opts.resource_policy {
+                crate::ResourcePolicyArg::Auto => griffr_runtime::commands::ResourcePolicy::Auto,
+                crate::ResourcePolicyArg::PackageOnly => {
+                    griffr_runtime::commands::ResourcePolicy::PackageOnly
+                }
+            },
+            keep_pack_archives: opts.keep_pack_archives,
+            task_pool: opts.task_pool_config(),
+            progress: griffr_runtime::ProgressSender::disabled(),
+            events: griffr_runtime::commands::EventSender::disabled(),
+            structured_report: opts.output == crate::OutputFormat::Json,
+        }
+    }
+}
+
+impl From<crate::VerifyScopeArg> for griffr_runtime::commands::VerifyScope {
+    fn from(scope: crate::VerifyScopeArg) -> Self {
+        match scope {
+            crate::VerifyScopeArg::All => Self::All,
+            crate::VerifyScopeArg::Core => Self::Core,
+            crate::VerifyScopeArg::Resources => Self::Resources,
+        }
     }
 }

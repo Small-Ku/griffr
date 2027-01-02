@@ -8,7 +8,7 @@ Rust workspace for a Hypergryph, Gryphline, and YoStar game launcher/downloader 
 - `crates/griffr-yostar-api`: YoStar launcher target resolution, protocol, and HTTP client
 - `crates/griffr-runtime`: filesystem, download, install/update/verify, reuse, VFS, patch, and launch runtime
 - `crates/griffr-cli`: CLI frontend (binary: `griffr`)
-- `crates/griffr-gui` and `crates/griffr-gui-macros`: GUI frontend and macros
+- `crates/griffr-gui`: Freya native launcher frontend
 
 The dependency direction is intentionally one-way: provider API crates depend on `griffr-core` but never on each other or `griffr-runtime`; `griffr-runtime` may consume both provider APIs; frontends compose those libraries. Backend-specific channel data is represented only by the Hypergryph target type, so YoStar targets do not carry synthetic channel IDs.
 
@@ -153,5 +153,6 @@ cargo test -p griffr-runtime real_wine_launch_smoke -- --ignored --nocapture
 ## Documentation
 - API/protocol docs: [`docs/API.md`](docs/API.md)
 - Design & architecture docs: [`docs/DESIGN.md`](docs/DESIGN.md)
+- Launcher frontend design & reference spec: [`docs/DESIGN_LAUNCHER.md`](docs/DESIGN_LAUNCHER.md)
 - Resource ownership and scope: [`docs/DESIGN_resources.md`](docs/DESIGN_resources.md)
 - Deterministic and official-server testing: [`docs/TESTING.md`](docs/TESTING.md)

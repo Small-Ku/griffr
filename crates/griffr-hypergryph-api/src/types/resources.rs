@@ -144,6 +144,19 @@ pub struct MainBgImage {
     pub video_url: String,
 }
 
+/// Game catalog artwork (`get_game_image`) used by the All Games view.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GameImageResponse {
+    #[serde(default, deserialize_with = "null_string_as_empty")]
+    pub appcode: String,
+
+    #[serde(default, deserialize_with = "null_string_as_empty")]
+    pub cover: String,
+
+    #[serde(default, deserialize_with = "null_string_as_empty")]
+    pub bg: String,
+}
+
 /// Sidebar response
 #[derive(Debug, Clone, Deserialize)]
 pub struct SidebarResponse {

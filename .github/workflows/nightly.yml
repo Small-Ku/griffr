@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-gui-native
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: nightly

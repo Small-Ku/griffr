@@ -73,6 +73,17 @@ pub fn media_batch(target: &ApiTarget, language: &str) -> BatchRequest {
     ])
 }
 
+pub fn game_image_batch(target: &ApiTarget, language: &str) -> BatchRequest {
+    let common = CommonRequest::new(
+        target.game_appcode.clone(),
+        language,
+        target.channels.channel().as_str().to_owned(),
+        target.channels.sub_channel().as_str().to_owned(),
+    );
+
+    BatchRequest::new(vec![ProxyRequest::GetGameImage { req: common }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::byte_range_from;
